@@ -33,9 +33,15 @@ class Language(Enum):
 
 class BaseBackend(metaclass=ABCMeta):
     supports_native_tensor_specialization = True
+    supports_native_int_specialization = True
 
     def __init__(self, target: GPUTarget) -> None:
         self.target = target
+        # Set per kernel by the runtime: True when the arguments have to carry
+        # their Corex SME row strides into the specialization. Only kernels that
+        # take a dot operand from a plain load need it, and paying for it
+        # everywhere would key every 2D tensor argument on its row length.
+        self.corex_sme_specialize = False
         assert self.supports_target(target)
 
     @staticmethod
@@ -89,6 +95,15 @@ class BaseBackend(metaclass=ABCMeta):
         if "D" in desc:
             ret += [["tt.divisibility", 4 if _is_corex() else 16]]
         return ret
+
+    @staticmethod
+    def cache_key_specialization(specialization):
+        """The specialization as it should enter the cache key.
+
+        A backend that declares more about an argument than the compiler has to
+        key on can drop the surplus here.
+        """
+        return specialization
 
     @staticmethod
     def get_int_specialization(arg, **kwargs):

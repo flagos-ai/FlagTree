@@ -1,0 +1,147 @@
+# Copyright 2025-     FlagOS Contributors
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+name: Iluvatar3.6-Dist
+
+on:
+  schedule:
+    - cron: '50 20 * * *'
+  push:
+    branches: [ "main", "triton_v3.6.x" ]
+  pull_request:
+    branches: [ "main", "triton_v3.6.x" ]
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  iluvatar36x-dist:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [iluvatar3.6-dist]
+    runs-on: ${{ matrix.runner }}
+    if: ${{ github.repository == 'flagos-ai/flagtree' && github.event.pull_request.draft == false }}
+    steps:
+      - name: Setup environment
+        shell: bash
+        run: |
+          source ~/env.sh
+          env | grep -E '^(http_proxy|https_proxy|all_proxy|no_proxy)=' >> $GITHUB_ENV || true
+
+      - name: Smart Checkout
+        uses: flagos-ai/FlagTree/.github/actions/smart-checkout@main
+        with:
+          checkout_version: 'v6'
+
+      - name: Check if backend-relevant files changed
+        id: check_backend
+        if: ${{ github.event_name != 'schedule' && github.event_name != 'workflow_dispatch' }}
+        uses: flagos-ai/FlagTree/.github/actions/check-backend-changed@main
+        with:
+          backend: iluvatar
+
+      - name: Cleanup FlagTree Environment
+        if: steps.check_backend.outputs.should_skip != 'true'
+        uses: flagos-ai/FlagTree/.github/actions/cleanup-flagtree-env@main
+
+      - name: Build FlagTree
+        if: steps.check_backend.outputs.should_skip != 'true'
+        shell: bash
+        run: |
+          set -x
+          export FLAGTREE_BACKEND=iluvatar
+          export TRITON_OFFLINE_BUILD=1
+          export TRITON_BUILD_PROTON=OFF
+          export USE_FLAGCX=ON
+          export FLAGCX_RECOMPILE=ON
+          export FLAGCX_CACHE=clean
+          export DIST_DEV=1
+          export FLAGCX_ILUVATAR_CLANG="${FLAGCX_ILUVATAR_CLANG:-$(command -v clang)}"
+          export FLAGCX_ILUVATAR_SDK="${FLAGCX_ILUVATAR_SDK:-$(dirname "$(dirname "$(realpath "$FLAGCX_ILUVATAR_CLANG")")")}"
+          MAX_JOBS=32 python3 -m pip install . --no-build-isolation -v
+
+      - name: Clear cache if ClearCache label present
+        if: steps.check_backend.outputs.should_skip != 'true'
+        id: clear_cache
+        uses: flagos-ai/FlagTree/.github/actions/clear-cache-if-labeled@main
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          backend: iluvatar
+
+      - name: TLE-FlagCX Distributed Unit Tests (2 GPUs)
+        if: steps.check_backend.outputs.should_skip != 'true'
+        timeout-minutes: 30
+        shell: bash
+        run: |
+          set -x
+          source ~/env.sh
+          export DIST_DEV=1
+          export LD_LIBRARY_PATH=/usr/local/corex-4.5.0/lib64/:${LD_LIBRARY_PATH}
+
+          if [[ "$(uname -m)" == "aarch64" ]]; then
+            libgomp_path=$(find /usr/lib /usr/lib64 /lib /lib64 -type f -name 'libgomp.so*' 2>/dev/null | head -n 1)
+            if [[ -n "$libgomp_path" ]]; then
+              export LD_PRELOAD="$libgomp_path${LD_PRELOAD:+:$LD_PRELOAD}"
+            fi
+          fi
+
+          if (( $(ixsmi -L 2>/dev/null | grep -c "^GPU") < 2 )); then
+            echo "ERROR: Distributed tests require at least 2 visible Iluvatar GPUs" >&2
+            exit 1
+          fi
+
+          DIST_ENV="UMD_CUDAMODULELOADING=0 FLAGCX_MEM_ENABLE=1 NCCL_CUMEM_ENABLE=0 FLAGCX_USE_HETERO_COMM=1"
+
+          # Avoid port collisions on shared self-hosted runners.
+          # Same strategy as nvidia3.6-single-dist-test.yml: probe with ss, then +2.
+          pick_free_master_port() {
+            local port="${1:-29531}"
+            while ss -ltn | grep -q ":${port} "; do
+              echo "Port ${port} is occupied, trying next..." >&2
+              port=$((port + 2))
+            done
+            echo "Using master_port=${port}" >&2
+            printf '%s' "${port}"
+          }
+          master_port="$(pick_free_master_port 29531)"
+          env ${DIST_ENV} torchrun --nproc_per_node=2 --master_addr=localhost --master_port="${master_port}" \
+            python/test/tle/unit/test_tle_get_local_pe.py
+          master_port="$(pick_free_master_port $((master_port + 2)))"
+          env ${DIST_ENV} torchrun --nproc_per_node=2 --master_addr=localhost --master_port="${master_port}" \
+            third_party/iluvatar/python/test/unit/tle/test_tle_get_device_id_multi_gpu.py
+          master_port="$(pick_free_master_port $((master_port + 2)))"
+          env ${DIST_ENV} torchrun --nproc_per_node=2 --master_addr=localhost --master_port="${master_port}" \
+            third_party/iluvatar/python/test/unit/tle/test_tle_n_pes_multi_gpu.py
+          master_port="$(pick_free_master_port $((master_port + 2)))"
+          env ${DIST_ENV} torchrun --nproc_per_node=2 --master_addr=localhost --master_port="${master_port}" \
+            third_party/iluvatar/python/test/unit/tle/test_tle_distributed_barrier_multi_gpu.py
+          master_port="$(pick_free_master_port $((master_port + 2)))"
+          env ${DIST_ENV} torchrun --nproc_per_node=2 --master_addr=localhost --master_port="${master_port}" \
+            third_party/iluvatar/python/test/unit/tle/test_tle_remote_pointers_multi_gpu.py
+          master_port="$(pick_free_master_port $((master_port + 2)))"
+          env ${DIST_ENV} torchrun --nproc_per_node=2 --master_addr=localhost --master_port="${master_port}" \
+            python/test/tle/unit/test_tle_distributed_d2d.py

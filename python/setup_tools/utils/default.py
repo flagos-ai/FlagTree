@@ -32,6 +32,21 @@ def printinfo(msgs):
     print(f" [TLE-DIST-INFO]: {msgs}.")
 
 
+def _is_dist_dev_mode():
+    ENVS = ("DIST_DEV", "DEV_MODE", "FLAGCX_DEV")
+    for env in ENVS:
+        env_value = os.environ.get(env, "0")
+        if env_value in ("1", "true", "True", "ON"):
+            printinfo("Running in Tle-Distributed development mode...")
+            return True
+    printinfo("\033[32mRunning in Tle-Distributed release mode, if\033[0m " \
+    "\033[32myou want to run in development mode, please set DIST_DEV=1\033[0m")
+    return False
+
+
+DIST_DEV_MODE = _is_dist_dev_mode()
+
+
 class FlagCXRegistrar:
 
     def __init__(self, external):
@@ -133,17 +148,26 @@ class FlagCXRegistrar:
     def _get_required_src_files_paths(self):
         whl_path = self._get_flagcx_wheel_path()
         if whl_path is None:
-            return {
-                "wrapper": Path(self.flagcx_src_dir) / "plugin" / "interservice" / "flagcx_wrapper.py", "include":
-                Path(self.flagcx_src_dir) / "flagcx" / "include"
-            }
-        return {"wrapper": whl_path / "api.py", "include": whl_path / "include"}
+            source = Path(self.flagcx_src_dir)
+            api = source / "src" / "flagcx" / "api.py"
+            legacy_wrapper = source / "plugin" / "interservice" / "flagcx_wrapper.py"
+            if api.is_file():
+                wrapper = api
+            elif legacy_wrapper.is_file():
+                wrapper = legacy_wrapper
+            else:
+                raise FileNotFoundError(f"FlagCX Python wrapper not found at {api} or {legacy_wrapper}")
+            return {"wrapper": wrapper, "include": source / "flagcx" / "include"}
+        include = whl_path / "include"
+        if not include.is_dir():
+            include = whl_path / "lib" / "include"
+        return {"wrapper": whl_path / "api.py", "include": include}
 
     def _get_required_dst_files_paths(self):
         return {
             "wrapper":
             (Path(self.flagtree_dir) / "python" / "triton" / "experimental" / "tle" / "language" / "flagcx_wrapper.py",
-             Path(self.flagtree_dir) / "third_party" / "nvidia" / "backend" / "flagcx_wrapper.py"), "include":
+             Path(self.flagtree_dir) / "third_party" / self.backend_name / "backend" / "flagcx_wrapper.py"), "include":
             (Path(self.flagtree_dir) / "python" / "triton" / "experimental" / "tle" / "language" / "include", )
         }
 
@@ -153,6 +177,7 @@ class FlagCXRegistrar:
         wrapper_src = src_paths["wrapper"]
         include_src = src_paths["include"]
         for wrapper_dst in dst_paths["wrapper"]:
+            wrapper_dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(wrapper_src, wrapper_dst)
             printinfo(f"flagcx_wrapper.py copied from {wrapper_src} to {wrapper_dst}")
         for include_dst in dst_paths["include"]:
@@ -165,7 +190,7 @@ class FlagCXRegistrar:
         whl = self._get_flagcx_wheel_path()
         if whl is not None:
             printinfo("FlagCX is already installed, skipping compilation...")
-        else:
+        elif DIST_DEV_MODE:
             self._compile_and_cache()
         self._copy_required_files()
 
@@ -177,6 +202,12 @@ def handle_flagcx(*args, **kwargs):
         printinfo("FlagCX is not available, skipping compilation...")
     try:
         registrar.run()
-    except Exception as e:
-        printinfo(f"Error compiling FlagCX: {e}")
+    except Exception as error:
+        print(
+            f"[TLE-DIST-WARNING] Failed to prepare FlagCX ({error}). "
+            "Missing FlagCX runtime files can leave flagcx_rt_conf.is_available=False "
+            "and disable TLE distributed features.",
+            file=sys.stderr,
+            flush=True,
+        )
         printinfo("IF you are using AMD backend, please set the FLAGTREE_BACKEND=amd")

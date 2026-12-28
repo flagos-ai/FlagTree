@@ -27,11 +27,15 @@
 #include "mlir/Conversion/LLVMCommon/Pattern.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
-#include "mlir/Dialect/LLVMIR/NVVMDialect.h"
+#include "mlir/Dialect/LLVMIR/ROCDLDialect.h"
 #include "mlir/IR/BuiltinAttributes.h"
+#ifndef TRITON_MTHREADS_BACKEND
+#include "mlir/Dialect/LLVMIR/NVVMDialect.h"
 #include "nvidia/include/Dialect/NVGPU/IR/Dialect.h"
 #include "third_party/nvidia/include/TritonNVIDIAGPUToLLVM/PTXAsmFormat.h"
+#endif
 #include "tle/dialect/include/IR/Dialect.h"
+#include "triton/Conversion/TritonGPUToLLVM/TargetInfoBase.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "llvm/Support/MathExtras.h"
 #include <algorithm>
@@ -50,21 +54,16 @@ constexpr llvm::StringLiteral kContextIdAttr = "context_id";
 constexpr llvm::StringLiteral kMemoryScopeAttr = "memory_scope";
 constexpr llvm::StringLiteral kGroupKindAttr = "group_kind";
 constexpr llvm::StringLiteral kGroupShapeAttr = "group_shape";
+constexpr llvm::StringLiteral kGroupAxesAttr = "group_axes";
 constexpr llvm::StringLiteral kGroupMaskAttr = "group_mask";
+constexpr llvm::StringLiteral kGroupDomainShapeAttr = "group_domain_shape";
 constexpr llvm::StringLiteral kTTGSharedAttr = "ttg.shared";
-constexpr llvm::StringLiteral kTTGGlobalScratchSizeAttr =
-    "ttg.global_scratch_memory_size";
-constexpr llvm::StringLiteral kTTGGlobalScratchAlignAttr =
-    "ttg.global_scratch_memory_alignment";
 constexpr llvm::StringLiteral kSubmeshScratchOffsetAttr =
     "tle.submesh_barrier_scratch_offset";
-constexpr llvm::StringLiteral kGridScratchOffsetAttr =
-    "tle.grid_barrier_scratch_offset";
 constexpr int32_t kSubmeshScratchAlignment = 16;
 constexpr int32_t kSubmeshScratchBytes = 8;
 constexpr int32_t kSubmeshCounterOffsetBytes = 0;
 constexpr int32_t kSubmeshPhaseOffsetBytes = 4;
-constexpr int32_t kGridScratchAlignment = 4;
 constexpr int32_t kGridScratchBytes = 4;
 constexpr int32_t kGridArrivedOffsetBytes = 0;
 
@@ -107,56 +106,27 @@ FailureOr<int32_t> getOrCreateSubmeshScratchOffset(ModuleOp mod) {
   return static_cast<int32_t>(offset);
 }
 
-FailureOr<int32_t> getOrCreateGridScratchOffset(ModuleOp mod) {
-  if (auto existing = mod->getAttrOfType<IntegerAttr>(kGridScratchOffsetAttr)) {
-    int64_t value = existing.getInt();
-    if (value < 0 || value > std::numeric_limits<int32_t>::max())
-      return failure();
-    return static_cast<int32_t>(value);
-  }
-
-  auto *ctx = mod.getContext();
-  auto i32Ty = IntegerType::get(ctx, 32);
-
-  int64_t currentSize = 0;
-  if (auto sizeAttr =
-          mod->getAttrOfType<IntegerAttr>(kTTGGlobalScratchSizeAttr)) {
-    currentSize = sizeAttr.getInt();
-    if (currentSize < 0)
-      return failure();
-  } else {
-    mod->setAttr(kTTGGlobalScratchSizeAttr, IntegerAttr::get(i32Ty, 0));
-  }
-
-  int64_t currentAlign = 1;
-  if (auto alignAttr =
-          mod->getAttrOfType<IntegerAttr>(kTTGGlobalScratchAlignAttr)) {
-    currentAlign = alignAttr.getInt();
-    if (currentAlign <= 0)
-      return failure();
-  } else {
-    mod->setAttr(kTTGGlobalScratchAlignAttr, IntegerAttr::get(i32Ty, 1));
-  }
-
-  int64_t offset = llvm::alignTo(currentSize, int64_t{kGridScratchAlignment});
-  int64_t newSize = offset + kGridScratchBytes;
-  if (newSize > std::numeric_limits<int32_t>::max())
-    return failure();
-  int64_t newAlign = std::max(currentAlign, int64_t{kGridScratchAlignment});
-
-  mod->setAttr(kTTGGlobalScratchSizeAttr, IntegerAttr::get(i32Ty, newSize));
-  mod->setAttr(kTTGGlobalScratchAlignAttr, IntegerAttr::get(i32Ty, newAlign));
-  mod->setAttr(kGridScratchOffsetAttr, IntegerAttr::get(i32Ty, offset));
-  return static_cast<int32_t>(offset);
-}
-
 struct DistributedBarrierOpConversion
     : public ConvertOpToLLVMPattern<tle::DistributedBarrierOp> {
-  using ConvertOpToLLVMPattern<
-      tle::DistributedBarrierOp>::ConvertOpToLLVMPattern;
+  DistributedBarrierOpConversion(LLVMTypeConverter &typeConverter,
+                                 PatternBenefit benefit,
+                                 const TargetInfoBase *targetInfo)
+      : ConvertOpToLLVMPattern(typeConverter, benefit), targetInfo(targetInfo) {
+  }
+
+  const TargetInfoBase *targetInfo;
+
+  bool isHCU() const { return targetInfo && targetInfo->isHCU(); }
+  bool isMusa() const { return targetInfo && targetInfo->isMusa(); }
+  // HCU and MUSA lower grid barriers with LLVM atomics instead of PTX.
+  bool usesLlvmAtomics() const { return isHCU() || isMusa(); }
 
   LogicalResult lowerClusterBarrier(tle::DistributedBarrierOp op,
                                     ConversionPatternRewriter &rewriter) const {
+#ifdef TRITON_MTHREADS_BACKEND
+    (void)rewriter;
+    return op.emitOpError("cluster barriers are not supported on MUSA");
+#else
     auto *ctx = rewriter.getContext();
     auto unit = UnitAttr::get(ctx);
     // Cluster arrive/wait does not provide CTA-wide synchronization semantics
@@ -168,6 +138,7 @@ struct DistributedBarrierOpConversion
     rewriter.create<mlir::gpu::BarrierOp>(op.getLoc());
     rewriter.eraseOp(op);
     return success();
+#endif
   }
 
   LogicalResult lowerGridBarrier(tle::DistributedBarrierOp op,
@@ -182,12 +153,44 @@ struct DistributedBarrierOpConversion
     if (!mod)
       return op.emitOpError("cannot find parent module for grid lowering");
 
-    auto scratchOffsetOr = getOrCreateGridScratchOffset(mod);
-    if (failed(scratchOffsetOr)) {
-      return op.emitOpError(
-          "failed to reserve global scratch for grid barrier");
+    SmallVector<int32_t> groupShape;
+    SmallVector<int32_t> groupAxes;
+    SmallVector<int32_t> domainShape;
+    if (auto shapeAttr = op->getAttrOfType<DenseI32ArrayAttr>(kGroupShapeAttr))
+      groupShape.assign(shapeAttr.asArrayRef().begin(),
+                        shapeAttr.asArrayRef().end());
+    if (auto axesAttr = op->getAttrOfType<DenseI32ArrayAttr>(kGroupAxesAttr))
+      groupAxes.assign(axesAttr.asArrayRef().begin(),
+                       axesAttr.asArrayRef().end());
+    if (auto domainAttr =
+            op->getAttrOfType<DenseI32ArrayAttr>(kGroupDomainShapeAttr))
+      domainShape.assign(domainAttr.asArrayRef().begin(),
+                         domainAttr.asArrayRef().end());
+    const bool isAxisGroup = !domainShape.empty();
+    int32_t participantCount = 1;
+    SmallVector<int32_t> extentByAxis(domainShape.size(), 1);
+    if (isAxisGroup) {
+      if (groupShape.size() != groupAxes.size())
+        return op.emitOpError("grid axis group shape/axes rank mismatch");
+      for (auto [axis, extent] : llvm::zip(groupAxes, groupShape)) {
+        if (axis < 0 || axis >= static_cast<int32_t>(domainShape.size()) ||
+            extent <= 0 || domainShape[axis] % extent != 0)
+          return op.emitOpError("invalid grid axis group descriptor");
+        extentByAxis[axis] = extent;
+        participantCount *= extent;
+      }
     }
-    int32_t scratchOffset = *scratchOffsetOr;
+
+    auto scratchOffsetAttr =
+        op->getAttrOfType<IntegerAttr>("ttg.global_scratch_memory_offset");
+    if (!scratchOffsetAttr)
+      return op.emitOpError("grid barrier requires global scratch allocation "
+                            "before LLVM lowering");
+    int64_t scratchOffsetValue = scratchOffsetAttr.getInt();
+    if (scratchOffsetValue < 0 ||
+        scratchOffsetValue > std::numeric_limits<int32_t>::max())
+      return op.emitOpError("grid scratch offset is out of i32 range");
+    int32_t scratchOffset = static_cast<int32_t>(scratchOffsetValue);
 
     auto func = op->getParentOfType<LLVM::LLVMFuncOp>();
     if (!func) {
@@ -208,27 +211,100 @@ struct DistributedBarrierOpConversion
 
     auto globalI32PtrTy =
         LLVM::LLVMPointerType::get(ctx, globalPtrTy.getAddressSpace());
+    Value blockIdX, blockIdY, blockIdZ, gridDimX, gridDimY, gridDimZ;
+    if (isHCU()) {
+      blockIdX = rewriter.create<ROCDL::BlockIdXOp>(loc, i32Ty);
+      blockIdY = rewriter.create<ROCDL::BlockIdYOp>(loc, i32Ty);
+      blockIdZ = rewriter.create<ROCDL::BlockIdZOp>(loc, i32Ty);
+      // OCKL's dimension getters return size_t, even though the launch counts
+      // and the barrier protocol use 32-bit integers.
+      auto i64Ty = IntegerType::get(ctx, 64);
+      gridDimX = b.trunc(i32Ty, rewriter.create<ROCDL::GridDimXOp>(loc, i64Ty));
+      gridDimY = b.trunc(i32Ty, rewriter.create<ROCDL::GridDimYOp>(loc, i64Ty));
+      gridDimZ = b.trunc(i32Ty, rewriter.create<ROCDL::GridDimZOp>(loc, i64Ty));
+    } else if (isMusa()) {
+      auto musaSreg = [&](StringRef name) -> Value {
+        return LLVM::createLLVMIntrinsicCallOp(rewriter, loc, name, i32Ty, {})
+            .getResult(0);
+      };
+      blockIdX = musaSreg("llvm.musa.read.ptx.sreg.ctaid.x");
+      blockIdY = musaSreg("llvm.musa.read.ptx.sreg.ctaid.y");
+      blockIdZ = musaSreg("llvm.musa.read.ptx.sreg.ctaid.z");
+      gridDimX = musaSreg("llvm.musa.read.ptx.sreg.nctaid.x");
+      gridDimY = musaSreg("llvm.musa.read.ptx.sreg.nctaid.y");
+      gridDimZ = musaSreg("llvm.musa.read.ptx.sreg.nctaid.z");
+    } else {
+#ifdef TRITON_MTHREADS_BACKEND
+      return op.emitOpError(
+          "CUDA NVVM grid ids are unavailable in the MUSA FlagCX build");
+#else
+      blockIdX = rewriter.create<NVVM::BlockIdXOp>(loc, i32Ty);
+      blockIdY = rewriter.create<NVVM::BlockIdYOp>(loc, i32Ty);
+      blockIdZ = rewriter.create<NVVM::BlockIdZOp>(loc, i32Ty);
+      gridDimX = rewriter.create<NVVM::GridDimXOp>(loc, i32Ty);
+      gridDimY = rewriter.create<NVVM::GridDimYOp>(loc, i32Ty);
+      gridDimZ = rewriter.create<NVVM::GridDimZOp>(loc, i32Ty);
+#endif
+    }
+    Value linearBlockId = blockIdZ;
+    linearBlockId = b.add(b.mul(linearBlockId, gridDimY), blockIdY);
+    linearBlockId = b.add(b.mul(linearBlockId, gridDimX), blockIdX);
+
+    Value groupIndex = b.i32_val(0);
+    Value localRank = b.i32_val(0);
+    if (isAxisGroup) {
+      int32_t stride = 1;
+      SmallVector<int32_t> strides(domainShape.size(), 1);
+      for (int32_t axis = static_cast<int32_t>(domainShape.size()) - 1;
+           axis >= 0; --axis) {
+        strides[axis] = stride;
+        stride *= domainShape[axis];
+      }
+      for (int32_t axis = 0; axis < static_cast<int32_t>(domainShape.size());
+           ++axis) {
+        Value coord = linearBlockId;
+        if (strides[axis] != 1)
+          coord = b.udiv(coord, b.i32_val(strides[axis]));
+        // Unit dimensions still need coordinate zero: retaining the quotient
+        // selects a different counter for CTAs in the same barrier group.
+        coord = b.urem(coord, b.i32_val(domainShape[axis]));
+        int32_t extent = extentByAxis[axis];
+        int32_t groupsOnAxis = domainShape[axis] / extent;
+        Value groupCoord = coord;
+        if (extent != 1)
+          groupCoord = b.udiv(coord, b.i32_val(extent));
+        groupIndex =
+            b.add(b.mul(groupIndex, b.i32_val(groupsOnAxis)), groupCoord);
+        if (extent != 1) {
+          Value localCoord = b.urem(coord, b.i32_val(extent));
+          localRank = b.add(b.mul(localRank, b.i32_val(extent)), localCoord);
+        }
+      }
+    }
+    Value scratchByteOffset =
+        b.i32_val(scratchOffset + kGridArrivedOffsetBytes);
+    if (isAxisGroup)
+      scratchByteOffset = b.add(
+          scratchByteOffset, b.mul(groupIndex, b.i32_val(kGridScratchBytes)));
     Value arrivedBytePtr =
-        b.gep(globalPtrTy, i8Ty, globalScratchBase,
-              b.i32_val(scratchOffset + kGridArrivedOffsetBytes));
+        b.gep(globalPtrTy, i8Ty, globalScratchBase, scratchByteOffset);
     Value arrivedPtr = b.bitcast(arrivedBytePtr, globalI32PtrTy);
 
     Value threadId = getThreadId(rewriter, loc);
     Value isThread0 = b.icmp_eq(threadId, b.i32_val(0));
-    Value blockIdX = rewriter.create<NVVM::BlockIdXOp>(loc, i32Ty);
-    Value blockIdY = rewriter.create<NVVM::BlockIdYOp>(loc, i32Ty);
-    Value blockIdZ = rewriter.create<NVVM::BlockIdZOp>(loc, i32Ty);
-    Value isBlock0X = b.icmp_eq(blockIdX, b.i32_val(0));
-    Value isBlock0Y = b.icmp_eq(blockIdY, b.i32_val(0));
-    Value isBlock0Z = b.icmp_eq(blockIdZ, b.i32_val(0));
-    Value isBlock0 = b.and_(b.and_(isBlock0X, isBlock0Y), isBlock0Z);
+    Value isBlock0;
+    if (isAxisGroup) {
+      isBlock0 = b.icmp_eq(localRank, b.i32_val(0));
+    } else {
+      isBlock0 = b.and_(b.and_(b.icmp_eq(blockIdX, b.i32_val(0)),
+                               b.icmp_eq(blockIdY, b.i32_val(0))),
+                        b.icmp_eq(blockIdZ, b.i32_val(0)));
+    }
     Value workerPred = isThread0;
 
-    Value gridDimX = rewriter.create<NVVM::GridDimXOp>(loc, i32Ty);
-    Value gridDimY = rewriter.create<NVVM::GridDimYOp>(loc, i32Ty);
-    Value gridDimZ = rewriter.create<NVVM::GridDimZOp>(loc, i32Ty);
     Value totalCTAs = b.mul(gridDimX, gridDimY);
     totalCTAs = b.mul(totalCTAs, gridDimZ);
+    Value expectedCTAs = isAxisGroup ? b.i32_val(participantCount) : totalCTAs;
 
     Block *curBlock = rewriter.getInsertionBlock();
     Block *endBlock = curBlock->splitBlock(rewriter.getInsertionPoint());
@@ -239,16 +315,45 @@ struct DistributedBarrierOpConversion
     Block *workerDoneBlock = rewriter.createBlock(endBlock);
 
     rewriter.setInsertionPointToEnd(curBlock);
+    // Every workitem must publish its global writes before the workgroup's
+    // representative announces arrival, including writes from other waves.
+    if (isMusa()) {
+      // MUSA llc cannot select LLVM AtomicFence; use the device membar.
+      LLVM::createLLVMIntrinsicCallOp(rewriter, loc, "llvm.musa.membar.gl",
+                                      TypeRange{}, {});
+    } else if (usesLlvmAtomics()) {
+      // LLVM FenceOp requires an explicit syncscope attr in this MLIR revision.
+      auto syncscope = rewriter.getStringAttr(isHCU() ? "agent" : "");
+      rewriter.create<LLVM::FenceOp>(loc, TypeRange{},
+                                     LLVM::AtomicOrdering::release, syncscope);
+    }
     rewriter.create<mlir::gpu::BarrierOp>(loc);
     rewriter.create<LLVM::CondBrOp>(loc, workerPred, workBlock, ValueRange{},
                                     doneBlock, ValueRange{});
 
     rewriter.setInsertionPointToEnd(workBlock);
-    Value expectedMinusOne = b.sub(totalCTAs, b.i32_val(1));
+    Value expectedMinusOne = b.sub(expectedCTAs, b.i32_val(1));
     Value gpuMasterAdd = b.sub(b.i32_val(0x80000000u), expectedMinusOne);
     Value nb = b.select(isBlock0, gpuMasterAdd, b.i32_val(1));
 
     auto emitAtomAddReleaseGpu = [&](Value ptr, Value addVal) -> Value {
+      if (usesLlvmAtomics()) {
+        if (isHCU())
+          return rewriter.create<LLVM::AtomicRMWOp>(
+              loc, LLVM::AtomicBinOp::add, ptr, addVal,
+              LLVM::AtomicOrdering::release, StringRef("agent"));
+        // MUSA: avoid release ordering (expands to AtomicFence, unsupported).
+        // Visibility relies on llvm.musa.membar.gl around the CTA barrier.
+        auto ordering = isMusa() ? LLVM::AtomicOrdering::monotonic
+                                 : LLVM::AtomicOrdering::release;
+        return rewriter.create<LLVM::AtomicRMWOp>(loc, LLVM::AtomicBinOp::add,
+                                                  ptr, addVal, ordering);
+      }
+#ifdef TRITON_MTHREADS_BACKEND
+      (void)ptr;
+      (void)addVal;
+      llvm_unreachable("PTX atomics unavailable in MUSA FlagCX build");
+#else
       ::mlir::triton::PTXBuilder ptxBuilder;
       auto &atom = *ptxBuilder.create<>("atom.add.release.gpu.u32");
       auto *dstOpr = ptxBuilder.newOperand("=r", /*init=*/true);
@@ -256,14 +361,34 @@ struct DistributedBarrierOpConversion
       auto *addOpr = ptxBuilder.newOperand(addVal, "r");
       atom(dstOpr, ptrOpr, addOpr);
       return ptxBuilder.launch(rewriter, loc, i32Ty);
+#endif
     };
     auto emitLoadAcquireGpu = [&](Value ptr) -> Value {
+      if (usesLlvmAtomics()) {
+        auto load = rewriter.create<LLVM::LoadOp>(loc, i32Ty, ptr);
+        // MUSA: same as atom add — no acquire (AtomicFence).
+        load.setOrdering(isMusa() ? LLVM::AtomicOrdering::monotonic
+                                  : LLVM::AtomicOrdering::acquire);
+        // MUSA needs musa_device scope so polls observe arrivals from other
+        // CTAs.
+        if (isMusa())
+          load.setSyncscope("musa_device");
+        else if (isHCU())
+          load.setSyncscope("agent");
+        load.setAlignment(4);
+        return load;
+      }
+#ifdef TRITON_MTHREADS_BACKEND
+      (void)ptr;
+      llvm_unreachable("PTX atomics unavailable in MUSA FlagCX build");
+#else
       ::mlir::triton::PTXBuilder ptxBuilder;
       auto &ld = *ptxBuilder.create<>("ld.acquire.gpu.u32");
       auto *dstOpr = ptxBuilder.newOperand("=r", /*init=*/true);
       auto *ptrOpr = ptxBuilder.newAddrOperand(ptr, "l");
       ld(dstOpr, ptrOpr);
       return ptxBuilder.launch(rewriter, loc, i32Ty);
+#endif
     };
 
     Value oldArrive = emitAtomAddReleaseGpu(arrivedPtr, nb);
@@ -287,12 +412,29 @@ struct DistributedBarrierOpConversion
 
     rewriter.setInsertionPointToStart(endBlock);
     rewriter.create<mlir::gpu::BarrierOp>(loc);
+    if (isMusa()) {
+      LLVM::createLLVMIntrinsicCallOp(rewriter, loc, "llvm.musa.membar.gl",
+                                      TypeRange{}, {});
+    } else if (usesLlvmAtomics()) {
+      auto syncscope = rewriter.getStringAttr(isHCU() ? "agent" : "");
+      rewriter.create<LLVM::FenceOp>(loc, TypeRange{},
+                                     LLVM::AtomicOrdering::acquire, syncscope);
+      if (isHCU()) {
+        rewriter.modifyOpInPlace(mod, [&] {
+          mod->setAttr("tle.has_grid_barrier", rewriter.getBoolAttr(true));
+        });
+      }
+    }
     rewriter.eraseOp(op);
     return success();
   }
 
   LogicalResult lowerSubmeshBarrier(tle::DistributedBarrierOp op,
                                     ConversionPatternRewriter &rewriter) const {
+#ifdef TRITON_MTHREADS_BACKEND
+    (void)rewriter;
+    return op.emitOpError("cluster submesh barriers are not supported on MUSA");
+#else
     auto maskAttr = op->getAttrOfType<DenseI32ArrayAttr>(kGroupMaskAttr);
     if (!maskAttr) {
       return op.emitOpError("submesh lowering requires static group_mask attr");
@@ -460,6 +602,7 @@ struct DistributedBarrierOpConversion
     rewriter.create<mlir::gpu::BarrierOp>(loc);
     rewriter.eraseOp(op);
     return success();
+#endif
   }
 
   LogicalResult
@@ -522,8 +665,22 @@ struct DistributedBarrierOpConversion
     if (op->getAttrOfType<StringAttr>(kSpaceAttr))
       return lowerFlagCxSpaceBarrier(op, adaptor, rewriter);
 
+    if (isHCU() || isMusa()) {
+      auto kind = op.getGroupKindAttr();
+      if (!kind ||
+          (kind.getValue() != "grid" && kind.getValue() != "grid_axis"))
+        return op.emitOpError(
+            "cluster and cluster submesh barriers are not supported on this "
+            "backend");
+      auto mod = op->getParentOfType<ModuleOp>();
+      if (auto numCTAs = mod->getAttrOfType<IntegerAttr>("ttg.num-ctas"))
+        if (numCTAs.getInt() != 1)
+          return op.emitOpError("grid barrier requires num_ctas=1");
+      return lowerGridBarrier(op, rewriter);
+    }
+
     if (auto kindAttr = op->getAttrOfType<StringAttr>(kGroupKindAttr)) {
-      if (kindAttr.getValue() == "grid")
+      if (kindAttr.getValue() == "grid" || kindAttr.getValue() == "grid_axis")
         return lowerGridBarrier(op, rewriter);
       if (kindAttr.getValue() == "submesh")
         return lowerSubmeshBarrier(op, rewriter);
@@ -537,6 +694,7 @@ struct DistributedBarrierOpConversion
 
 void tle::populateDistributedBarrierOpToLLVMPatterns(
     LLVMTypeConverter &typeConverter, RewritePatternSet &patterns,
-    PatternBenefit benefit) {
-  patterns.add<DistributedBarrierOpConversion>(typeConverter, benefit);
+    PatternBenefit benefit, const TargetInfoBase *targetInfo) {
+  patterns.add<DistributedBarrierOpConversion>(typeConverter, benefit,
+                                               targetInfo);
 }

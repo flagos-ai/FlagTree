@@ -11,6 +11,7 @@
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/Support/MathExtras.h"
 #include <optional>
 #include <string>
 #include <utility>
@@ -664,7 +665,8 @@ getSoftmaxExecutableSpec(plan::KernelOp op) {
   if (!view.isPattern("softmax") || !kind || *kind != "softmax" || !n ||
       !isPositiveMultipleOf16(*n) || !out || *out != 0 || !input || *input != 1)
     return std::nullopt;
-  return SoftmaxExecutableSpec{view.kernelName().str(), *n / 16};
+  return SoftmaxExecutableSpec{view.kernelName().str(),
+                               static_cast<int64_t>(llvm::divideCeil(*n, 256))};
 }
 
 struct ConvKxKExecutableSpec {
@@ -809,6 +811,9 @@ static LogicalResult buildAdd(plan::KernelOp op, PatternRewriter &rewriter,
 }
 
 static std::optional<ExecutableBuildSpec> matchGemm(plan::KernelOp op) {
+  if (op.getShape().get("pl") || op.getEmission().get("pl"))
+    return std::nullopt; // Packed weights and per-core outputs require the PL
+                         // emitter.
   if (std::optional<GemmExecutableSpec> gemm = getGemmExecutableSpec(op)) {
     ExecutableBuildSpec spec{ExecutableBuildKind::Gemm, gemm->kernelName};
     spec.gemmShape = gemm->shape;

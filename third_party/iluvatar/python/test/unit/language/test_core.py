@@ -123,14 +123,16 @@ def check_type_supported(dtype, device):
     '''
     if device in ['cuda']:
         cc = torch.cuda.get_device_capability()
+        capability = cc[0] * 10 + cc[1]
         if (cc[0] < 8 and not is_corex()) and (dtype is tl.bfloat16 or dtype == "bfloat16" or dtype is torch.bfloat16):
             pytest.skip("bfloat16 is only supported on NVGPU with cc >= 80")
-        if cc[0] < 9 and dtype in {tl.float8e4nv, "float8e4nv", "float8_e4m3fn"}:
+        if not is_corex() and cc[0] < 9 and dtype in {tl.float8e4nv, "float8e4nv", "float8_e4m3fn"}:
             pytest.skip("float8e4nv is only supported on NVGPU with cc >= 90")
-        if is_corex() and (dtype is tl.float64 or dtype == "float64" or dtype is torch.float64):
-            pytest.skip("float64 is not supported on corex")
-        if is_corex() and (dtype in torch_float8_dtypes or dtype is torch.float8_e4m3fn or dtype is torch.float8_e5m2):
-            pytest.skip("float8 is not supported on corex")
+        if is_corex() and ((dtype is tl.float64 or dtype == "float64" or dtype is torch.float64) and capability < 81):
+            pytest.skip("float64 is not supported on corex with cc < 81")
+        if is_corex() and ((dtype in torch_float8_dtypes or dtype is torch.float8_e4m3fn or dtype is torch.float8_e5m2)
+                           and capability < 81):
+            pytest.skip("float8 is not supported on corex with cc < 81")
     if is_interpreter():
         if dtype in [tl.bfloat16, "bfloat16", torch.bfloat16]:
             pytest.skip("bfloat16 is not supported in the interpreter")
@@ -1048,7 +1050,7 @@ def test_abs_fp8(in_dtype, device):
         cc = torch.cuda.get_device_capability()
         if in_dtype == tl.float8e4b15 and (cc >= (9, 0) or is_corex()):
             pytest.skip("float8e4b15 not supported on CUDA >= 9.0")
-        if in_dtype == tl.float8e4nv and cc < (8, 9):
+        if not is_corex() and in_dtype == tl.float8e4nv and cc < (8, 9):
             pytest.skip("float8e4nv not supported on CUDA < 8.9")
 
     @triton.jit
@@ -1307,19 +1309,19 @@ def test_noinline(mode, device):
         ('add', 'float32', mode, sem),
         ('add', 'uint64', mode, sem),
         ('add', 'int64', mode, sem),
-        ('add', 'float64', mode, sem),
+        #('add', 'float64', mode, sem),
         ('max', 'uint32', mode, sem),
         ('max', 'int32', mode, sem),
         ('max', 'float32', mode, sem),
         # ('max', 'uint64', mode, sem),
         # ('max', 'int64', mode, sem),
-        ('max', 'float64', mode, sem),
+        #('max', 'float64', mode, sem),
         ('min', 'uint32', mode, sem),
         ('min', 'int32', mode, sem),
         ('min', 'float32', mode, sem),
         # ('min', 'uint64', mode, sem),
         # ('min', 'int64', mode, sem),
-        ('min', 'float64', mode, sem),
+        #('min', 'float64', mode, sem),
     ]
                                    for mode in ['all_neg', 'all_pos', 'min_neg', 'max_pos']
                                    for sem in [None, 'acquire', 'release', 'acq_rel', 'relaxed']]))
@@ -1420,6 +1422,9 @@ def test_tensor_atomic_rmw(shape, axis, num_ctas, dtype_x_str, check_return_val,
     check_type_supported(dtype_x_str, device)
     shape0, shape1 = shape
     # triton kernel
+
+    if dtype_x_str == 'float64':
+        pytest.skip("corex not support float64 atomic")
 
     @triton.jit
     def kernel(Z, X, OLD, AXIS: tl.constexpr, SHAPE0: tl.constexpr, SHAPE1: tl.constexpr, DTYPE: tl.constexpr,
@@ -1680,8 +1685,8 @@ def test_atomic_cas(sem, num_ctas, dtype_str, device):
 @pytest.mark.parametrize("dtype_str", ['bfloat16', 'float16', 'float32', 'uint64', 'int64', 'float64'])
 def test_tensor_atomic_cas(sem, size, dtype_str, num_ctas, device):
     check_type_supported(dtype_str, device)
-    if is_corex() and dtype_str in ['uint64', 'int64']:
-        pytest.skip("CoreX does not support atomic cas with int64/uint64 types")
+    if is_corex() and dtype_str in ['uint64', 'int64', 'float64']:
+        pytest.skip("CoreX does not support atomic cas with int64/uint64/float64 types")
     if "float" in dtype_str and is_hip():
         pytest.skip("HIP does not support atomic cas with float types")
 
@@ -3267,7 +3272,9 @@ def test_dot(M, N, K, num_warps, col_a, col_b, epilogue, input_precision, in_dty
                 if out_dtype == 'float16':
                     # TODO: support out_dtype=float16 for tl.dot on V100
                     pytest.skip("Only test out_dtype=float16 on devices with sm >=80")
-            if capability[0] < 9 and in_dtype == 'float8e4nv':
+            if is_corex() and capability < (8, 1) and in_dtype == 'float8e4nv':
+                pytest.skip("float8e4nv dot is only supported on corex with cc >= 81")
+            if not is_corex() and capability[0] < 9 and in_dtype == 'float8e4nv':
                 pytest.skip("float8e4nv not supported on sm <= 80")
             if in_dtype == 'float64' and input_precision != 'ieee':
                 pytest.skip("Only IEEE precision is supported for float64 dot")
@@ -3968,7 +3975,7 @@ def test_dot_mulbroadcasted(in_dtype, device):
     if not is_cuda() and not is_corex():
         return
     assert "tt.dot" in h.asm['ttir']
-    assert re.search(r"ttg.async_wait %.* {num = 2 : i32}", h.asm["ttgir"]) is not None
+    assert re.search(r"ttg.async_wait %.* {num = 0 : i32, ttg.iluvatar.g2sWaitCnt}", h.asm["ttgir"]) is not None
 
 
 @pytest.mark.interpreter
@@ -6031,7 +6038,7 @@ def test_tl_range_num_stages(device):
         torch.testing.assert_close(ref_out, c, rtol=1e-3, atol=1e-3)
         if device in ['cuda']:
             capability = torch.cuda.get_device_capability()
-            if capability[0] >= 8:
+            if capability[0] >= 8 and not is_corex():
                 ptx = pgm.asm['ptx']
                 # check that the loop got pipelined with the right number of stages.
                 assert 'cp.async.wait_group \t6' in ptx

@@ -105,19 +105,22 @@ tle.gpu.* -> tile.* / !tile.buf -> CommonIRToTTGIR -> 原生 TTGIR
 `CommonIRToTTGIR` pass 必须在进入后续 TTGIR 管线前，消除全部 `tile.*`、
 `!tile.buf` 以及临时的 buffer-to-memdesc 桥接。
 
-此路径在构建时选择，默认关闭，目前只支持默认 NVIDIA 后端。
-将官方 [FLIR](https://github.com/flagos-ai/flir) `main` 分支的兼容版本放到
-`third_party/flir`，然后构建 FlagTree：
+默认情况下，`enflame` / `hcu` / `iluvatar` / `metax` / `mthreads` 构建会自动下载
+[FLIR](https://github.com/flagos-ai/flir) 到 `third_party/flir`，并编译 CommonIR 支持。
+`ascend` 和 `tsingmicro` 构建也依赖 FLIR。NVIDIA 与 AMD 构建默认不编译 CommonIR；如需在 NVIDIA 上启用，
+请在安装时设置 `FLAGTREE_COMMON_IR=1`：
 
 ```bash
-git clone https://github.com/flagos-ai/flir.git third_party/flir
 FLAGTREE_COMMON_IR=1 python -m pip install -e . --no-build-isolation
+python test/CommonIR/native_matmul_gpu.py
 ```
 
-环境变量 `FLAGTREE_COMMON_IR` 设置内部 CMake 变量 `FLAGTREE_COMMON_IR_ENABLED`。
-开启时，C++ 构建定义 `__FLAGTREE_COMMON_IR__`，向 Python 暴露一个统一的能力查询接口，
-并仅在此构建中注册 CommonIR dialect 和 conversion pass。不要同时设置 `FLAGTREE_BACKEND`。
-在原生路径和 CommonIR 路径之间切换需要重新构建 FlagTree，这不是逐 kernel 的运行时选项。
+- **构建期**：`FLAGTREE_COMMON_IR=0` 可跳过 CommonIR 的编译（NVIDIA / AMD 默认即为关闭）。
+- **运行期**：构建中已包含 CommonIR 支持时，**默认走 CommonIR 路径**；如需退回原生
+  TTGIR 路径，请在启动进程前设置 `FLAGTREE_COMMON_IR=0`。若构建未包含 CommonIR，
+  运行期始终走原生路径，该变量不起作用。
+
+> 注：NVIDIA 的 CommonIR 适配仍在进行中，当前暂未默认开启，后续 PR 会恢复。
 
 支持的 GPU buffer 形式如下：
 
@@ -145,7 +148,7 @@ CommonIR 构建目前会对下列形式给出明确的前端错误，而不是�
 
 - 带 alias 的 `tle.gpu.alloc` buffer；
 - 带 mask 的 `tle.gpu.copy`，或在 GM 到 shared 的 TMA 拷贝之外使用完成屏障；
-- remote-buffer `tle.gpu.local_ptr`；
+- CUDA SM90 及以上线程块集群以外的远端缓冲区 `tle.gpu.local_ptr`；
 - 普通指针拷贝携带 offsets（应改为对指针操作数本身添加偏移）。
 
 构建完成后，可运行以下针对性检查：
@@ -472,12 +475,11 @@ def remote(
                                # 缺省为 "cluster"
     dtype=None,                # tl.dtype；cluster 路径可选，省略时从输入推导；
                                # device/node 路径必填
-    offset=None,               # Python int 或整数标量 tensor；device 路径必填；
-                               # cluster/node 路径不支持（省略）
-    coopkind=None,             # node 路径可选："thread" | "warp" | "block" 或 GroupKind；
-                               # 缺省为 GroupKind.BLOCK；cluster/device 路径不支持（省略）
-    context_id=0,              # node 路径可选：[0, INT32_MAX] 内的编译期整数，缺省为 0；
-                               # cluster/device 路径不支持（省略）
+    offset=None,               # Python int 或整数标量 tensor，仅 device 直接指针访问需要
+    coopkind=None,             # FlagCX put/get 可选 "thread" | "warp" | "block" 或 GroupKind
+                               # 缺省为 GroupKind.BLOCK
+    context_id=0,              # FlagCX put/get 可选 [0, INT32_MAX] 内的编译期整数，缺省为 0
+    mode=None,                 # "copy" 为 device 路径显式选择 FlagCX put/get
 ):
     """
     cluster 指针输入返回 cluster remote pointer，buffered_tensor 输入返回
@@ -493,7 +495,7 @@ cluster 路径面向同一线程块 cluster（CTA cluster）内跨 Block 的共�
 - shared-memory 指针（标量或 tensor）：直接返回 cluster 地址空间的远端指针，可参与 `tl.load` / `tl.store`，输入为 block tensor 时保留 shape；
 - tle buffered_tensor：返回 remote-marked buffer，再用 `tle.gpu.local_ptr(...)` 物化远端指针视图。
 
-`shard_id` 是 cluster 内目标 Block 的 id；传 `scope` 时由 mesh 线性化坐标，并会按 mesh 推断 launch cluster 维度（要求 `num_ctas=1`，一个 program 映射一个 Block）。对已是 cluster-shared 空间的指针，`shard_id=0` 时直接返回本地访问。cluster / device 路径不支持 node 专用参数 `coopkind` / `context_id`。
+`shard_id` 是 cluster 内目标 Block 的 id；传 `scope` 时由 mesh 线性化坐标，并会按 mesh 推断 launch cluster 维度（要求 `num_ctas=1`，一个 program 映射一个 Block）。对已是 cluster-shared 空间的指针，`shard_id=0` 时直接返回本地访问。
 
 示例（读邻居 Block 的 SMEM tile）：
 
@@ -506,9 +508,9 @@ vals = tl.load(remote_ptr)
 
 ###### Device 路径（节点内跨 GPU 通信，NVLink P2P）
 
-device 路径面向同一节点内 GPU 之间、经 FlagCX 注册窗口（对称内存）的直接内存访问（NVLink P2P）。与 node 路径类似，`tensor` 传 `create_dist_tensor` 返回的 `DistributedRtContext`，但返回的是普通全局地址空间的远端指针，`offset` 参数**必填**——指定远端窗口内的元素偏移（Python int 或标量整数 tensor，内部归一为 i64）。
+device 路径默认通过 FlagCX 注册窗口（对称内存）直接访问同一节点内其他 GPU 的内存（NVLink P2P）。`tensor` 传 `create_dist_tensor` 返回的 `DistributedRtContext`，返回值是普通全局地址空间的远端指针。`offset` 指定远端窗口内的元素偏移，此时**必填**（Python int 或标量整数 tensor，内部归一为 i64）。
 
-与 node 路径的关键区别：device 路径的远端指针就是普通全局指针，后续 `tl.load` / `tl.store` 支持任意的 tiled / 多维访存，**没有"仅连续传输"的限制**；偏移基准由 `offset` 一次固定，之后的指针运算按普通全局指针处理。
+默认的直接指针访问支持 tiled / 多维 `tl.load` 和 `tl.store`。`offset` 固定偏移基准，之后的指针运算按普通全局指针处理。
 
 示例（把本地输入分片 scatter 到节点内对端 GPU）：
 
@@ -522,9 +524,26 @@ scatter_ptrs = (remote_base +
 tl.store(scatter_ptrs, values, mask=scatter_row_mask & col_mask)
 ```
 
+在 NVIDIA 后端，设置 `FLAGCX_LOAD=ON` 或显式传入 `mode="copy"`，可将 `space="device"` 上配对的 `tl.load` / `tl.store` 编译为节点内 FlagCX put/get。`shard_id` 使用节点内 rank，元素偏移加在返回的指针上。拷贝遵循下文 node 路径的连续区间和 load/store 配对约束。
+
+两条 device 路径都将整数 `shard_id` 解释为节点内 rank，将元组解释为 `scope` 中的坐标。例如，在主机端创建 `scope = tle.device_mesh({"device": 4})[2:4]` 后，`shard_id=(0,)` 对应节点内 rank 2，`shard_id=0` 仍对应节点内 rank 0。
+
 ###### Node 路径（node 间通信，FlagCX/RDMA）
 
 node 路径面向跨节点点对点传输，数据面基于 FlagCX 注册内存（对称窗口）。
+
+**HCU 后端：通信接口选择与环境连通性。** 在 HCU 后端使用 FlagCX/RDMA 通信时，应确保各 rank 所选的 SHCA 接口之间具备任务所需的网络连通性。在采用网络平面隔离的部署环境中，仅按 GPU 就近选择通信接口，可能选到无法互通的 SHCA，从而导致通信失败。
+
+例如，在本地测试环境中，由于网络隔离配置，`{shca_0, shca_3}` 与 `{shca_1, shca_2}` 分别组内互通、组间不通。该现象与具体部署环境有关，并非 HCU 后端的普遍限制；其他用户环境可能不存在此问题。下表中行表示发送端，列表示接收端（`PASS`：可通信；`FAIL`：不通）。
+
+| 发送端 / 接收端 | `shca_0` | `shca_1` | `shca_2` | `shca_3` |
+| --- | --- | --- | --- | --- |
+| `shca_0` | PASS | FAIL | FAIL | PASS |
+| `shca_1` | FAIL | PASS | PASS | FAIL |
+| `shca_2` | FAIL | PASS | PASS | FAIL |
+| `shca_3` | PASS | FAIL | FAIL | PASS |
+
+若遇到类似情况，应验证实际选用接口的连通性，并调整接口选择或检查网络配置。具体接口编号与分组应以实际环境为准。
 
 当前版本**仅支持连续数据传输**，使用前请注意：
 

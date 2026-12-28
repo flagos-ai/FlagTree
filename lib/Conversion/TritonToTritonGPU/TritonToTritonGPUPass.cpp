@@ -31,8 +31,10 @@
 #include "mlir/Transforms/DialectConversion.h"
 #ifdef __TLE__
 #include "tle/dialect/include/IR/Dialect.h"
+#include "triton/Dialect/TritonGPU/IR/ExplicitLayout.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/PriorityWorklist.h"
+#include "llvm/ADT/STLExtras.h"
 #endif
 #include "triton/Conversion/TritonToTritonGPU/Passes.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
@@ -61,6 +63,17 @@ static void addNamedAttrs(Operation *op, DictionaryAttr dictAttrs) {
 }
 
 #ifdef __TLE__
+
+// An inferred CUDA layout follows the type if RLC rewrites the producer.
+// Only set_layout itself imposes a persistent result encoding.
+static void setTleResultLayoutHint(OpResult result, Attribute encoding) {
+  if (usesCudaLayoutHints(result.getOwner()) &&
+      !getTleExplicitValueEncoding(result))
+    setTleInferredResultEncoding(result);
+  else
+    setTleExplicitResultEncoding(result, encoding);
+}
+
 struct TleEncodingInfo {
   Attribute encoding;
   bool mayVary = false;
@@ -76,7 +89,8 @@ static bool tleEncodingsMayVary(Operation *op) {
 static LogicalResult mergeTleEncodingInfo(TleEncodingInfo oldInfo,
                                           TleEncodingInfo newInfo,
                                           Operation *op,
-                                          TleEncodingInfo &merged) {
+                                          TleEncodingInfo &merged,
+                                          Value diagnosticValue = {}) {
   if (!oldInfo) {
     merged = newInfo;
     return success();
@@ -103,26 +117,38 @@ static LogicalResult mergeTleEncodingInfo(TleEncodingInfo oldInfo,
     return success();
   }
 
-  op->emitOpError("found conflicting TLE encoding hints for value:\n  ")
-      << oldInfo.encoding << "\nand\n  " << newInfo.encoding;
+  InFlightDiagnostic diagnostic =
+      op->emitOpError("found conflicting TLE encoding hints");
+  if (diagnosticValue)
+    diagnostic << " for SSA value " << diagnosticValue;
+  diagnostic << ":\n  " << oldInfo.encoding << "\nand\n  " << newInfo.encoding;
   return failure();
 }
 
-static LogicalResult
-updateTleEncoding(ArrayRef<Value> values, TleEncodingInfo info, FuncOp func,
-                  llvm::MapVector<Value, TleEncodingInfo> &valueToEncoding,
-                  llvm::PriorityWorklist<Value> &worklist) {
+using TleEncodingMap = llvm::MapVector<Value, TleEncodingInfo>;
+using TleEncodingWorklist = llvm::PriorityWorklist<Value>;
+
+static LogicalResult updateTleEncoding(ArrayRef<Value> values,
+                                       TleEncodingInfo info, FuncOp func,
+                                       TleEncodingMap &valueToEncoding,
+                                       TleEncodingWorklist &worklist) {
   for (Value value : values) {
     if (!isa<RankedTensorType>(value.getType()))
       continue;
 
     auto [it, inserted] = valueToEncoding.insert({value, info});
     if (!inserted) {
-      Operation *defOp = value.getDefiningOp();
-      Operation *diagOp = defOp ? defOp : func.getOperation();
+      Operation *diagOp = value.getDefiningOp();
+      if (!diagOp)
+        if (auto blockArg = dyn_cast<BlockArgument>(value))
+          diagOp = blockArg.getOwner()->getParentOp();
+      if (!diagOp)
+        diagOp = func.getOperation();
       TleEncodingInfo merged;
-      if (failed(mergeTleEncodingInfo(it->second, info, diagOp, merged)))
+      if (failed(
+              mergeTleEncodingInfo(it->second, info, diagOp, merged, value))) {
         return failure();
+      }
       if (merged.encoding == it->second.encoding &&
           merged.mayVary == it->second.mayVary)
         continue;
@@ -133,19 +159,61 @@ updateTleEncoding(ArrayRef<Value> values, TleEncodingInfo info, FuncOp func,
   return success();
 }
 
+// Pure tensor sources are layout-polymorphic. CSE may share them across
+// explicit layout domains, so each use needs its own source before hints are
+// propagated. Later CSE can merge copies that receive the same encoding.
+static void rematerializeSharedTleLayoutSources(FuncOp func) {
+  SmallVector<Operation *> sources;
+  func.walk([&](Operation *op) {
+    if (!isa<arith::ConstantOp, triton::MakeRangeOp, triton::SplatOp>(op) ||
+        op->getNumResults() != 1 ||
+        !isa<RankedTensorType>(op->getResult(0).getType()) ||
+        !op->getResult(0).hasNUsesOrMore(2))
+      return;
+    sources.push_back(op);
+  });
+  for (Operation *source : sources) {
+    SmallVector<OpOperand *> uses;
+    for (OpOperand &use : source->getResult(0).getUses())
+      uses.push_back(&use);
+    for (OpOperand *use : llvm::drop_begin(uses)) {
+      OpBuilder builder(use->getOwner());
+      use->set(builder.clone(*source)->getResult(0));
+    }
+  }
+}
+
+// A while has two independent signatures. Initial operands and after-region
+// yields feed the before arguments; condition operands feed the after arguments
+// and results. They need not have the same arity, type, or encoding.
+static SmallVector<Value> getTleWhileTiedArgs(scf::WhileOp op, unsigned index,
+                                              bool before) {
+  if (before)
+    return {op.getOperand(index), op.getBeforeArguments()[index],
+            op.getYieldOp().getOperand(index)};
+  return {op.getResult(index), op.getAfterArguments()[index],
+          op.getConditionOp().getArgs()[index]};
+}
+
 static LogicalResult propagateTleEncodingHints(FuncOp func) {
+  SmallVector<tle::SetLayoutOp> hints;
+  func.walk([&](tle::SetLayoutOp op) { hints.push_back(op); });
+  if (hints.empty())
+    return success();
+  rematerializeSharedTleLayoutSources(func);
+
   llvm::SmallVector<std::pair<Value, TleEncodingInfo>> seedEncodings;
-  func.walk([&](tle::SetLayoutOp op) {
+  for (tle::SetLayoutOp op : hints) {
     seedEncodings.push_back(
         {op.getSrc(), TleEncodingInfo{op.getTargetEncoding(), true}});
     seedEncodings.push_back(
         {op.getResult(), TleEncodingInfo{op.getTargetEncoding(), false}});
-  });
+  }
   if (seedEncodings.empty())
     return success();
 
-  llvm::MapVector<Value, TleEncodingInfo> valueToEncoding;
-  llvm::PriorityWorklist<Value> worklist;
+  TleEncodingMap valueToEncoding;
+  TleEncodingWorklist worklist;
   for (auto &[value, info] : seedEncodings) {
     if (failed(
             updateTleEncoding({value}, info, func, valueToEncoding, worklist)))
@@ -159,16 +227,48 @@ static LogicalResult propagateTleEncodingHints(FuncOp func) {
 
     for (OpOperand &use : value.getUses()) {
       Operation *op = use.getOwner();
+      if (auto raw = dyn_cast<tle::DSLRegionOp>(op)) {
+        if (raw.getBody().empty()) {
+          for (auto [i, idx] : llvm::enumerate(raw.getOutputOperandIndices())) {
+            if (idx == use.getOperandNumber() &&
+                failed(updateTleEncoding({raw.getResult(i)}, info, func,
+                                         valueToEncoding, worklist)))
+              return failure();
+          }
+        }
+        continue;
+      }
+      // A memory access owns its data layout. Shared addresses and masks are
+      // converted at that boundary instead of joining independent accesses.
+      if (isa<triton::LoadOp, triton::StoreOp>(op))
+        continue;
       if (isa<scf::ForOp, scf::WhileOp>(op)) {
         int offset = 3 * isa<scf::ForOp>(op);
-        auto tiedArgs = getTiedArgs(op, use.getOperandNumber() - offset);
+        int tiedIndex = static_cast<int>(use.getOperandNumber()) - offset;
+        if (tiedIndex < 0)
+          continue;
+        auto tiedArgs =
+            isa<scf::WhileOp>(op)
+                ? getTleWhileTiedArgs(cast<scf::WhileOp>(op), tiedIndex, true)
+                : getTiedArgs(op, tiedIndex);
         if (failed(updateTleEncoding(tiedArgs, info, func, valueToEncoding,
                                      worklist)))
           return failure();
         continue;
       }
-      if (isa<scf::YieldOp>(op)) {
-        auto tiedArgs = getTiedArgs(op, use.getOperandNumber());
+      if (isa<scf::YieldOp, scf::ConditionOp>(op)) {
+        Operation *parentOp = op->getParentOp();
+        if (!isa_and_nonnull<scf::ForOp, scf::WhileOp, scf::IfOp>(parentOp))
+          continue;
+        int offset = isa<scf::ConditionOp>(op);
+        int tiedIndex = static_cast<int>(use.getOperandNumber()) - offset;
+        if (tiedIndex < 0)
+          continue;
+        auto tiedArgs =
+            isa<scf::WhileOp>(parentOp)
+                ? getTleWhileTiedArgs(cast<scf::WhileOp>(parentOp), tiedIndex,
+                                      isa<scf::YieldOp>(op))
+                : getTiedArgs(parentOp, tiedIndex);
         if (failed(updateTleEncoding(tiedArgs, info, func, valueToEncoding,
                                      worklist)))
           return failure();
@@ -183,6 +283,21 @@ static LogicalResult propagateTleEncodingHints(FuncOp func) {
           return failure();
         continue;
       }
+      if (auto wgmma = dyn_cast<tle::WGMMAOp>(op)) {
+        // Shared/register A and Shared B have independent layouts. Only
+        // the accumulator and async result carry the same tensor encoding.
+        if (use.getOperandNumber() == 2 &&
+            failed(updateTleEncoding({wgmma.getD()}, info, func,
+                                     valueToEncoding, worklist)))
+          return failure();
+        continue;
+      }
+      if (auto wait = dyn_cast<tle::WGMMAWaitOp>(op)) {
+        if (failed(updateTleEncoding({wait.getOutput()}, info, func,
+                                     valueToEncoding, worklist)))
+          return failure();
+        continue;
+      }
       if (isa<tle::SetLayoutOp>(op))
         continue;
 
@@ -194,6 +309,17 @@ static LogicalResult propagateTleEncodingHints(FuncOp func) {
         continue;
       }
 
+      // Scalar results have no encoding (in particular rank-one reductions).
+      if (llvm::none_of(op->getResultTypes(),
+                        [](Type type) { return isa<RankedTensorType>(type); }))
+        continue;
+      // Expanding a different slice axis needs a conversion at that use;
+      // it cannot inherit the source encoding as a view.
+      if (auto expand = dyn_cast<triton::ExpandDimsOp>(op))
+        if (auto slice =
+                dyn_cast<triton::gpu::SliceEncodingAttr>(info.encoding))
+          if (slice.getDim() != expand.getAxis())
+            continue;
       Attribute dstEncoding = inferDstEncoding(op, info.encoding);
       if (!dstEncoding)
         continue;
@@ -206,13 +332,33 @@ static LogicalResult propagateTleEncodingHints(FuncOp func) {
 
     if (auto opResult = dyn_cast<OpResult>(value)) {
       Operation *definingOp = opResult.getOwner();
-      if (isa<scf::ForOp, scf::WhileOp, scf::IfOp>(definingOp)) {
-        auto tiedArgs = getTiedArgs(definingOp, opResult.getResultNumber());
+      if (auto raw = dyn_cast<tle::DSLRegionOp>(definingOp)) {
+        if (raw.getBody().empty()) {
+          unsigned idx =
+              raw.getOutputOperandIndices()[opResult.getResultNumber()];
+          if (failed(updateTleEncoding({raw.getOperand(idx)}, info, func,
+                                       valueToEncoding, worklist)))
+            return failure();
+        }
+      } else if (isa<scf::ForOp, scf::WhileOp, scf::IfOp>(definingOp)) {
+        auto tiedArgs =
+            isa<scf::WhileOp>(definingOp)
+                ? getTleWhileTiedArgs(cast<scf::WhileOp>(definingOp),
+                                      opResult.getResultNumber(), false)
+                : getTiedArgs(definingOp, opResult.getResultNumber());
         if (failed(updateTleEncoding(tiedArgs, info, func, valueToEncoding,
                                      worklist)))
           return failure();
       } else if (isa<triton::DotOpInterface>(definingOp)) {
         if (failed(updateTleEncoding({definingOp->getOperand(2)}, info, func,
+                                     valueToEncoding, worklist)))
+          return failure();
+      } else if (auto wgmma = dyn_cast<tle::WGMMAOp>(definingOp)) {
+        if (failed(updateTleEncoding({wgmma.getC()}, info, func,
+                                     valueToEncoding, worklist)))
+          return failure();
+      } else if (auto wait = dyn_cast<tle::WGMMAWaitOp>(definingOp)) {
+        if (failed(updateTleEncoding({wait.getInput()}, info, func,
                                      valueToEncoding, worklist)))
           return failure();
       } else if (auto localPointers =
@@ -224,7 +370,17 @@ static LogicalResult propagateTleEncodingHints(FuncOp func) {
         if (failed(updateTleEncoding(tensorIndices, info, func, valueToEncoding,
                                      worklist)))
           return failure();
-      } else if (!isa<tle::SetLayoutOp>(definingOp)) {
+      } else if (!isa<tle::SetLayoutOp, triton::LoadOp>(definingOp)) {
+        if (auto expand = dyn_cast<triton::ExpandDimsOp>(definingOp)) {
+          auto sourceInfo = valueToEncoding.find(expand.getSrc());
+          if (sourceInfo != valueToEncoding.end())
+            if (auto slice = dyn_cast<triton::gpu::SliceEncodingAttr>(
+                    sourceInfo->second.encoding))
+              // Keep the computed producer's layout; convert the other axis
+              // at its ExpandDims use rather than changing the shared value.
+              if (slice.getDim() != expand.getAxis())
+                continue;
+        }
         Attribute srcEncoding = inferSrcEncoding(definingOp, info.encoding);
         if (srcEncoding) {
           TleEncodingInfo srcInfo{
@@ -242,7 +398,16 @@ static LogicalResult propagateTleEncodingHints(FuncOp func) {
       Operation *parentOp = blockArg.getOwner()->getParentOp();
       if (isa<scf::ForOp, scf::WhileOp>(parentOp)) {
         int offset = isa<scf::ForOp>(parentOp);
-        auto tiedArgs = getTiedArgs(parentOp, blockArg.getArgNumber() - offset);
+        int tiedIndex = static_cast<int>(blockArg.getArgNumber()) - offset;
+        if (tiedIndex < 0)
+          continue;
+        SmallVector<Value> tiedArgs;
+        if (auto whileOp = dyn_cast<scf::WhileOp>(parentOp))
+          tiedArgs = getTleWhileTiedArgs(whileOp, tiedIndex,
+                                         blockArg.getOwner() ==
+                                             &whileOp.getBefore().front());
+        else
+          tiedArgs = getTiedArgs(parentOp, tiedIndex);
         if (failed(updateTleEncoding(tiedArgs, info, func, valueToEncoding,
                                      worklist)))
           return failure();
@@ -266,14 +431,44 @@ static LogicalResult propagateTleEncodingHints(FuncOp func) {
     }
 
     if (auto opResult = dyn_cast<OpResult>(value))
-      setTleExplicitResultEncoding(opResult, info.encoding);
+      setTleResultLayoutHint(opResult, info.encoding);
   }
 
   WalkResult memoryWalk = func.walk([&](Operation *op) {
-    if (!getMemAccessPtr(op))
+    Value ptr = getMemAccessPtr(op);
+    if (!ptr)
       return WalkResult::advance();
 
-    Attribute explicitEncoding;
+    Attribute explicitEncoding = getTleExplicitMemoryEncoding(op);
+    bool inferAccessLayout = !explicitEncoding;
+    if (inferAccessLayout) {
+      if (auto load = dyn_cast<triton::LoadOp>(op))
+        explicitEncoding = getTleLayoutHint(load.getResult());
+      else if (auto store = dyn_cast<triton::StoreOp>(op))
+        explicitEncoding = getTleLayoutHint(store.getValue());
+    }
+    if (isa<triton::LoadOp, triton::StoreOp>(op)) {
+      for (Value operand : op->getOperands())
+        if (!explicitEncoding)
+          explicitEncoding = getTleLayoutHint(operand);
+      if (explicitEncoding) {
+        if (inferAccessLayout &&
+            isa<DotOperandEncodingAttr>(explicitEncoding) &&
+            usesCudaLayoutHints(op)) {
+          auto type = dyn_cast<RankedTensorType>(ptr.getType());
+          if (type && type.getEncoding() != explicitEncoding)
+            op->setAttr(kTleInferredDotPointerAttr,
+                        UnitAttr::get(op->getContext()));
+        }
+        if (inferAccessLayout && isa<triton::LoadOp>(op) &&
+            isa<RankedTensorType>(op->getResult(0).getType()) &&
+            usesCudaLayoutHints(op))
+          op->setAttr(kTleSelectedLoadEncoding, explicitEncoding);
+        else
+          setTleExplicitMemoryEncoding(op, explicitEncoding);
+      }
+      return WalkResult::advance();
+    }
     if (failed(inferTleExplicitMemoryEncoding(op, explicitEncoding)))
       return WalkResult::interrupt();
 
@@ -293,6 +488,7 @@ static LogicalResult applyTleEncodingHints(ModuleOp mod) {
       return failure();
   return success();
 }
+
 #endif
 
 template <class Op> struct GenericOpPattern : public OpConversionPattern<Op> {
@@ -310,12 +506,108 @@ template <class Op> struct GenericOpPattern : public OpConversionPattern<Op> {
                                                       retTypes)))
 #endif
       return failure();
+#ifdef __TLE__
+    Operation *operation = op;
+    if (auto reshape = dyn_cast<triton::ReshapeOp>(operation)) {
+      if (!reshape.getAllowReorder() && getTleLayoutHint(reshape.getResult())) {
+        Value src = adaptor.getOperands()[0];
+        auto srcType = cast<RankedTensorType>(src.getType());
+        Attribute viewEncoding =
+            inferDstEncoding(reshape, srcType.getEncoding());
+        if (!viewEncoding)
+          return failure();
+        auto targetType = cast<RankedTensorType>(retTypes[0]);
+        auto view = triton::ReshapeOp::create(
+            rewriter, op.getLoc(), targetType.cloneWithEncoding(viewEncoding),
+            src, reshape.getAllowReorder());
+        addNamedAttrs(view, adaptor.getAttributes());
+        // Preserve the view's register coordinates before satisfying the
+        // explicit consumer contract, just as for an explicit transpose.
+        setTleResultLayoutHint(cast<OpResult>(view.getResult()), viewEncoding);
+        Value result = view.getResult();
+        if (result.getType() != targetType) {
+          auto conversion = triton::gpu::ConvertLayoutOp::create(
+              rewriter, op.getLoc(), targetType, result);
+          setTleResultLayoutHint(cast<OpResult>(conversion.getResult()),
+                                 targetType.getEncoding());
+          result = conversion;
+        }
+        rewriter.replaceOp(op, result);
+        return success();
+      }
+    }
+    if (operation->hasTrait<OpTrait::Elementwise>()) {
+      Attribute encoding;
+      for (Type type : retTypes)
+        if (auto tensor = dyn_cast<RankedTensorType>(type)) {
+          if (encoding && encoding != tensor.getEncoding())
+            return rewriter.notifyMatchFailure(
+                op, "elementwise results require one encoding");
+          encoding = tensor.getEncoding();
+        }
+      SmallVector<Value> operands(adaptor.getOperands());
+      for (Value &operand : operands) {
+        auto tensor = dyn_cast<RankedTensorType>(operand.getType());
+        if (!tensor || !encoding || tensor.getEncoding() == encoding)
+          continue;
+        // Preserve each SSA producer's layout and convert this use to the
+        // elementwise result layout; shared index domains remain independent.
+        operand = triton::gpu::ConvertLayoutOp::create(
+            rewriter, op.getLoc(), tensor.cloneWithEncoding(encoding), operand);
+      }
+      rewriter.replaceOpWithNewOp<Op>(op, retTypes, operands, op->getAttrs());
+      return success();
+    }
+#endif
     rewriter.replaceOpWithNewOp<Op>(op, retTypes, adaptor.getOperands(),
                                     op->getAttrs());
 
     return success();
   }
 };
+
+#ifdef __TLE__
+template <typename Op>
+class TleExplicitMemoryOpPattern : public OpConversionPattern<Op> {
+public:
+  using OpConversionPattern<Op>::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(Op op, typename Op::Adaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Attribute selectedLoadEncoding = op->getAttr(kTleSelectedLoadEncoding);
+    Attribute encoding = selectedLoadEncoding
+                             ? selectedLoadEncoding
+                             : getTleExplicitMemoryEncoding(op);
+    if (!encoding)
+      return failure();
+    SmallVector<Type> results;
+    if (failed(
+            this->getTypeConverter()->convertTypes(op->getResults(), results)))
+      return failure();
+    for (Type &type : results)
+      if (auto tensor = dyn_cast<RankedTensorType>(type))
+        type = tensor.cloneWithEncoding(encoding);
+    SmallVector<Value> operands(adaptor.getOperands());
+    for (Value &value : operands) {
+      auto type = dyn_cast<RankedTensorType>(value.getType());
+      if (!type || type.getEncoding() == encoding)
+        continue;
+      auto converted = triton::gpu::ConvertLayoutOp::create(
+          rewriter, op.getLoc(), type.cloneWithEncoding(encoding), value);
+      setTleResultLayoutHint(cast<OpResult>(converted.getResult()), encoding);
+      value = converted;
+    }
+    auto access =
+        rewriter.replaceOpWithNewOp<Op>(op, results, operands, op->getAttrs());
+    if (selectedLoadEncoding) {
+      access->removeAttr(kTleSelectedLoadEncoding);
+      setTleResultLayoutHint(access->getOpResult(0), encoding);
+    }
+    return success();
+  }
+};
+#endif
 
 class ArithConstantPattern : public OpConversionPattern<arith::ConstantOp> {
 public:
@@ -419,6 +711,45 @@ struct TritonExpandDimsPattern
     Attribute _argEncoding = argType.getEncoding();
     if (!_argEncoding)
       return failure();
+#ifdef __TLE__
+    if (getTleLayoutHint(op.getResult())) {
+      auto targetType = cast<RankedTensorType>(
+          getTypeConverter()->convertType(op.getResult()));
+      auto sourceType =
+          argType.cloneWithEncoding(triton::gpu::SliceEncodingAttr::get(
+              getContext(), op.getAxis(),
+              cast<DistributedEncodingTrait>(targetType.getEncoding())));
+      Value source = adaptor.getSrc();
+      if (argType != sourceType)
+        source =
+            ConvertLayoutOp::create(rewriter, op.getLoc(), sourceType, source);
+      auto expanded = triton::ExpandDimsOp::create(rewriter, op.getLoc(),
+                                                   source, adaptor.getAxis());
+      addNamedAttrs(expanded, adaptor.getAttributes());
+      setTleResultLayoutHint(cast<OpResult>(expanded.getResult()),
+                             targetType.getEncoding());
+      rewriter.replaceOp(op, expanded.getResult());
+      return success();
+    }
+    if (auto slice = dyn_cast<triton::gpu::SliceEncodingAttr>(_argEncoding)) {
+      if (slice.getDim() == op.getAxis()) {
+        addNamedAttrs(rewriter.replaceOpWithNewOp<triton::ExpandDimsOp>(
+                          op, adaptor.getSrc(), adaptor.getAxis()),
+                      adaptor.getAttributes());
+        return success();
+      }
+    }
+    // MMA and dot-operand encodings, like an incompatible slice, need a
+    // per-use conversion before constructing the expanded blocked layout.
+    if (!isa<triton::gpu::BlockedEncodingAttr>(_argEncoding)) {
+      auto converter = getTypeConverter<TritonGPUTypeConverter>();
+      _argEncoding = getDefaultBlockedEncoding(
+          getContext(), argType.getShape(),
+          converter->getNumWarps(op.getResult()),
+          converter->getThreadsPerWarp(), converter->getNumCTAs());
+      argType = argType.cloneWithEncoding(_argEncoding);
+    }
+#endif
     auto argEncoding = cast<triton::gpu::BlockedEncodingAttr>(_argEncoding);
     // return shape
     auto retShape = argType.getShape().vec();
@@ -493,7 +824,11 @@ struct TritonDotPattern : public OpConversionPattern<triton::DotOp> {
     RankedTensorType origType = op.getType();
     auto origShape = origType.getShape();
     auto typeConverter = getTypeConverter<TritonGPUTypeConverter>();
+#ifdef __TLE__
+    int numWarps = typeConverter->getNumWarps(op.getResult());
+#else
     int numWarps = typeConverter->getNumWarps();
+#endif
     int threadsPerWarp = typeConverter->getThreadsPerWarp();
     int numCTAs = typeConverter->getNumCTAs();
     auto rank = origShape.size();
@@ -518,6 +853,15 @@ struct TritonDotPattern : public OpConversionPattern<triton::DotOp> {
     Attribute dEncoding = triton::gpu::BlockedEncodingAttr::get(
         getContext(), origShape, retSizePerThread, retOrder, numWarps,
         threadsPerWarp, numCTAs);
+#ifdef __TLE__
+    // Layout propagation fixes the C/D contract independently of A and B.
+    // Replacing that encoding with a default leaves live explicit consumers
+    // with a result type that the conversion cannot materialize.
+    if (origType.getEncoding())
+      dEncoding =
+          cast<RankedTensorType>(typeConverter->convertType(op.getResult()))
+              .getEncoding();
+#endif
     RankedTensorType retType = origType.cloneWithEncoding(dEncoding);
     // a & b must be of smem layout
     auto aType = cast<RankedTensorType>(adaptor.getA().getType());
@@ -645,7 +989,12 @@ struct TritonSplitOpPattern : public OpConversionPattern<triton::SplitOp> {
       auto defaultEnc = getDefaultBlockedEncoding(
           getContext(),
           cast<RankedTensorType>(op.getResult(0).getType()).getShape(),
+#ifdef __TLE__
+          typeConverter->getNumWarps(op.getResult(0)),
+          typeConverter->getThreadsPerWarp(),
+#else
           typeConverter->getNumWarps(), typeConverter->getThreadsPerWarp(),
+#endif
           typeConverter->getNumCTAs());
 
       auto append = [&](ArrayRef<unsigned> vals, unsigned val) {
@@ -691,6 +1040,29 @@ struct TritonTransPattern : public OpConversionPattern<TransOp> {
     auto srcEnc = srcTy.getEncoding();
     if (!srcEnc)
       return failure();
+#ifdef __TLE__
+    if (getTleLayoutHint(op.getResult())) {
+      // Keep the transpose a pure view. A consumer's explicit layout is a
+      // separate conversion, including DotOperand/Linear representations of
+      // the same physical mapping, which the transpose verifier distinguishes.
+      auto targetType = getTypeConverter()->convertType(op.getResult());
+      auto trans = TransOp::create(rewriter, op.getLoc(), src, op.getOrder());
+      addNamedAttrs(trans, adaptor.getAttributes());
+      setTleResultLayoutHint(cast<OpResult>(trans.getResult()),
+                             trans.getType().getEncoding());
+      Value result = trans.getResult();
+      if (result.getType() != targetType) {
+        auto conversion =
+            ConvertLayoutOp::create(rewriter, op.getLoc(), targetType, result);
+        setTleResultLayoutHint(
+            cast<OpResult>(conversion.getResult()),
+            cast<RankedTensorType>(targetType).getEncoding());
+        result = conversion;
+      }
+      rewriter.replaceOp(op, result);
+      return success();
+    }
+#endif
     addNamedAttrs(rewriter.replaceOpWithNewOp<TransOp>(op, src, op.getOrder()),
                   adaptor.getAttributes());
     return success();
@@ -731,6 +1103,32 @@ struct TritonReducePattern : public OpConversionPattern<triton::ReduceOp> {
     auto &newCombineOp = newReduce.getCombineOp();
     rewriter.cloneRegionBefore(op.getCombineOp(), newCombineOp,
                                newCombineOp.end());
+#ifdef __TLE__
+    // Reduction results have the input's slice encoding. An explicit consumer
+    // layout is a separate conversion, not a different reduction result type.
+    SmallVector<Value> results;
+    for (auto [original, reduced] :
+         llvm::zip(op.getResults(), newReduce.getResults())) {
+      Value result = reduced;
+      if (getTleLayoutHint(original)) {
+        auto targetType = getTypeConverter()->convertType(original);
+        auto reducedType = cast<RankedTensorType>(reduced.getType());
+        setTleResultLayoutHint(cast<OpResult>(reduced),
+                               reducedType.getEncoding());
+        if (reducedType != targetType) {
+          auto conversion = ConvertLayoutOp::create(rewriter, op.getLoc(),
+                                                    targetType, reduced);
+          setTleResultLayoutHint(
+              cast<OpResult>(conversion.getResult()),
+              cast<RankedTensorType>(targetType).getEncoding());
+          result = conversion;
+        }
+      }
+      results.push_back(result);
+    }
+    rewriter.replaceOp(op, results);
+    return success();
+#endif
     rewriter.replaceOp(op, newReduce.getResult());
     return success();
   }
@@ -750,6 +1148,32 @@ struct TritonScanPattern : public OpConversionPattern<triton::ScanOp> {
     auto &newCombineOp = newScan.getCombineOp();
     rewriter.cloneRegionBefore(op.getCombineOp(), newCombineOp,
                                newCombineOp.end());
+#ifdef __TLE__
+    // A scan preserves its input encoding. A consumer's explicit result
+    // encoding requires a conversion after the scan, independently per result.
+    SmallVector<Value> results;
+    for (auto [original, scanned] :
+         llvm::zip(op.getResults(), newScan.getResults())) {
+      Value result = scanned;
+      if (getTleLayoutHint(original)) {
+        auto targetType = getTypeConverter()->convertType(original);
+        auto scannedType = cast<RankedTensorType>(scanned.getType());
+        setTleResultLayoutHint(cast<OpResult>(scanned),
+                               scannedType.getEncoding());
+        if (scannedType != targetType) {
+          auto conversion = ConvertLayoutOp::create(rewriter, op.getLoc(),
+                                                    targetType, scanned);
+          setTleResultLayoutHint(
+              cast<OpResult>(conversion.getResult()),
+              cast<RankedTensorType>(targetType).getEncoding());
+          result = conversion;
+        }
+      }
+      results.push_back(result);
+    }
+    rewriter.replaceOp(op, results);
+    return success();
+#endif
     rewriter.replaceOp(op, newScan.getResult());
     return success();
   }
@@ -837,6 +1261,13 @@ public:
 void populateTritonPatterns(TritonGPUTypeConverter &typeConverter,
                             RewritePatternSet &patterns, unsigned numCTAs) {
   MLIRContext *context = patterns.getContext();
+#ifdef __TLE__
+  patterns.insert<
+      TleExplicitMemoryOpPattern<triton::LoadOp>,
+      TleExplicitMemoryOpPattern<triton::StoreOp>,
+      TleExplicitMemoryOpPattern<triton::gpu::AsyncCopyGlobalToLocalOp>>(
+      typeConverter, context, PatternBenefit(2));
+#endif
   patterns.insert< // TODO: view should have custom pattern that views the
                    // layout
       // clang-format off
@@ -868,10 +1299,11 @@ void populateTritonPatterns(TritonGPUTypeConverter &typeConverter,
       GenericOpPattern<triton::gpu::LocalAllocOp>,
       GenericOpPattern<triton::gpu::LocalStoreOp>,
       GenericOpPattern<triton::gpu::LocalLoadOp>,
+      GenericOpPattern<triton::gpu::AsyncCopyGlobalToLocalOp>,
 #endif
 #ifdef __FLAGTREE_COMMON_IR__
       GenericOpPattern<triton::gpu::AsyncCopyGlobalToLocalOp>,
-#endif
+#endif // __FLAGTREE_COMMON_IR__
       TritonExpandDimsPattern,
       TritonTransPattern,
       TritonDotPattern,
@@ -1100,6 +1532,7 @@ void populateCFPatterns(TritonGPUTypeConverter &typeConverter,
 }
 
 #ifdef __TLE__
+
 class TleDSLRegionOpPattern : public OpConversionPattern<tle::DSLRegionOp> {
 public:
   using OpConversionPattern::OpConversionPattern;
@@ -1108,21 +1541,22 @@ public:
   matchAndRewrite(tle::DSLRegionOp op, tle::DSLRegionOp::Adaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     auto newOp = rewriter.cloneWithoutRegions<tle::DSLRegionOp>(op);
-    Region &body = op.getBody(), &newBody = newOp.getBody();
-    rewriter.inlineRegionBefore(body, newBody, newBody.end());
+    if (op.getBody().empty()) {
+      newOp->setOperands(adaptor.getOperands());
+      for (auto [i, idx] : llvm::enumerate(op.getOutputOperandIndices()))
+        newOp.getResult(i).setType(adaptor.getOperands()[idx].getType());
+    } else {
+      Region &body = op.getBody(), &newBody = newOp.getBody();
+      rewriter.inlineRegionBefore(body, newBody, newBody.end());
 
-    if (failed(rewriter.convertRegionTypes(&newBody, *getTypeConverter()))) {
-      return rewriter.notifyMatchFailure(op, "could not convert body types");
+      if (failed(rewriter.convertRegionTypes(&newBody, *getTypeConverter()))) {
+        return rewriter.notifyMatchFailure(op, "could not convert body types");
+      }
+      newOp->setOperands(adaptor.getOperands());
+      for (OpResult result : newOp->getResults()) {
+        result.setType(getTypeConverter()->convertType(result));
+      }
     }
-    newOp->setOperands(adaptor.getOperands());
-    for (OpResult result : newOp->getResults()) {
-#ifdef __TLE__
-      result.setType(getTypeConverter()->convertType(result));
-#else
-      result.setType(getTypeConverter()->convertType(result.getType()));
-#endif
-    }
-
     rewriter.replaceOp(op, newOp->getResults());
     return success();
   }
@@ -1199,7 +1633,6 @@ public:
   }
 };
 
-#ifdef __TLE__
 class TleSetLayoutOpPattern : public OpConversionPattern<tle::SetLayoutOp> {
 public:
   using OpConversionPattern::OpConversionPattern;
@@ -1214,20 +1647,35 @@ public:
 
     Value src = adaptor.getSrc();
     if (src.getType() == resultType) {
-      if (auto srcResult = dyn_cast<OpResult>(src))
-        setTleExplicitResultEncoding(srcResult, op.getTargetEncoding());
-      rewriter.replaceOp(op, src);
-      return success();
+      auto *def = src.getDefiningOp();
+      bool pinProducer =
+          !usesCudaLayoutHints(op) || isa_and_nonnull<triton::LoadOp>(def);
+      // A dot already requires its operand encodings, and an explicitly
+      // selected memory layout is also a constraint on the use.
+      if (!pinProducer && llvm::all_of(op->getUsers(), [&](Operation *user) {
+            return isa<triton::DotOpInterface>(user) ||
+                   getTleExplicitMemoryEncoding(user) == op.getTargetEncoding();
+          })) {
+        rewriter.replaceOp(op, src);
+        return success();
+      }
+      if (pinProducer || isa_and_nonnull<ConvertLayoutOp>(def)) {
+        if (auto result = dyn_cast<OpResult>(src))
+          setTleExplicitResultEncoding(result, op.getTargetEncoding());
+        rewriter.replaceOp(op, src);
+        return success();
+      }
     }
 
+    // A layout constraint on this use leaves independent uses of the producer
+    // available for rematerialization.
     auto convert = rewriter.replaceOpWithNewOp<triton::gpu::ConvertLayoutOp>(
         op, resultType, src);
-    convert->setAttr(getTleExplicitEncodingAttrName(0), op.getTargetEncoding());
+    setTleExplicitResultEncoding(cast<OpResult>(convert.getResult()),
+                                 op.getTargetEncoding());
     return success();
   }
 };
-
-#endif
 
 // flagtree tle raw
 void populateTleRawPatterns(TritonGPUTypeConverter &typeConverter,
@@ -1235,10 +1683,7 @@ void populateTleRawPatterns(TritonGPUTypeConverter &typeConverter,
   MLIRContext *context = patterns.getContext();
   patterns.add<
       TleDSLRegionOpPattern, TleExtractTileOpPattern, TleInsertTileOpPattern,
-#ifdef __TLE__
-      TleSetLayoutOpPattern,
-#endif
-      GenericOpPattern<tle::LocalPointersOp>,
+      TleSetLayoutOpPattern, GenericOpPattern<tle::LocalPointersOp>,
       GenericOpPattern<tle::RemotePointersOp>,
       GenericOpPattern<tle::ExclusiveCumsumOp>, GenericOpPattern<tle::WGMMAOp>,
       GenericOpPattern<tle::WGMMAWaitOp>,
@@ -1252,6 +1697,7 @@ void populateTleRawPatterns(TritonGPUTypeConverter &typeConverter,
       GenericOpPattern<tle::ExtractPtrOp>, GenericOpPattern<tle::PackOp>>(
       typeConverter, context);
 }
+
 #endif
 
 class ConvertTritonToTritonGPU
@@ -1277,7 +1723,7 @@ public:
 #ifdef __FLAGTREE_COMMON_IR__
     target.addDynamicallyLegalOp<triton::gpu::AsyncCopyGlobalToLocalOp>(
         [&](Operation *op) { return typeConverter.isLegal(op); });
-#endif
+#endif // __FLAGTREE_COMMON_IR__
     // rewrite patterns
     RewritePatternSet patterns(context);
     // add rules
@@ -1302,6 +1748,7 @@ public:
 #ifdef __TLE__
     if (failed(applyTleEncodingHints(mod)))
       return signalPassFailure();
+    typeConverter.snapshotNumWarps(mod);
 #endif
 
     if (failed(applyPartialConversion(mod, target, std::move(patterns))))

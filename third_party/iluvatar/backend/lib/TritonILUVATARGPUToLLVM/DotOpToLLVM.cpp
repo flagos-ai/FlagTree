@@ -1,3 +1,4 @@
+#include "Dialect/TritonILUVATARGPU/IR/CorexConstants.h"
 #include "Utility.h"
 #include "triton/Conversion/TritonGPUToLLVM/PatternTritonGPUOpToLLVM.h"
 #include "triton/Dialect/TritonGPU/IR/Attributes.h"
@@ -15,24 +16,6 @@ LogicalResult convertILUVATARFMADot(triton::DotOp op,
 LogicalResult convertTCU161616(triton::DotOp op, triton::DotOp::Adaptor adaptor,
                                const LLVMTypeConverter *typeConverter,
                                ConversionPatternRewriter &rewriter);
-
-LogicalResult convertMFMA(triton::DotOp op, triton::DotOp::Adaptor adaptor,
-                          const LLVMTypeConverter *typeConverter,
-                          ConversionPatternRewriter &rewriter);
-
-LogicalResult convertScaledMFMA(triton::DotScaledOp op,
-                                triton::DotScaledOp::Adaptor adaptor,
-                                const LLVMTypeConverter *typeConverter,
-                                ConversionPatternRewriter &rewriter);
-
-LogicalResult convertWMMA(triton::DotOp op, triton::DotOp::Adaptor adaptor,
-                          const LLVMTypeConverter *typeConverter,
-                          ConversionPatternRewriter &rewriter);
-
-LogicalResult convertScaledWMMA(triton::DotScaledOp op,
-                                triton::DotScaledOp::Adaptor adaptor,
-                                const LLVMTypeConverter *typeConverter,
-                                ConversionPatternRewriter &rewriter);
 } // namespace mlir::triton::ILUVATAR
 
 namespace {
@@ -48,11 +31,14 @@ struct DotOpConversion : public ConvertOpToLLVMPattern<triton::DotOp> {
     auto dEncoding = cast<RankedTensorType>(D.getType()).getEncoding();
 
     if (auto mmaLayout = dyn_cast<IluvatarMmaEncodingAttr>(dEncoding)) {
-      if (mmaLayout.isVolta())
+      auto instrShape = mmaLayout.getInstrShape();
+      if (instrShape.size() >= 2 &&
+          instrShape[0] == triton::gpu::kTcuTileElems &&
+          instrShape[1] == triton::gpu::kTcuTileElems)
         return ILUVATAR::convertTCU161616(op, adaptor, getTypeConverter(),
                                           rewriter);
       llvm::report_fatal_error(
-          "Unsupported Iluvatar MMA version found when converting DotOp.");
+          "Unsupported Iluvatar TCU instrShape found when converting DotOp.");
     }
 
     if (isa<BlockedEncodingAttr>(
@@ -73,6 +59,5 @@ void populateDotOpToLLVMPatterns(LLVMTypeConverter &typeConverter,
                                  ModuleAxisInfoAnalysis &axisInfoAnalysis,
                                  PatternBenefit benefit) {
   patterns.add<DotOpConversion>(typeConverter, benefit);
-  // patterns.add<ScaledDotOpConversion>(typeConverter, benefit);
 }
 } // namespace mlir::triton::ILUVATAR

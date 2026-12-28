@@ -31,12 +31,12 @@ LIBDEVICE_PAT = re.compile('{libname = "", libpath = "", pure = true, symbol = "
 BLACKWELL_TARGET = GPUTarget("cuda", 100, 32)
 HOPPER_TARGET = GPUTarget("cuda", 90, 32)
 AMPERE_TARGET = GPUTarget("cuda", 80, 32)
+COREX_TARGET = GPUTarget("cuda", 71, 64)
 HIP_TARGET_RDNA3 = GPUTarget("hip", "gfx1100", 32)
 HIP_TARGET_RDNA4 = GPUTarget("hip", "gfx1200", 32)
 HIP_TARGET_CDNA3 = GPUTarget("hip", "gfx942", 64)
 HIP_TARGET_CDNA4 = GPUTarget("hip", "gfx950", 64)
 HIP_TARGET_GFX1250 = GPUTarget("hip", "gfx1250", 32)
-COREX_TARGET = GPUTarget("corex", 71, 64)
 
 # Upstream wheels bundle every backend, so a target's golden IR can be checked on any host.
 # Iluvatar wheels only ship their own, leaving HIP targets with nothing to compile them.
@@ -71,14 +71,14 @@ def test_iluvatar_layout_default_cache_compatibility():
     assert hash(shared) == hash(shared_key)
     assert shared.mangle() == "SSS_1_1_1_1_0__SSS"
 
-    assert blocked != ttgl.BlockedLayout([1, 1], [1, 32], [4, 1], [1, 0], is_sme=True, sme_warps_per_cta=[1, 1])
+    assert blocked != ttgl.BlockedLayout([1, 1], [1, 32], [4, 1], [1, 0], load_type=1, sme_warps_per_cta=[1, 1])
     assert dot != ttgl.DotOperandLayout(0, blocked, 2, use_sme=1)
     assert shared != ttgl.SwizzledSharedLayout(1, 1, 1, [1, 0], use_tcu=True)
 
 
 @gluon.jit
 def iluvatar_sme_layout_kernel():
-    blocked: ttgl.constexpr = ttgl.BlockedLayout([1, 8], [16, 4], [4, 1], [1, 0], is_sme=True, sme_warps_per_cta=[1, 1])
+    blocked: ttgl.constexpr = ttgl.BlockedLayout([1, 8], [16, 4], [4, 1], [1, 0], load_type=1, sme_warps_per_cta=[1, 1])
     value = ttgl.full([16, 32], 1.0, ttgl.float16, blocked)
     reduced = ttgl.sum(value, axis=1)
     ttgl.static_assert(reduced.type.layout == ttgl.SliceLayout(1, blocked))
@@ -101,7 +101,7 @@ def test_iluvatar_sme_layouts_ir():
         target=COREX_TARGET,
     )
     ir = module.str_nodebug()
-    assert "isSme = true" in ir
+    assert "loadType = 1" in ir
     assert "smeWarpsPerCTA = [1, 1]" in ir
     assert "useSme = 1" in ir
     assert "kRotate = 1" in ir
@@ -110,8 +110,8 @@ def test_iluvatar_sme_layouts_ir():
 
 @gluon.jit
 def iluvatar_sme_async_copy_kernel(ptr, STRIDE: ttgl.constexpr):
-    blocked: ttgl.constexpr = ttgl.BlockedLayout([1, 8], [16, 4], [4, 1], [1, 0], is_sme=True, sme_warps_per_cta=[1, 1])
-    mask_blocked: ttgl.constexpr = ttgl.BlockedLayout([1, 8], [16, 4], [4, 1], [1, 0], is_sme=True, sme_mask=True,
+    blocked: ttgl.constexpr = ttgl.BlockedLayout([1, 8], [16, 4], [4, 1], [1, 0], load_type=1, sme_warps_per_cta=[1, 1])
+    mask_blocked: ttgl.constexpr = ttgl.BlockedLayout([1, 8], [16, 4], [4, 1], [1, 0], load_type=1, sme_mask=True,
                                                       sme_warps_per_cta=[1, 1])
     shared: ttgl.constexpr = ttgl.SwizzledSharedLayout(32, 1, 1, [1, 0], use_tcu=True)
 
@@ -1069,10 +1069,10 @@ def test_layout_mangling():
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "...", "ttg.threads-per-warp" = 64 : i32} {
   tt.func public @kernel() attributes {noinline = false} {
     %0 = ttg.local_alloc : () -> !ttg.memdesc<32x32xi32, #shared, #smem, mutable>
-    tt.call @"test_frontend.smem_and_layout_user__MDi32S32_32SLSSS_1_1_1_1_0__SSSLAS[32, 32]ASMD__(1,)cconstexpr_IluvatarSwizzledSharedLayout(vec=1, per_phase=1, max_phase=1, order=(1, 0), cga_layout=__, use_tcu=False)_"(%0) : (!ttg.memdesc<32x32xi32, #shared, #smem, mutable>) -> ()
+    tt.call @"test_frontend.smem_and_layout_user__MDi32S32_32SLSSS_1_1_1_1_0__SSSLAS[32, 32]ASMD__(1,)cconstexpr_IluvatarSwizzledSharedLayout(vec=1, per_phase=1, max_phase=1, order=(1, 0), cga_layout=__)_"(%0) : (!ttg.memdesc<32x32xi32, #shared, #smem, mutable>) -> ()
     tt.return
   }
-  tt.func private @"test_frontend.smem_and_layout_user__MDi32S32_32SLSSS_1_1_1_1_0__SSSLAS[32, 32]ASMD__(1,)cconstexpr_IluvatarSwizzledSharedLayout(vec=1, per_phase=1, max_phase=1, order=(1, 0), cga_layout=__, use_tcu=False)_"(%arg0: !ttg.memdesc<32x32xi32, #shared, #smem, mutable>) attributes {noinline = false} {
+  tt.func private @"test_frontend.smem_and_layout_user__MDi32S32_32SLSSS_1_1_1_1_0__SSSLAS[32, 32]ASMD__(1,)cconstexpr_IluvatarSwizzledSharedLayout(vec=1, per_phase=1, max_phase=1, order=(1, 0), cga_layout=__)_"(%arg0: !ttg.memdesc<32x32xi32, #shared, #smem, mutable>) attributes {noinline = false} {
     tt.return
   }
 }

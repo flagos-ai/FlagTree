@@ -29,7 +29,9 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/LLVMIR/LLVMTypes.h"
+#ifndef TRITON_MTHREADS_BACKEND
 #include "mlir/Dialect/LLVMIR/NVVMDialect.h"
+#endif
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "tle/dialect/include/IR/Dialect.h"
@@ -39,6 +41,19 @@
 #include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
 #include "triton/Tools/LayoutUtils.h"
 #include "llvm/Support/raw_ostream.h"
+
+#ifdef TRITON_MTHREADS_BACKEND
+// mthreads Utility.h does not provide emitPadding; FlagCX remote_pointers
+// never need the padded-shared local_pointers path.
+namespace mlir::triton {
+static inline Value emitPadding(Location, RewriterBase &,
+                                triton::gpu::PaddedSharedEncodingAttr, unsigned,
+                                Value, bool) {
+  llvm_unreachable("padded shared encoding unsupported on MUSA FlagCX path");
+}
+} // namespace mlir::triton
+#endif
+
 namespace {
 
 using namespace mlir;
@@ -67,6 +82,13 @@ static std::optional<int> getScalarBitWidth(Type ty) {
 // (addrspace=7).
 Value mapSharedToClusterPointer(ConversionPatternRewriter &rewriter,
                                 Location loc, Value ptr, Value ctaId) {
+#ifdef TRITON_MTHREADS_BACKEND
+  (void)rewriter;
+  (void)loc;
+  (void)ptr;
+  (void)ctaId;
+  return Value();
+#else
   auto ptrTy = dyn_cast<LLVM::LLVMPointerType>(ptr.getType());
   if (!ptrTy)
     return Value();
@@ -81,6 +103,7 @@ Value mapSharedToClusterPointer(ConversionPatternRewriter &rewriter,
   auto clusterPtrTy =
       LLVM::LLVMPointerType::get(rewriter.getContext(), clusterSharedAddrSpace);
   return NVVM::MapaOp::create(rewriter, loc, clusterPtrTy, ptr, ctaId);
+#endif
 }
 
 // Declare the external flagcxGetIntraPointerC function in the LLVM IR module.
@@ -92,8 +115,7 @@ static LLVM::LLVMFuncOp getOrInsertGetPeerPointer(ModuleOp module,
     return func;
   auto i32Ty = IntegerType::get(ctx, 32);
   auto i64Ty = IntegerType::get(ctx, 64);
-  auto floatTy = Float32Type::get(ctx);
-  auto PtrTy = LLVM::LLVMPointerType::get(ctx, 1);
+  auto PtrTy = LLVM::LLVMPointerType::get(ctx);
 
   auto funcType =
       LLVM::LLVMFunctionType::get(PtrTy, {PtrTy, i64Ty, i32Ty}, false);
@@ -442,27 +464,21 @@ LogicalResult lowerDeviceSpace(Location loc, Value mem_ptr,
     return failure();
 
   auto ctx = rewriter.getContext();
-  auto ptrTy = LLVM::LLVMPointerType::get(ctx, 1);
-
-  Value comm_dev_ptr = rewriter.create<LLVM::IntToPtrOp>(loc, ptrTy, memPtr);
-
-  auto isGlobalAddrSpace = [&](auto ptrTy) -> bool {
-    auto addrSpace = ptrTy.getAddressSpace();
-    return addrSpace == static_cast<unsigned>(NVVM::NVVMMemorySpace::Global);
-  };
-
-  if (!isGlobalAddrSpace(ptrTy))
-    return failure();
+  auto genericPtrTy = LLVM::LLVMPointerType::get(ctx);
+  Value comm_dev_ptr =
+      rewriter.create<LLVM::IntToPtrOp>(loc, genericPtrTy, memPtr);
 
   auto getPeerPtrCall = rewriter.create<LLVM::CallOp>(
       loc, TypeRange{func.getFunctionType().getReturnType()},
       FlatSymbolRefAttr::get(func), ValueRange{comm_dev_ptr, byteOffset, peer});
 
-  Value peerPtr = getPeerPtrCall.getResult();
-  auto peerPtrTy = dyn_cast<LLVM::LLVMPointerType>(peerPtr.getType());
-
-  if (!isGlobalAddrSpace(peerPtrTy))
-    return failure();
+  // FlagCX returns a generic AS0 pointer. MUSA (and CUDA) Triton loads need
+  // global AS1; without the cast, mtgpu kernel loads of UVA/IPC addresses
+  // illegally fault even though host memcpy of the same VA succeeds.
+  constexpr unsigned kGlobalAddrSpace = 1;
+  auto globalPtrTy = LLVM::LLVMPointerType::get(ctx, kGlobalAddrSpace);
+  Value peerPtr = LLVM::AddrSpaceCastOp::create(rewriter, loc, globalPtrTy,
+                                                getPeerPtrCall.getResult());
   resultPtrs.push_back(peerPtr);
 
   return success();
@@ -471,10 +487,17 @@ LogicalResult lowerDeviceSpace(Location loc, Value mem_ptr,
 Value getDistDevicePtr(tle::RemotePointersOp op, SmallVector<Value> &srcElems) {
   if (!srcElems.empty())
     return srcElems[0];
-  else {
-    auto func = op->getParentOfType<LLVM::LLVMFuncOp>();
-    return func.getArgument(1);
-  }
+  auto func = op->getParentOfType<LLVM::LLVMFuncOp>();
+  // Lite launch order is [ctx.comm_ptr, ctx.mem_ptr]. create_dist_tensor
+  // constructs DistributedRtContext(mem, comm), which fills those fields as
+  // (_comm_ptr=mem, _mem_ptr=comm), so arg0 is mem and arg1 is comm.
+  // Remote needs mem (arg0 on MUSA). GetDeviceId/barrier still take arg1
+  // (comm).
+#ifdef TRITON_MTHREADS_BACKEND
+  return func.getArgument(0);
+#else
+  return func.getArgument(1);
+#endif
 }
 
 struct RemotePointersOpConversion
@@ -494,9 +517,9 @@ struct RemotePointersOpConversion
     };
 
     auto space = adaptor.getSpace();
-    if (space == "node")
+    if (op.isTransferMarker())
       return reportFailure(
-          "unfused node remote pointer reached LLVM conversion");
+          "unfused remote transfer marker reached LLVM conversion");
 
     SmallVector<Value> srcElems;
     if (auto src = adaptor.getSrc())

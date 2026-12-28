@@ -29,6 +29,7 @@
 #include "llvm/Transforms/InstCombine/InstCombine.h"
 #include "llvm/Transforms/Instrumentation/AddressSanitizer.h"
 #include "llvm/Transforms/Instrumentation/AddressSanitizerOptions.h"
+#include "llvm/Transforms/Scalar/EarlyCSE.h"
 #include <csignal>
 #include <cstdio>
 #include <memory>
@@ -692,6 +693,9 @@ void init_triton_llvm(py::module &&m) {
           mpm.addPass(AddressSanitizerPass(Opts));
         }
         mpm.addPass(pb.buildPerModuleDefaultPipeline(opt));
+        // Late vector combines can recreate common expressions after the last
+        // CSE. Clean them before exporting the cached LLVM IR.
+        mpm.addPass(createModuleToFunctionPassAdaptor(EarlyCSEPass()));
         mpm.run(*mod, mam);
       },
       // Mandatory parameters

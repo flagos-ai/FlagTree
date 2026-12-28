@@ -56,12 +56,14 @@ def test_captures_none_before_comma_gains_no_space():
     assert _down(ir) == "define void @f(ptr nocapture, i32 %n) {\n"
 
 
-def test_nontrivial_captures_kept_and_reported():
-    """A non-none payload changes semantics if stripped -> must not be silent."""
+def test_captures_address_dropped_for_pointer_to_integer():
+    """`captures(address)` is what LLVM 20+ infers when a pointer is converted
+    to an integer, such as a `(long)address` range test.  It is dropped like
+    every other payload."""
     ir = "define void @f(ptr captures(address) %0) {\n"
     out, warnings = dg.downgrade(ir)
-    assert "captures(address)" in out
-    assert any("captures(address)" in w for w in warnings)
+    assert out == "define void @f(ptr %0) {\n"
+    assert not any("captures" in w for w in warnings)
 
 
 # --------------------------------------------------------------------------

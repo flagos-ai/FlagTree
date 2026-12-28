@@ -1,8 +1,10 @@
 #include "TargetInfo.h"
+#include "Dialect/TritonILUVATARGPU/IR/CorexCapabilities.h"
 #include "Utility.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
+#include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 
 namespace mlir::triton::ILUVATAR {
 
@@ -21,9 +23,21 @@ LLVM::LLVMFuncOp getOrInsertFunction(T &moduleOp, const Location loc,
   return ret;
 }
 
-LLVM::LLVMFuncOp getVprintfDeclaration(RewriterBase &rewriter) {
+LLVM::LLVMFuncOp getVprintfDeclaration(RewriterBase &rewriter, int capability) {
   auto moduleOp = rewriter.getBlock()->getParent()->getParentOfType<ModuleOp>();
-  StringRef funcName("vprintf2");
+  // cc < 80 (e.g. ivcore11 / cc=71) uses vprintf2; cc 80/81 (ivcore20/ivcore30)
+  // uses vprintf3. The two have different vararg ABIs (see printfPromoteValue).
+  StringRef funcName;
+  auto gen = gpu::corexGenerationFromCapability(capability);
+  if (gen == gpu::CorexGeneration::MR) {
+    funcName = "vprintf2";
+  } else if (gen == gpu::CorexGeneration::QS ||
+             gen == gpu::CorexGeneration::CQ) {
+    funcName = "vprintf3";
+  } else {
+    assert(false && "vprintf symbol not defined for this capability");
+    funcName = "vprintf2";
+  }
   Operation *funcOp = moduleOp.lookupSymbol(funcName);
   if (funcOp)
     return cast<LLVM::LLVMFuncOp>(*funcOp);
@@ -40,10 +54,12 @@ LLVM::LLVMFuncOp getVprintfDeclaration(RewriterBase &rewriter) {
                                   funcType);
 }
 
-// Extend integer to int32 and normalize floating-point args to fp32 for CoreX
-// vprintf2.
+// Extend integer to int32 and normalize floating-point args for the
+// Iluvatar vprintf2/vprintf3 vararg ABI. vprintf2 (cc < 80) reads floats as
+// f32; vprintf3 (cc 80/81) reads floats as f64. f64 is passed through
+// unchanged for both.
 std::pair<Type, Value> printfPromoteValue(RewriterBase &rewriter, Value value,
-                                          bool isSigned) {
+                                          bool isSigned, int capability) {
   auto *context = rewriter.getContext();
   auto type = value.getType();
   Value newOp = value;
@@ -58,13 +74,19 @@ std::pair<Type, Value> printfPromoteValue(RewriterBase &rewriter, Value value,
     } else {
       newOp = b.zext(newType, value);
     }
-  } else if (type.isBF16() || type.isF16() || type.isF32() || type.isF64()) {
-    newType = f32_ty;
-    if (type.isF64())
-      newOp = b.fptrunc(newType, value);
-    else if (!type.isF32())
+  } else if (type.isBF16() || type.isF16() || type.isF32()) {
+    if (gpu::corexGenerationFromCapability(capability) ==
+        gpu::CorexGeneration::MR) {
+      newType = f32_ty;
+      if (!type.isF32())
+        newOp = b.fpext(newType, value);
+    } else {
+      // cc 80/81: vprintf3 reads floats as f64.
+      newType = f64_ty;
       newOp = b.fpext(newType, value);
+    }
   }
+  // f64 and other types pass through unchanged.
 
   return {newType, newOp};
 }
@@ -94,11 +116,16 @@ LLVM::LLVMFuncOp getAssertfailDeclaration(RewriterBase &rewriter) {
 }
 } // namespace
 
-int TargetInfo::getWarpSize() const { return 32; }
+int TargetInfo::getWarpSize() const { return 64; }
 
 int TargetInfo::getSharedMemorySize() const {
-  // Should return the maximum capacity in kbyte
-  return 64 * 1024;
+  // Maximum shared memory capacity in bytes.
+  switch (getCorexGeneration()) {
+  case gpu::CorexGeneration::MR:
+    return 128 * 1024;
+  default:
+    return 128 * 1024;
+  }
 }
 
 bool TargetInfo::supportMaximumMinimum() const { return false; }
@@ -212,7 +239,9 @@ void TargetInfo::printf(RewriterBase &rewriter, Value formatStrStart,
                         ArrayRef<bool> isSigned) const {
   auto *ctx = rewriter.getContext();
   Type ptr = ptr_ty(ctx);
-  auto funcOp = getVprintfDeclaration(rewriter);
+  auto moduleOp = rewriter.getBlock()->getParent()->getParentOfType<ModuleOp>();
+  int capability = getNVIDIAComputeCapability(moduleOp);
+  auto funcOp = getVprintfDeclaration(rewriter, capability);
   auto loc = UnknownLoc::get(ctx);
   auto b = TritonLLVMOpBuilder(loc, rewriter);
 
@@ -228,7 +257,7 @@ void TargetInfo::printf(RewriterBase &rewriter, Value formatStrStart,
       Type newType;
       Value newArg;
       std::tie(newType, newArg) = printfPromoteValue(
-          rewriter, arg, isSigned.empty() ? true : isSigned[i]);
+          rewriter, arg, isSigned.empty() ? true : isSigned[i], capability);
       argTypes.push_back(newType);
       newArgs.push_back(newArg);
     }

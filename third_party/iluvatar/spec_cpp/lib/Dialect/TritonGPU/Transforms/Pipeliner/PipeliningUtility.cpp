@@ -20,6 +20,11 @@
 #include "llvm/Support/Debug.h"
 #include <queue>
 
+#ifdef __ILUVATAR__
+#include "Dialect/TritonILUVATARGPU/Utility/PipelinerUtility.h"
+using mlir::triton::gpu::iluvatar::getCorexTcuSharedEncoding;
+#endif
+
 #define DEBUG_TYPE "triton-loop-pipeline"
 #define DBGS() (llvm::dbgs() << "[" DEBUG_TYPE "]: ")
 #define LDBG(X) LLVM_DEBUG(DBGS() << X << "\n")
@@ -651,6 +656,11 @@ ttg::SharedEncodingTrait mlir::triton::getSharedEncoding(Operation *op) {
 
   if (localAllocEnc)
     return localAllocEnc;
+
+#ifdef __ILUVATAR__
+  if (auto tcuEnc = getCorexTcuSharedEncoding(op))
+    return tcuEnc;
+#endif // __ILUVATAR__
 
   // Use generic layout. This won't be optimal for 2D tensors.
   return ttg::SwizzledSharedEncodingAttr::get(ty.getContext(), 1, 1, 1, order,

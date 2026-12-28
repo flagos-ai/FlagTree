@@ -1,8 +1,10 @@
 #include "Dialect/TritonILUVATARGPU/Utility/CommonUtils.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Block.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/OpDefinition.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "llvm/ADT/SetVector.h"
 
@@ -64,231 +66,188 @@ std::optional<int> getRegFromCoordinates(triton::LinearLayout ll,
     return std::nullopt;
   return regId;
 }
+bool supportsOrdinarySmeReaders(gpu::CorexGeneration generation,
+                                Type elementType) {
+  // LLVM lowering may temporarily analyze loads whose elements are pointers.
+  return generation == gpu::CorexGeneration::MR && elementType.isIntOrFloat() &&
+         elementType.getIntOrFloatBitWidth() == 16;
+}
+
+namespace {
+struct SmeUserInfo {
+  bool hasSmeConsumer = false;
+  bool allUsersSupportSme = true;
+  bool hasTransposedSmeConsumer = false;
+};
+
+static SmeUserInfo analyzeSmeUsers(const Value &value) {
+  SmeUserInfo info;
+
+  for (Operation *user : value.getUsers()) {
+    if (auto convert = dyn_cast<triton::gpu::ConvertLayoutOp>(user)) {
+      auto resultTy = dyn_cast<RankedTensorType>(convert.getType());
+      Attribute encoding = resultTy ? resultTy.getEncoding() : Attribute();
+      if (encoding && isa<triton::gpu::DotOperandEncodingAttr,
+                          triton::gpu::SharedEncodingTrait>(encoding)) {
+        info.hasSmeConsumer = true;
+        continue;
+      }
+      SmeUserInfo nested = analyzeSmeUsers(convert.getResult());
+      info.hasSmeConsumer |= nested.hasSmeConsumer;
+      info.hasTransposedSmeConsumer |= nested.hasTransposedSmeConsumer;
+      // Preserve the legacy policy on targets that cannot share one SME
+      // producer: a conversion to an ordinary register layout rejects SME,
+      // even if another conversion later reaches a dot operand.
+      info.allUsersSupportSme = false;
+      continue;
+    }
+    if (auto trans = dyn_cast<triton::TransOp>(user)) {
+      SmeUserInfo nested = analyzeSmeUsers(trans.getResult());
+      info.hasSmeConsumer |= nested.hasSmeConsumer;
+      info.allUsersSupportSme &= nested.allUsersSupportSme;
+      info.hasTransposedSmeConsumer |= nested.hasSmeConsumer;
+      continue;
+    }
+    // fp16 load -> extf -> f32 dot keeps the memory element type. The cast
+    // does not consume the tile, so keep looking at whoever reads the f32.
+    if (auto ext = dyn_cast<arith::ExtFOp>(user)) {
+      SmeUserInfo nested = analyzeSmeUsers(ext.getOut());
+      info.hasSmeConsumer |= nested.hasSmeConsumer;
+      info.allUsersSupportSme &= nested.allUsersSupportSme;
+      info.hasTransposedSmeConsumer |= nested.hasTransposedSmeConsumer;
+      continue;
+    }
+    info.allUsersSupportSme = false;
+  }
+  return info;
+}
+
+} // namespace
+
+bool canUseSmeForLoadUsers(Value value, bool hasMask, int computeCapability) {
+  auto generation = gpu::corexGenerationFromCapability(computeCapability);
+  auto elementType = cast<RankedTensorType>(value.getType()).getElementType();
+  bool allowMixedConsumers =
+      supportsOrdinarySmeReaders(generation, elementType);
+  bool isMR = generation == gpu::CorexGeneration::MR;
+  // A masked transfer leaves the masked-off lanes holding whatever the tile
+  // gathered, so it needs a fixup that patches SLB afterwards. No corex
+  // generation carries that today, MR included, so a mask denies SME outright.
+  if (hasMask)
+    return false;
+  SmeUserInfo info = analyzeSmeUsers(value);
+  // MR can share its useTcu allocation with ordinary readers, but mixing
+  // those readers with a transposed dot can introduce scalar 16-bit S2R
+  // loads. Keep the legacy path until that read layout is profitable.
+  // Pure dot consumers, including transposes, retain their existing support.
+  if (isMR && !info.allUsersSupportSme && info.hasTransposedSmeConsumer)
+    return false;
+  return allowMixedConsumers ? info.hasSmeConsumer : info.allUsersSupportSme;
+}
+
 } // namespace mlir::triton::ILUVATAR
 
 namespace tt = mlir::triton;
 
 namespace mlir::LLVM::ILUVATAR {
 namespace {
+using FirstDotCallback = llvm::function_ref<void(tt::DotOpInterface, Value)>;
 
-void getFwdSliceImpl(Operation *op, SetVector<Operation *> *forwardSlice,
-                     Value targetValue);
-void getBwdSliceImpl(Operation *op, SetVector<Operation *> *backwardSlice,
-                     bool omitBlockArguments);
-
-static void processTerminator(Operation *terminator, Value targetValue,
-                              SetVector<Operation *> *forwardSlice) {
-  Block *block = terminator->getBlock();
-  if (!block)
+// Values, rather than operations, keep independent region results separate.
+// A dot is a boundary even when the value reaches only its C accumulator.
+void visitFirstDotUsers(Value value, SetVector<Value> &visited,
+                        FirstDotCallback callback) {
+  if (!visited.insert(value))
     return;
-
-  Region *region = block->getParent();
-  if (!region)
-    return;
-
-  Operation *outerOp = region->getParentOp();
-  if (!outerOp)
-    return;
-
-  for (auto [idx, operand] : llvm::enumerate(terminator->getOperands())) {
-    if (operand != targetValue)
+  for (OpOperand &use : value.getUses()) {
+    Operation *user = use.getOwner();
+    if (auto dot = dyn_cast<tt::DotOpInterface>(user)) {
+      callback(dot, value);
       continue;
-    if (idx >= outerOp->getNumResults())
-      continue;
-
-    Value outerResult = outerOp->getResult(idx);
-    for (Operation *user : outerResult.getUsers()) {
-      if (!forwardSlice->count(user))
-        getFwdSliceImpl(user, forwardSlice, outerResult);
     }
-  }
-}
-
-static void trackBlockUsers(Block &block, Value targetValue,
-                            SetVector<Operation *> *forwardSlice) {
-  for (auto blockArg : block.getArguments()) {
-    if (blockArg == targetValue) {
-      for (Operation *user : blockArg.getUsers())
-        if (!forwardSlice->count(user))
-          getFwdSliceImpl(user, forwardSlice, targetValue);
-      return;
-    }
-  }
-
-  for (Operation &op : block) {
-    for (Value operand : op.getOperands()) {
-      if (operand == targetValue) {
-        if (!forwardSlice->count(&op))
-          getFwdSliceImpl(&op, forwardSlice, targetValue);
-        break;
-      }
-    }
-  }
-}
-
-void getFwdSliceImpl(Operation *op, SetVector<Operation *> *forwardSlice,
-                     Value targetValue) {
-  if (!op || forwardSlice->count(op))
-    return;
-
-  forwardSlice->insert(op);
-
-  if (op->hasTrait<OpTrait::IsTerminator>()) {
-    processTerminator(op, targetValue, forwardSlice);
-    return;
-  }
-
-  if (auto forOp = dyn_cast<scf::ForOp>(op)) {
-    for (auto en : llvm::enumerate(forOp.getInitArgs())) {
-      if (en.value() != targetValue)
-        continue;
-      for (Operation *user : op->getResult(en.index()).getUsers()) {
-        if (!forwardSlice->count(user))
-          getFwdSliceImpl(user, forwardSlice, nullptr);
-      }
-      Block *body = forOp.getBody();
-      for (Operation *user : body->getArgument(en.index() + 1).getUsers()) {
-        if (!forwardSlice->count(user))
-          getFwdSliceImpl(user, forwardSlice, nullptr);
-      }
-    }
-  } else {
-    for (Region &region : op->getRegions())
-      for (Block &block : region)
-        trackBlockUsers(block, targetValue, forwardSlice);
-
-    for (Value result : op->getResults()) {
-      for (Operation *user : result.getUsers()) {
-        if (!forwardSlice->count(user))
-          getFwdSliceImpl(user, forwardSlice, result);
-      }
-    }
-  }
-}
-
-static void getFwdSliceOp(Operation *op, SetVector<Operation *> *forwardSlice) {
-  getFwdSliceImpl(op, forwardSlice, nullptr);
-}
-
-static void visitRegionResult(Operation *op, unsigned resultIdx,
-                              SetVector<Operation *> *backwardSlice,
-                              bool omitBlockArguments) {
-  for (auto &region : op->getRegions()) {
-    if (region.empty())
-      continue;
-    Operation *terminator = region.front().getTerminator();
-    if (!terminator || resultIdx >= terminator->getNumOperands())
-      continue;
-
-    Value yieldOperand = terminator->getOperand(resultIdx);
-    if (auto *definingOp = yieldOperand.getDefiningOp()) {
-      getBwdSliceImpl(definingOp, backwardSlice, omitBlockArguments);
-    } else if (auto blockArg = dyn_cast<BlockArgument>(yieldOperand)) {
-      if (!omitBlockArguments) {
-        Operation *parentOp = blockArg.getOwner()->getParentOp();
-        if (parentOp && !backwardSlice->count(parentOp))
-          getBwdSliceImpl(parentOp, backwardSlice, omitBlockArguments);
-      }
-    }
-  }
-}
-
-void getBwdSliceImpl(Operation *op, SetVector<Operation *> *backwardSlice,
-                     bool omitBlockArguments) {
-  if (!op || backwardSlice->count(op))
-    return;
-
-  for (Value operand : op->getOperands()) {
-    if (auto *definingOp = operand.getDefiningOp()) {
-      if (auto result = dyn_cast<OpResult>(operand)) {
-        Operation *parentOp = result.getOwner();
-        unsigned resultIdx = result.getResultNumber();
-        if (!parentOp->getRegions().empty()) {
-          visitRegionResult(parentOp, resultIdx, backwardSlice,
-                            omitBlockArguments);
+    if (auto loop = dyn_cast<scf::ForOp>(user)) {
+      for (auto [idx, init] : llvm::enumerate(loop.getInitArgs())) {
+        if (init != value)
           continue;
-        }
+        visitFirstDotUsers(loop.getRegionIterArgs()[idx], visited, callback);
+        // Include the zero-trip path as well as yielded values.
+        visitFirstDotUsers(loop.getResult(idx), visited, callback);
       }
-      getBwdSliceImpl(definingOp, backwardSlice, omitBlockArguments);
-    } else if (auto blockArg = dyn_cast<BlockArgument>(operand)) {
-      if (!omitBlockArguments) {
-        Operation *parentOp = blockArg.getOwner()->getParentOp();
-        if (parentOp && !backwardSlice->count(parentOp))
-          getBwdSliceImpl(parentOp, backwardSlice, omitBlockArguments);
-      }
+      continue;
     }
-  }
-
-  for (auto &region : op->getRegions()) {
-    for (auto &block : region) {
-      Operation *terminator = block.getTerminator();
-      if (!terminator)
-        continue;
-      for (Value operand : terminator->getOperands()) {
-        if (auto *definingOp = operand.getDefiningOp()) {
-          getBwdSliceImpl(definingOp, backwardSlice, omitBlockArguments);
-        } else if (auto blockArg = dyn_cast<BlockArgument>(operand)) {
-          if (!omitBlockArguments) {
-            Operation *parentOp = blockArg.getOwner()->getParentOp();
-            if (parentOp && !backwardSlice->count(parentOp))
-              getBwdSliceImpl(parentOp, backwardSlice, omitBlockArguments);
-          }
-        }
+    if (auto yield = dyn_cast<scf::YieldOp>(user)) {
+      Operation *parent = yield->getParentOp();
+      unsigned idx = use.getOperandNumber();
+      if (isa<scf::ForOp, scf::IfOp>(parent)) {
+        visitFirstDotUsers(parent->getResult(idx), visited, callback);
+        if (auto loop = dyn_cast<scf::ForOp>(parent))
+          visitFirstDotUsers(loop.getRegionIterArgs()[idx], visited, callback);
       }
+      continue;
     }
+    if (!isMemoryEffectFree(user) ||
+        (user->getNumRegions() && !isa<tt::ReduceOp>(user)))
+      continue;
+    for (Value result : user->getResults())
+      visitFirstDotUsers(result, visited, callback);
   }
-
-  backwardSlice->insert(op);
 }
 
-static void getBwdSlice(Operation *op, SetVector<Operation *> *backwardSlice,
-                        bool omitBlockArguments) {
-  getBwdSliceImpl(op, backwardSlice, omitBlockArguments);
+bool hasDotProducer(Value value, SetVector<Value> &visited) {
+  if (!visited.insert(value))
+    return false;
+  if (auto arg = dyn_cast<BlockArgument>(value)) {
+    auto loop = dyn_cast<scf::ForOp>(arg.getOwner()->getParentOp());
+    if (!loop || arg.getArgNumber() == 0)
+      return false;
+    unsigned idx = arg.getArgNumber() - 1;
+    return hasDotProducer(loop.getInitArgs()[idx], visited) ||
+           hasDotProducer(loop.getBody()->getTerminator()->getOperand(idx),
+                          visited);
+  }
+  Operation *def = value.getDefiningOp();
+  if (!def)
+    return false;
+  if (isa<tt::DotOpInterface>(def))
+    return true;
+  if (auto loop = dyn_cast<scf::ForOp>(def)) {
+    unsigned idx = cast<OpResult>(value).getResultNumber();
+    return hasDotProducer(loop.getInitArgs()[idx], visited) ||
+           hasDotProducer(loop.getBody()->getTerminator()->getOperand(idx),
+                          visited);
+  }
+  if (auto ifOp = dyn_cast<scf::IfOp>(def)) {
+    unsigned idx = cast<OpResult>(value).getResultNumber();
+    return hasDotProducer(ifOp.thenYield().getOperand(idx), visited) ||
+           hasDotProducer(ifOp.elseYield().getOperand(idx), visited);
+  }
+  if (!isMemoryEffectFree(def) ||
+      (def->getNumRegions() && !isa<tt::ReduceOp>(def)))
+    return false;
+  return llvm::any_of(def->getOperands(), [&](Value operand) {
+    return hasDotProducer(operand, visited);
+  });
 }
-
 } // namespace
+
+void walkFirstDotUsers(Value value, FirstDotCallback callback) {
+  SetVector<Value> visited;
+  visitFirstDotUsers(value, visited, callback);
+}
 
 void analyzeDotChain(tt::DotOpInterface dotOp, DotChainInfo &info) {
   info = {};
+  for (Value result : dotOp->getResults())
+    walkFirstDotUsers(result, [&](tt::DotOpInterface consumer, Value reached) {
+      info.useAsA |= consumer.getA() == reached;
+      info.useAsB |= consumer.getB() == reached;
+    });
+  info.isHeadDot = info.useAsA || info.useAsB;
 
-  SetVector<Operation *> fwdSlices;
-  getFwdSliceOp(dotOp, &fwdSlices);
-  for (Operation *op : fwdSlices) {
-    if (auto dOp = dyn_cast<tt::DotOpInterface>(op)) {
-      if (dOp == dotOp)
-        continue;
-      Operation *opA = dOp.getA().getDefiningOp();
-      if (opA && fwdSlices.contains(opA)) {
-        info.useAsA = true;
-        info.isHeadDot = true;
-      }
-      Operation *opB = dOp.getB().getDefiningOp();
-      if (opB && fwdSlices.contains(opB)) {
-        info.useAsB = true;
-        info.isHeadDot = true;
-      }
-    }
-  }
-
-  auto traceOperand = [&](Value operand, bool asA) {
-    Operation *defOp = operand.getDefiningOp();
-    if (!defOp)
-      return;
-    SetVector<Operation *> bwdSlices;
-    getBwdSlice(defOp, &bwdSlices, /*omitBlockArguments=*/true);
-    if (llvm::any_of(bwdSlices, [](Operation *op) {
-          return isa<tt::DotOpInterface>(op);
-        })) {
-      if (asA)
-        info.defAsA = true;
-      else
-        info.defAsB = true;
-      info.isTailDot = true;
-    }
-  };
-
-  traceOperand(dotOp.getA(), /*asA=*/true);
-  traceOperand(dotOp.getB(), /*asA=*/false);
+  SetVector<Value> aVisited, bVisited;
+  info.defAsA = hasDotProducer(dotOp.getA(), aVisited);
+  info.defAsB = hasDotProducer(dotOp.getB(), bVisited);
+  info.isTailDot = info.defAsA || info.defAsB;
 }
 
 bool isChainDotHead(tt::DotOpInterface dotOp, unsigned opIdx) {

@@ -1,5 +1,6 @@
 import glob
 import os
+import resource
 import pytest
 import re
 import subprocess
@@ -10,8 +11,12 @@ import numpy as np
 
 import triton
 from triton.backends.compiler import GPUTarget
-from triton.backends.nvidia.driver import include_dirs, library_dirs
-from triton._internal_testing import is_cuda, is_corex, is_hip
+from triton._internal_testing import is_corex, is_cuda, is_hip
+
+if is_corex():
+    from triton.backends.iluvatar.driver import include_dirs, library_dirs
+else:
+    from triton.backends.nvidia.driver import include_dirs, library_dirs
 
 kernel_utils_src = """
 import triton
@@ -285,6 +290,12 @@ def link_aot_kernels(dir):
     subprocess.run([sys.executable, linker_path] + h_files + ["-o", "kernel"], check=True, cwd=dir)
 
 
+def make_test_env(dir):
+    env = os.environ.copy()
+    env["LD_LIBRARY_PATH"] = os.pathsep.join([dir, *library_dirs()])
+    return env
+
+
 def generate_matmul_test_data(dir, M, N, K):
     a = np.random.randn(M * K).astype(np.float16).reshape((M, K))
     b = np.random.randn(M * K).astype(np.float16).reshape((K, N))
@@ -335,8 +346,7 @@ def test_compile_link_matmul_no_specialization():
         a, b, a_path, b_path, c_path = generate_matmul_test_data(tmp_dir, M, N, K)
 
         # run test case
-        env = os.environ.copy()
-        env["LD_LIBRARY_PATH"] = tmp_dir
+        env = make_test_env(tmp_dir)
         subprocess.run(["./test", a_path, b_path, c_path], env=env, check=True, cwd=tmp_dir)
 
         # read data and compare against reference
@@ -369,8 +379,7 @@ def test_compile_link_matmul():
         a, b, a_path, b_path, c_path = generate_matmul_test_data(tmp_dir, M, N, K)
 
         # run test case
-        env = os.environ.copy()
-        env["LD_LIBRARY_PATH"] = tmp_dir
+        env = make_test_env(tmp_dir)
         subprocess.run(["./test", a_path, b_path, c_path], env=env, check=True, cwd=tmp_dir)
 
         # read data and compare against reference
@@ -404,14 +413,14 @@ def test_launcher_has_no_available_kernel():
         a, b, a_path, b_path, c_path = generate_matmul_test_data(tmp_dir, M, N, K)
 
         # run test case
-        env = os.environ.copy()
-        env["LD_LIBRARY_PATH"] = tmp_dir
+        env = make_test_env(tmp_dir)
         result = subprocess.run(
             ["./test", a_path, b_path, c_path],
             env=env,
             cwd=tmp_dir,
             capture_output=True,
             text=True,
+            preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_CORE, (0, 0)),
         )
 
         # It should fail since the launcher requires all the strides be 1 while they are not.
@@ -453,8 +462,7 @@ def test_compile_link_autotune_matmul():
             test_name = f"test_{algo_id}"
             gen_test_bin(tmp_dir, M, N, K, exe=test_name, algo_id=algo_id)
 
-            env = os.environ.copy()
-            env["LD_LIBRARY_PATH"] = tmp_dir
+            env = make_test_env(tmp_dir)
             subprocess.run(
                 [f"./{test_name}", a_path, b_path, c_path],
                 check=True,
@@ -476,13 +484,22 @@ module attributes {{"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = {warp_si
   }}
 }}
 """
-    target = GPUTarget("hip", "gfx942", 64) if is_hip() else GPUTarget("cuda", 80, 32)
+    if is_corex():
+        target = GPUTarget("cuda", 71, 64)
+    elif is_hip():
+        target = GPUTarget("hip", "gfx942", 64)
+    else:
+        target = GPUTarget("cuda", 80, 32)
     with tempfile.TemporaryDirectory() as tmp_dir:
         kernel_path = os.path.join(tmp_dir, "empty_kernel.ttgir")
         with open(kernel_path, "w") as fp:
             fp.write(src.format(warp_size=target.warp_size))
         k = triton.compile(kernel_path, target=target)
-        if is_cuda():
+        if is_corex():
+            asm = k.asm["asm"]
+            assert '.iluvatar_isa "bi-iluvatar-ilurt--ivcore-1-1-0"' in asm
+            assert re.search(rf"\.warp_size:\s+{target.warp_size}\b", asm)
+        elif is_cuda():
             ptx = k.asm["ptx"]
             assert ".target sm_80" in ptx
             assert ".address_size 64" in ptx

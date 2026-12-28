@@ -75,7 +75,7 @@ def test_rpu_compile_conv1x1_kernel_produces_binary(tmp_path, monkeypatch):
     }
     assert "ctx.mma" in plan["required_dsl_features"]
     assert kernel.metadata.name == "rpu_conv1x1_kernel"
-    assert len(kernel.asm["rpubin"]) > 0
+    assert len(kernel.asm["rpuelf"]) > 0
     assert "ctx.mma<16, 16, 16>" in rpurc
     assert "rpu::Array<half, 2> arg1_matrix{arg1, 16, 16}" in rpurc
     assert "rpu::Array<half, 2> arg2_matrix{arg2, 16, 16}" in rpurc
@@ -105,7 +105,7 @@ def test_rpu_compile_conv3x3_kernel_produces_binary(tmp_path, monkeypatch):
     assert plan["layout"]["window"]["kernel_size"] == 3
     assert "ctx.mma" in plan["required_dsl_features"]
     assert kernel.metadata.name == "rpu_convkxk_kernel"
-    assert len(kernel.asm["rpubin"]) > 0
+    assert len(kernel.asm["rpuelf"]) > 0
     assert rpurc.count("ctx.mma<16, 16, 16>") == 9
     assert "rpu::IndexList{34, 0}" in rpurc
     assert "rpu::IndexList{128, 0}" in rpurc
@@ -217,7 +217,7 @@ def test_rpu_compile_conv7x7_kernel_produces_binary(tmp_path, monkeypatch):
 
     rpurc = kernel.asm["rpurc"]
     assert kernel.metadata.name == "rpu_convkxk_kernel"
-    assert len(kernel.asm["rpubin"]) > 0
+    assert len(kernel.asm["rpuelf"]) > 0
     assert rpurc.count("ctx.mma<16, 16, 16>") == 49
     assert "rpu::IndexList{102, 0}" in rpurc
     assert "rpu::IndexList{768, 0}" in rpurc
@@ -229,7 +229,7 @@ def test_rpu_compile_conv5x5_kernel_produces_binary(tmp_path, monkeypatch):
 
     rpurc = kernel.asm["rpurc"]
     assert kernel.metadata.name == "rpu_convkxk_kernel"
-    assert len(kernel.asm["rpubin"]) > 0
+    assert len(kernel.asm["rpuelf"]) > 0
     assert rpurc.count("ctx.mma<16, 16, 16>") == 25
     assert "rpu::IndexList{68, 0}" in rpurc
     assert "rpu::IndexList{384, 0}" in rpurc
@@ -253,7 +253,7 @@ def test_rpu_compile_resnet_block_kernel_produces_binary(tmp_path, monkeypatch):
     }
     assert "rpu.max_binop" in plan["required_dsl_features"]
     assert kernel.metadata.name == "rpu_resnet_block_kernel"
-    assert len(kernel.asm["rpubin"]) > 0
+    assert len(kernel.asm["rpuelf"]) > 0
     assert rpurc.count("ctx.mma<16, 16, 16>") == 2
     assert rpurc.count("rpu::max_binop(") == 2
     assert "auto residual = conv2 + x;" in rpurc
@@ -328,7 +328,7 @@ def test_rpu_compile_resnet50_bottleneck_kernel_produces_binary(tmp_path, monkey
     assert plan["layout"]["access"] == "bottleneck_row_window"
     assert plan["layout"]["window"]["input_width"] == 16
     assert kernel.metadata.name == "rpu_resnet50_bottleneck_kernel"
-    assert len(kernel.asm["rpubin"]) > 0
+    assert len(kernel.asm["rpuelf"]) > 0
     assert rpurc.count("ctx.mma<16, 16, 16>") == 19
     assert rpurc.count("rpu::max_binop(") == 11
     assert "rpu::IndexList{34, 0}" in rpurc
@@ -433,7 +433,7 @@ def test_rpu_compile_convkxk_defaults_to_executable_source(tmp_path, monkeypatch
     assert ("rpurc_emit", "rpu_executable") in events
     assert events.index(("direct_executable_lower", "end")) < events.index(("rpuexec_lower", "rpu_executable"))
     assert events.index(("rpuexec_lower", "rpu_executable")) < events.index(("rpurc_emit", "rpu_executable"))
-    assert events.index(("rpurc_emit", "rpu_executable")) < events.index(("rpuinstr_compile", "start"))
+    assert events.index(("rpurc_emit", "rpu_executable")) < events.index(("rpuelf_compile", "start"))
 
 
 def test_rpu_compile_conv3x3_direct_opt_out_uses_plan_kernel(tmp_path, monkeypatch):

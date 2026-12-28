@@ -9,6 +9,9 @@
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "triton/Analysis/AxisInfo.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
+#ifdef __FLAGTREE_COMMON_IR__
+#include "triton/Dialect/TritonGPU/IR/AsyncGroup.h"
+#endif
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/Transforms/Passes.h"
 #include "triton/Dialect/TritonGPU/Transforms/Schedule.h"
@@ -533,6 +536,10 @@ void mlir::triton::combineRedundantWaitOps(
     while (next &&
            !isa<ttg::AsyncCommitGroupOp, RegionBranchOpInterface>(next)) {
       if (auto nextWait = dyn_cast<ttg::AsyncWaitOp>(next)) {
+#ifdef __FLAGTREE_COMMON_IR__
+        if (nextWait->hasAttr(tt::metax::kExplicitAsyncGroup))
+          break;
+#endif
         waitGroup.push_back(nextWait);
         minWaitNumber = std::min(minWaitNumber, nextWait.getNum());
         depTokens.append(nextWait.getOperands().begin(),

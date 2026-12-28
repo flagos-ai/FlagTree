@@ -1413,6 +1413,17 @@ bool supportMMA(triton::DotOp op, int version) {
     // TODO(Keren): for now, fallback to MMAv2 if handling batch matmul.
     if (rank == 3)
       return false;
+#ifdef __TLE__
+    // Hopper FP8 WGMMA supports N=8 with the same native K32 accumulation
+    // as N=16. Select the native instruction so narrow dots retain the FP8
+    // accumulation sequence used by the corresponding wider dot.
+    if (rank == 2 && numWarps % 4 == 0 && retShapePerCTA[0] % 64 == 0 &&
+        retShapePerCTA[1] % 16 == 8 &&
+        llvm::isa<Float8E5M2Type, Float8E4M3FNType>(aElemTy) &&
+        llvm::isa<Float8E5M2Type, Float8E4M3FNType>(bElemTy) &&
+        retType.getElementType().isF32() && op.getMaxNumImpreciseAcc() >= 32)
+      return supportMMA(op.getA(), version) && supportMMA(op.getB(), version);
+#endif
     if (!(numWarps % 4 == 0 && retShapePerCTA[rank - 2] % 64 == 0 &&
           retShapePerCTA[rank - 1] % 16 == 0 &&
           (llvm::isa<Float8E5M2Type, Float8E4M3FNType>(aElemTy) ||
@@ -1529,6 +1540,15 @@ static bool isIdentityOnOutDim(const LinearLayout &layout, StringAttr dim) {
          layout.sublayoutIsZero(otherInDims, {dim});
 }
 
+// FLAGTREE_SAME_WARP_LAYOUT_SHUFFLE=0 keeps a conversion that reads broadcast
+// copies in other warps or CTAs on shared memory, as before the backport; the
+// lane-local conversions keep the upstream selectors.
+static bool sameWarpLayoutShuffleEnabled() {
+  std::string value =
+      triton::tools::getStrEnv("FLAGTREE_SAME_WARP_LAYOUT_SHUFFLE");
+  return value.empty() || triton::tools::isEnvValueBool(value).value_or(true);
+}
+
 // Triton main: triton/pull/11646.
 // FlagTree adaptation for triton/pull/11646.
 // Keep the tensor-type API and the existing mixed-transposition cost test.
@@ -1537,6 +1557,13 @@ bool cvtNeedsWarpShuffle(RankedTensorType srcTy, RankedTensorType dstTy) {
     return false;
   MLIRContext *ctx = srcTy.getContext();
   auto kRegister = StringAttr::get(ctx, "register");
+  if (!sameWarpLayoutShuffleEnabled()) {
+    auto kLane = StringAttr::get(ctx, "lane");
+    auto layout = minimalCvtLayout(srcTy, dstTy);
+    if (to_vector(layout.getOutDimNames()) !=
+        SmallVector<StringAttr, 2>{kRegister, kLane})
+      return false;
+  }
   auto srcLayout = toLinearLayout(srcTy).removeZeroBasesAlongDim(kRegister);
   auto dstLayout = toLinearLayout(dstTy).removeZeroBasesAlongDim(kRegister);
   bool canShuffle = isPermutationMatrixLayout(srcLayout) &&

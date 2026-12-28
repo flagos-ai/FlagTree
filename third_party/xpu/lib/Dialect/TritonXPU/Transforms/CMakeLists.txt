@@ -1,9 +1,11 @@
 add_triton_library(TritonXPUTransforms
+  AddDistributedParams.cpp
   Alloca.cpp
   AsyncLoadSchedule.cpp
   CoreTiling.cpp
   CreateGM2LM.cpp
   DtypeConvert.cpp
+  InsertDeviceInit.cpp
   Legalize.cpp
   TLEDtypeConvert.cpp
   TLELegalize.cpp

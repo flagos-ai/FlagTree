@@ -40,15 +40,15 @@ namespace mlir::triton::tle {
 
 namespace RemotePointers {
 llvm::LogicalResult verifyDeviceSpace(mlir::Value src, mlir::Value result);
-llvm::LogicalResult verifyNodeSpace(RemotePointersOp op);
+llvm::LogicalResult verifyTransferMarker(RemotePointersOp op);
 } // namespace RemotePointers
 
 llvm::LogicalResult
-verifyNodeTransfer(mlir::Operation *op, mlir::Value src, mlir::Value dstMem,
-                   mlir::Value comm, mlir::Value peer, mlir::Value srcOffset,
-                   mlir::Value dstOffset, mlir::Value nelems,
-                   mlir::IntegerAttr contextId, mlir::IntegerAttr elemBytes,
-                   FlagCXCoopKind coopKind);
+verifyRemoteTransfer(mlir::Operation *op, mlir::Value src, mlir::Value dstMem,
+                     mlir::Value comm, mlir::Value peer, mlir::Value srcOffset,
+                     mlir::Value dstOffset, mlir::Value nelems,
+                     mlir::IntegerAttr contextId, mlir::IntegerAttr elemBytes,
+                     FlagCXCoopKind coopKind);
 
 namespace DistributedBarrier {
 llvm::LogicalResult verifyFlagCxSpace(tle::DistributedBarrierOp op,

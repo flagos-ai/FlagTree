@@ -247,6 +247,26 @@ OpPrintingFlags getOpPrintingFlags() {
   return printingFlags;
 }
 
+struct OwningModuleOp : public ModuleOp {
+  OwningModuleOp(ModuleOp mod, py::object context)
+      : ModuleOp(mod), context(std::move(context)) {}
+  OwningModuleOp(OwningModuleOp &&other) noexcept
+      : ModuleOp(other), context(std::move(other.context)) {
+    static_cast<ModuleOp &>(other) = ModuleOp();
+  }
+  OwningModuleOp(const OwningModuleOp &) = delete;
+  OwningModuleOp &operator=(const OwningModuleOp &) = delete;
+  OwningModuleOp &operator=(OwningModuleOp &&) = delete;
+  ~OwningModuleOp() {
+    if (getOperation() && !getOperation()->getBlock()) {
+      getOperation()->erase();
+    }
+  }
+
+private:
+  py::object context;
+};
+
 py::list getTensorDescMetadata(ModuleOp &mod) {
   py::list result;
   triton::FuncOp kernelFunc;
@@ -488,6 +508,35 @@ void init_triton_ir(py::module &&m) {
                int id = arg.getArgNumber();
                std::string attrName = name + "_arg" + std::to_string(id);
                Block *owner = arg.getOwner();
+#ifdef __TLE__
+               if (owner->isEntryBlock()) {
+                 auto function = dyn_cast<FuncOp>(owner->getParentOp());
+                 if (function &&
+                     (name == "tt.divisibility" || name == "tt.contiguity" ||
+                      name == "tt.constancy")) {
+                   Attribute hint = attr;
+                   if (!isa<RankedTensorType>(self.getType())) {
+                     if (auto values = dyn_cast<DenseIntElementsAttr>(attr))
+                       hint =
+                           IntegerAttr::get(values.getElementType(),
+                                            *values.getValues<APInt>().begin());
+                   }
+                   function.setArgAttr(id, name, hint);
+                   // Keep semantic promises separate from caller-inferred
+                   // argument facts, which may be weaker or change per call.
+                   auto declared = function.getArgAttrOfType<DictionaryAttr>(
+                       id, "tle.argument_hints");
+                   NamedAttrList promises(
+                       declared ? declared
+                                : DictionaryAttr::get(self.getContext()));
+                   promises.set(name, hint);
+                   function.setArgAttr(
+                       id, "tle.argument_hints",
+                       promises.getDictionary(self.getContext()));
+                   return;
+                 }
+               }
+#endif
                if (owner->isEntryBlock() &&
                    !isa<FuncOp>(owner->getParentOp())) {
                  owner->getParentOp()->setAttr(attrName, attr);
@@ -708,8 +757,6 @@ void init_triton_ir(py::module &&m) {
              return py::str(ret.getValue().str());
            });
 
-  // dynamic_attr is used to transfer ownership of the MLIR context to the
-  // module
   py::class_<ModuleOp, OpState>(m, "module", py::module_local(),
                                 py::dynamic_attr())
       .def("dump", &ModuleOp::dump)
@@ -801,6 +848,9 @@ void init_triton_ir(py::module &&m) {
              self.walk(fn);
            });
 
+  py::class_<OwningModuleOp, ModuleOp>(m, "_owning_module", py::module_local(),
+                                       py::dynamic_attr());
+
   m.def("make_attr", [](const std::vector<int> &values, MLIRContext &context) {
     return mlir::cast<Attribute>(DenseIntElementsAttr::get(
         RankedTensorType::get({static_cast<int64_t>(values.size())},
@@ -816,9 +866,10 @@ void init_triton_ir(py::module &&m) {
             parseSourceFile<ModuleOp>(inputFilename, &context);
         if (!module)
           throw std::runtime_error("Parse MLIR file failed.");
-        return module->clone();
+        return OwningModuleOp(module.release(),
+                              py::cast(&context, ret::reference));
       },
-      ret::take_ownership);
+      ret::move);
 
   py::class_<FuncOp, OpState>(m, "function", py::module_local())
       // .def_property_readonly("attrs", &ir::function::attrs)
@@ -859,13 +910,16 @@ void init_triton_ir(py::module &&m) {
 
   static py::class_<TritonOpBuilder> builderClass(
       m, "builder", py::module_local(), py::dynamic_attr());
+#ifdef __TLE__
   builderClassPtr = &builderClass;
+#endif
   builderClass.def(py::init<MLIRContext *>())
       .def("get_op_builder", &TritonOpBuilder::getBuilder, ret::reference)
       // getters
       .def("create_module",
-           [](TritonOpBuilder &self) -> ModuleOp {
-             return self.create<ModuleOp>();
+           [](TritonOpBuilder &self) -> OwningModuleOp {
+             return OwningModuleOp(self.create<ModuleOp>(),
+                                   py::cast(self.getContext(), ret::reference));
            })
       // insertion block/point
       .def("set_insertion_point_to_start",

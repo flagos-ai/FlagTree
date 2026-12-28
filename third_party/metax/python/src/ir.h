@@ -3,8 +3,11 @@
 #include "triton/Tools/Sys/GetEnv.hpp"
 #include <memory>
 
-#ifdef __MCTLE__
+#if defined(__MCTLE__) || defined(__FLAGTREE_COMMON_IR__)
 #include <pybind11/pybind11.h>
+#endif
+
+#ifdef __MCTLE__
 #include <pybind11/stl.h>
 #include <pybind11/stl_bind.h>
 namespace py = pybind11;
@@ -106,8 +109,8 @@ private:
   }
 };
 
-#ifdef __MCTLE__
+#if defined(__MCTLE__) || defined(__FLAGTREE_COMMON_IR__)
 namespace ir {
-extern py::class_<TritonOpBuilder> *getBuilderClass();
+extern pybind11::class_<TritonOpBuilder> *getBuilderClass();
 } // namespace ir
 #endif

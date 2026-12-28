@@ -1,0 +1,19 @@
+# Generated on runner: xpu3.6
+# Skip operators that cause GPU state corruption
+skip_operators:
+  # inplace_fused_experts / outplace_fused_experts abort the whole pytest
+  # process (LLVM ERROR: Unsupported dma dst data type) on the i64 pointer-tile
+  # SDNN DMA copy in fused_moe_kernel. The pinned xpu-sdnn-objects bundle
+  # (v0.3.6.9.2) predates the arch3 i64 fix; the abort kills the test session
+  # mid-run and every operator is then reported NOT_FOUND. Restore these two
+  # entries (present in v0.2.1.dev1) until a rebuilt SDNN bundle is published.
+  - inplace_fused_experts
+  - outplace_fused_experts
+
+# Skip specific test functions
+skip_test_patterns:
+  #- test_example_pattern
+
+# Skip entire test files
+skip_test_files:
+  #- test_example.py

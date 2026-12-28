@@ -1,0 +1,21 @@
+// One masked FP32 tile. Runtime length is 1..128; the CPU reference is
+// retained as a standalone CLI input; no JIT or SDK setup is needed.
+module {
+  tt.func public @kernel(%a: !tt.ptr<f32>, %b: !tt.ptr<f32>, %out: !tt.ptr<f32>, %n: i32) {
+    %zero = arith.constant dense<0.0> : tensor<128xf32>
+    %offsets = tt.make_range {start = 0 : i32, end = 128 : i32} : tensor<128xi32>
+    %limit = tt.splat %n : i32 -> tensor<128xi32>
+    %mask = arith.cmpi slt, %offsets, %limit : tensor<128xi32>
+    %ap = tt.splat %a : !tt.ptr<f32> -> tensor<128x!tt.ptr<f32>>
+    %bp = tt.splat %b : !tt.ptr<f32> -> tensor<128x!tt.ptr<f32>>
+    %op = tt.splat %out : !tt.ptr<f32> -> tensor<128x!tt.ptr<f32>>
+    %ai = tt.addptr %ap, %offsets : tensor<128x!tt.ptr<f32>>, tensor<128xi32>
+    %bi = tt.addptr %bp, %offsets : tensor<128x!tt.ptr<f32>>, tensor<128xi32>
+    %oi = tt.addptr %op, %offsets : tensor<128x!tt.ptr<f32>>, tensor<128xi32>
+    %av = tt.load %ai, %mask, %zero : tensor<128x!tt.ptr<f32>>
+    %bv = tt.load %bi, %mask, %zero : tensor<128x!tt.ptr<f32>>
+    %sum = arith.addf %av, %bv : tensor<128xf32>
+    tt.store %oi, %sum, %mask : tensor<128x!tt.ptr<f32>>
+    tt.return
+  }
+}

@@ -98,16 +98,17 @@ def _fwd_kernel(
         k = tl.load(k_ptrs)
         qk = tl.zeros([BLOCK_SN, BLOCK_M], dtype=tl.float32)
         qk += tl.dot(k, q)
-        # compute scaling constant
-        qk *= sm_scale
         if IS_CAUSAL:
             if start_n >= start_m * BLOCK_M:
                 qk = tl.where(offs_m[None, :] >= (start_n + offs_n[:, None]), qk, float("-inf"))
 
         v = tl.load(v_ptrs)
-        m_curr = tl.maximum(tl.max(qk, 0), m_prev)
+        # Scaling commutes with the max and can be applied to the reduced row
+        # instead of the whole tile. What is left on the tile is a multiply-add
+        # the backend can contract into one FMA instruction.
+        m_curr = tl.maximum(tl.max(qk, 0) * sm_scale, m_prev)
         alpha = tl.math.exp2(m_prev - m_curr)
-        p = tl.math.exp2(qk - m_curr[None, :])
+        p = tl.math.exp2(qk * sm_scale - m_curr[None, :])
         # update l_prev
         l_prev = l_prev * alpha + tl.sum(p, 0)
 
@@ -422,9 +423,15 @@ class _attention(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, q, k, v, is_causal, sm_scale):
-        BLOCK_M = 256
-        BLOCK_SN = 128
-        num_warps = 16
+        capability = torch.cuda.get_device_capability()
+        if capability == (7, 1):
+            BLOCK_M, BLOCK_SN = 256, 128
+            num_warps, num_stages = 16, 1
+        elif capability == (8, 1):
+            BLOCK_M, BLOCK_SN = 512, 128
+            num_warps, num_stages = 32, 3
+        else:
+            raise ValueError(f"Unsupported capability: {capability}")
 
         # shape constraints
         Lq, Lk, Lv = q.shape[-1], k.shape[-1], v.shape[-1]
@@ -471,7 +478,8 @@ class _attention(torch.autograd.Function):
             IS_CAUSAL=is_causal,
             GROUP_SIZE=group_size,
             num_warps=num_warps,
-            num_stages=1,
+            num_stages=num_stages,
+            maxnreg=128,
         )
 
         ctx.save_for_backward(q, k, v, o, L)
@@ -729,7 +737,10 @@ def bench_flash_attention(BATCH, H, KV_H, N_CTX, D_HEAD, IS_CAUSAL, mode, provid
 
 
 if __name__ == "__main__":
-    Z, H, KV_H, N_CTX, HEAD_DIM, dtype, is_causal, test_backward = 1, 32, 32, 4096, 128, torch.float16, True, True  # mha
+    ## fwd and bwd
+    # Z, H, KV_H, N_CTX, HEAD_DIM, dtype, is_causal, test_backward = 1, 32, 32, 4096, 128, torch.float16, True, True # mha
     # Z, H, KV_H, N_CTX, HEAD_DIM, dtype, is_causal, test_backward = 1, 32, 8, 4096, 128, torch.float16, True, True # gqa
+    ## fwd
+    Z, H, KV_H, N_CTX, HEAD_DIM, dtype, is_causal, test_backward = 1, 32, 32, 4096, 128, torch.float16, True, False  # mha
     test_attention(Z, H, KV_H, N_CTX, HEAD_DIM, dtype, is_causal, test_backward)
     bench_flash_attention.run(save_path='.', print_data=True)

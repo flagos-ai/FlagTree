@@ -79,7 +79,7 @@ def TritonILUVATARGPUChainDotKRotate : Pass<"tritoniluvatargpu-chain-dot-krotate
     collapses the convert to an identity -- saving the ~17 warp shuffles per tile
     that the generic conversion costs on every iteration of a flash-attention KV
     loop. It only fires when the rotated operand layout is bit-for-bit equal to
-    the producing `#mma` layout.
+    the producing `#mma` layout and the A reader supports the rotated layout.
   }];
 
   let constructor = "mlir::createTritonILUVATARGPUChainDotKRotatePass()";
@@ -128,6 +128,46 @@ def TritonILUVATARGPUFAPipeline : Pass<"tritoniluvatargpu-fa-pipeline", "mlir::M
            "int32_t", /*default*/"1",
            "global num_stages; K-prefetch runs only when this is <= 1">,
   ];
+}
+
+def TritonILUVATARGPUHoistLayoutConversions : Pass<"tritoniluvatargpu-hoist-layout-conversions", "mlir::ModuleOp"> {
+  let summary = "hoist layout conversions out of loops";
+
+  let description = [{
+    Move a `convert_layout` producing a dot operand out of the loop that uses it
+    when its source is already defined outside. This keeps a loop-invariant
+    operand resident in registers instead of paying for a shared-to-register load
+    on every iteration.
+  }];
+
+  let constructor = "mlir::createTritonILUVATARGPUHoistLayoutConversionsPass()";
+
+  let dependentDialects = ["mlir::triton::gpu::TritonGPUDialect",
+                           "mlir::triton::TritonDialect",
+                           "mlir::scf::SCFDialect"];
+
+  let options = [
+    Option<"computeCapability", "compute-capability",
+           "int32_t", /*default*/"80",
+           "device compute capability">,
+  ];
+}
+
+def TritonILUVATARGPUReorderInstructions : Pass<"tritoniluvatargpu-reorder-instructions", "mlir::ModuleOp"> {
+  let summary = "Reorder instructions";
+
+  let description = [{
+    Iluvatar fork of `tritongpu-reorder-instructions`. Same reorderings, except
+    that a shared-to-register load is never sunk into the loop that consumes it,
+    so the hoist performed by `tritoniluvatargpu-hoist-layout-conversions`
+    survives.
+  }];
+
+  let constructor = "mlir::createTritonILUVATARGPUReorderInstructionsPass()";
+
+  let dependentDialects = ["mlir::triton::gpu::TritonGPUDialect",
+                           "mlir::triton::TritonDialect",
+                           "mlir::scf::SCFDialect"];
 }
 
 def TritonILUVATARGPUOptimizeEpilogue : Pass<"tritoniluvatargpu-optimize-epilogue", "mlir::ModuleOp"> {

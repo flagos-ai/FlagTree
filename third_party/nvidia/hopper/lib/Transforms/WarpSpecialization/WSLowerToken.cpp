@@ -5,10 +5,17 @@
 
 #include <optional>
 #include <set>
+#ifdef __TLE__
+#include <functional>
+#include <map>
+#endif
 
 #include "mlir/IR/OperationSupport.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Transforms/RegionUtils.h"
+#ifdef __TLE__
+#include "nvidia/hopper/include/Transforms/Passes.h"
+#endif
 #include "nvidia/include/Dialect/NVWS/IR/Dialect.h"
 #include "triton/Analysis/Utility.h"
 #include "triton/Dialect/Triton/IR/Types.h"
@@ -21,6 +28,7 @@
 #include "tle/dialect/include/Analysis/TlePipeEffectAnalysis.h"
 #include "tle/dialect/include/IR/Dialect.h"
 #include "tle/dialect/include/IR/ExactSMEM.h"
+#include "tle/dialect/include/Transforms/TransformAttrs.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "llvm/ADT/DenseSet.h"
 #endif
@@ -71,6 +79,15 @@ void processProducerAcquireOp(OpBuilder &builder, ttnvws::ProducerAcquireOp op,
   auto waitOp = ttng::WaitBarrierOp::create(builder, loc, bufferEmpty, phase);
   assert(op.getOperation()->hasAttr("async_task_id"));
   setAsyncTaskIds(waitOp, getAsyncTaskIds(op.getOperation()));
+#ifdef __TLE__
+  if (op->hasAttrOfType<UnitAttr>(ttle::kTlePipeCollectiveAcquireAttr)) {
+    // A subset of the writer role can publish the slot. Join the role after
+    // the empty wait so a reader cannot recycle the phase before all writers
+    // have observed it.
+    auto barrier = ttg::LocalBarrierOp::create(builder, loc);
+    setAsyncTaskIds(barrier, getAsyncTaskIds(op.getOperation()));
+  }
+#endif
 }
 
 void processProducerCommitOp(OpBuilder &builder, ttnvws::ProducerCommitOp op,
@@ -634,6 +651,11 @@ static void coalesceMBarrierInitBarriers(Operation *parentOp) {
   for (Region &region : parentOp->getRegions())
     coalesceMBarrierInitBarriersInRegion(region);
 }
+#ifdef __TLE__
+
+#include "tle/dialect/include/Transforms/LowerTokenCalls.h"
+
+#endif
 
 #ifdef __TLE__
 LogicalResult lowerTokenOperations(Operation *parentOp, int numCTAs,
@@ -643,6 +665,9 @@ void lowerTokenOperations(Operation *parentOp, int numCTAs,
                           int numConsumerGroups)
 #endif
 {
+#ifdef __TLE__
+  return lowerTokenOperationsThroughCalls(parentOp, numCTAs);
+#else
   SmallVector<Operation *> deprecatedOps;
   SmallVector<Operation *> deprecatedTokenOps;
   DenseSet<Operation *> warpSpecOps;
@@ -962,6 +987,7 @@ void lowerTokenOperations(Operation *parentOp, int numCTAs,
 #ifdef __TLE__
   return success();
 #endif
+#endif
 }
 
 #ifdef __TLE__
@@ -982,4 +1008,26 @@ void doTokenLowering(triton::FuncOp &funcOp, unsigned numConsumerGroups)
 #endif
 }
 
+#ifdef __TLE__
+#define GEN_PASS_DEF_NVGPULOWERWSTOKENS
+#include "nvidia/hopper/include/Transforms/Passes.h.inc"
+
+class NVGPULowerWSTokensPass
+    : public impl::NVGPULowerWSTokensBase<NVGPULowerWSTokensPass> {
+public:
+  void runOnOperation() override {
+    ModuleOp module = getOperation();
+    bool hasToken = false;
+    module.walk([&](ttnvws::CreateTokenOp) { hasToken = true; });
+    if (!hasToken)
+      return;
+
+    int numCTAs = ttg::TritonGPUDialect::getNumCTAs(module);
+    if (failed(lowerTokenOperations(module, numCTAs,
+                                    /*numConsumerGroups=*/1)))
+      signalPassFailure();
+  }
+};
+
+#endif
 } // namespace mlir

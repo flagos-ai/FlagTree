@@ -89,7 +89,10 @@ def primitive_name(primitive: str | Callable[..., Any]) -> str:
         ("gpu.types.", "gpu."),
         ("raw.core.", "raw."),
         ("core.", ""),
-        ("pipe.", ""),
+        # No "pipe." entry: unlike the other modules, the pipe primitives
+        # keep their module name in TLE_PRIMITIVES ("pipe.writer"), so
+        # stripping it would leave a name the list does not hold and every
+        # check would skip them.
         ("distributed.", ""),
     )
     for prefix, replacement in aliases:
@@ -215,3 +218,24 @@ __all__ = [
 
 if raw is not None:
     __all__.append("raw")
+
+
+def __getattr__(name):
+    # 3.5 compatibility: ``with tle.scope(core_mode="cube"|"vector")`` is the
+    # Ascend core-mode scope. The backend registers this exact class as a
+    # ``with_handlers`` entry, so re-exporting it is enough.
+    if name == "scope":
+        try:
+            from triton.language.extra.cann.extension.scope import scope
+        except ImportError as exc:
+            raise AttributeError(f"module {__name__!r} has no attribute 'scope'") from exc
+        return scope
+    # Keep the historical ``tle.<op>`` surface used by FlagTree kernels. The
+    # canonical definitions live under ``tle.language``; backend-provided
+    # extension APIs are resolved by ``tle.language.__getattr__``.
+    from . import language
+
+    try:
+        return getattr(language, name)
+    except AttributeError:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from None

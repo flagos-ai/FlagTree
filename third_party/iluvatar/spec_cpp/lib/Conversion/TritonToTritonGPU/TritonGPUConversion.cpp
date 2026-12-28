@@ -145,6 +145,12 @@ TritonGPUConversionTarget::TritonGPUConversionTarget(
   addIllegalOp<scf::ExecuteRegionOp, scf::ParallelOp, scf::ReduceOp,
                scf::ReduceReturnOp>();
 
+#ifdef __FLAGTREE_COMMON_IR__
+  addDynamicallyLegalOp<triton::gpu::LocalAllocOp, triton::gpu::LocalStoreOp,
+                        triton::gpu::LocalLoadOp>(
+      [&](Operation *op) { return isDynamicallyLegal(op, typeConverter); });
+#endif
+
   addDynamicallyLegalDialect<arith::ArithDialect, math::MathDialect,
                              triton::TritonDialect, cf::ControlFlowDialect,
                              scf::SCFDialect, ub::UBDialect>(
@@ -153,6 +159,9 @@ TritonGPUConversionTarget::TritonGPUConversionTarget(
 #ifdef __ILUVATAR_TLE__
   addDynamicallyLegalDialect<triton::iluvatar_tle::IluvatarTleDialect>(
       [&](Operation *op) { return isDynamicallyLegal(op, typeConverter); });
+  // Even when propagation has encoded the operands and result, set_layout
+  // must become an explicit conversion boundary before TTGIR optimization.
+  addIllegalOp<triton::iluvatar_tle::SetLayoutOp>();
 #endif
 
   // We have requirements for the data layouts

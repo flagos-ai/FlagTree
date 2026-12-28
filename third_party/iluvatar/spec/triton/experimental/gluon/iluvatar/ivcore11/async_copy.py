@@ -16,12 +16,12 @@ def async_copy_global_to_shared(smem, pointer, stride, mask=None, other=None, ca
     strides must satisfy the SME 64-byte alignment requirement.
 
     Source pointers must use an :class:`IluvatarBlockedLayout` with
-    ``is_sme=True``. Destination shared memory must use an
+    ``load_type != 0``. Destination shared memory must use an
     :class:`IluvatarSwizzledSharedLayout` with ``use_tcu=True``.
     """
     _check(pointer.type.is_block(), lambda: "expected pointer to be a tensor")
     _check(
-        isinstance(pointer.type.layout, IluvatarBlockedLayout) and pointer.type.layout.is_sme,
+        isinstance(pointer.type.layout, IluvatarBlockedLayout) and pointer.type.layout.load_type,
         lambda: "expected pointer to use an SME IluvatarBlockedLayout")
     _check(
         isinstance(smem.type.layout, IluvatarSwizzledSharedLayout) and smem.type.layout.use_tcu,

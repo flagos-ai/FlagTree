@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING
 import triton.language.core as tl
 
 from .gpu import types as gpu_types
+from .gpu.iluvatar import pipe as iluvatar_pipe
 from .gpu.mthreads import common as mthreads_common
 from .gpu.mthreads import pipe as mthreads_pipe
 
@@ -107,9 +108,29 @@ def pipe(
     proven disjoint, are rejected. A single producer continues to use the
     ordinary SPSC lowering.
 
-    one_shot=True models a single ready/full edge. The writer still commits and
-    readers still wait, but acquire/release/close are not part of the contract.
+    A fieldless pipe is a pure control edge. Cyclic fieldless pipes support the
+    ordinary acquire/commit/wait/release protocol; one_shot=True models a
+    single ready/full edge without acquire/release/close.
+
+    scope="cta" (default) creates a pipe private to a single CTA. scope="cluster"
+    creates a distributed shared memory pipe: the payload buffers become visible
+    to the whole CTA cluster so partitions on peer CTAs can read/write slots
+    through ``tle.remote`` pointers. Cluster sharing is not declared by the
+    caller: the backend promotes every local allocation to the DSM-shared form
+    once the module contains a ``tle.remote_pointers`` and a scope="cluster" pipe.
+
+    scope="cluster" is currently supported only by the Enflame (GCU400/410)
+    backend. Every other backend rejects it here instead of lowering a pipe that
+    has no cross-CTA commit/wait/release handoff.
     """
+    # Ascend keeps the 3.5 workspace-backed pipe implementation. Dispatch before
+    # the GPU field validation below, which only accepts gpu.buffered_tensor.
+    from triton._flagtree_backend import FLAGTREE_BACKEND
+    if FLAGTREE_BACKEND == "ascend":
+        from .dsa.ascend.pipe import _deferred_pipe
+        return _deferred_pipe(capacity=capacity, scope=scope, name=name, readers=readers, one_shot=one_shot,
+                              _semantic=_semantic, **fields)
+
     capacity = _unwrap_pipe_constexpr(capacity)
     scope = _unwrap_pipe_constexpr(scope)
     name = _unwrap_pipe_constexpr(name)
@@ -120,17 +141,35 @@ def pipe(
         raise ValueError(f"tle.pipe capacity must be a compile-time int, got {type(capacity).__name__}")
     if capacity <= 0:
         raise ValueError(f"tle.pipe capacity must be positive, got {capacity}")
-    if scope != "cta":
-        raise ValueError(f"tle.pipe MVP supports only scope='cta', got {scope!r}")
+    if scope not in ("cta", "cluster"):
+        raise ValueError(f"tle.pipe scope must be 'cluster' or 'cta', got {scope!r}")
+    if scope == "cluster":
+        # Only the Enflame backend implements the cross-CTA commit/wait/release
+        # handoff a cluster pipe needs, and only its GCU400/410 pipeline
+        # registers the pipe lowering (gcu300/gcu500 do not). Other backends
+        # would lower it to a CTA-local channel a peer CTA can never observe,
+        # so reject up front. The build marker alone cannot tell gcu300 from
+        # gcu400, so also consult the compilation target's arch. Synthetic
+        # frontend-test builders carry no options; fall back to the marker
+        # there rather than rejecting a target we cannot inspect.
+        from triton import _flagtree_backend
+        backend = getattr(_flagtree_backend, "FLAGTREE_BACKEND", "")
+        options = getattr(_semantic.builder, "options", None)
+        arch = getattr(options, "arch", None)
+        enflame_pipe_arch = arch is None or arch in ("gcu400", "gcu410")
+        if backend != "enflame" or not enflame_pipe_arch:
+            raise ValueError("tle.pipe scope='cluster' is only supported on the Enflame (GCU400/410) pipe pipeline; "
+                             f"current FLAGTREE_BACKEND is {backend!r}, target arch is {arch!r}")
     if name is not None and not isinstance(name, str):
         raise ValueError(f"tle.pipe name must be a string or None, got {type(name).__name__}")
     if not isinstance(one_shot, bool):
         raise ValueError(f"tle.pipe one_shot must be a compile-time bool, got {type(one_shot).__name__}")
-    if not fields:
-        raise ValueError("tle.pipe requires at least one payload field")
-
-    if mthreads_common.enabled() and mthreads_pipe.is_backend_builder(_semantic.builder):
+    musa_pipe = mthreads_common.enabled() and mthreads_pipe.is_backend_builder(_semantic.builder)
+    if musa_pipe:
         mthreads_pipe.validate_pipe_options(scope, reader_names, one_shot, fields)
+    iluvatar_edge = iluvatar_pipe.is_backend_builder(_semantic.builder)
+    if iluvatar_edge:
+        iluvatar_pipe.validate_pipe_options(scope, reader_names, one_shot, fields)
 
     for field_name, field in fields.items():
         _validate_public_name("field", field_name)
@@ -145,9 +184,17 @@ def pipe(
             raise ValueError(
                 f"tle.pipe field {field_name!r} leading dimension must equal capacity {capacity}, got {field.shape[0]}")
 
-    value = gpu_types.pipe_value(capacity, scope, name, fields, reader_names, one_shot=one_shot)
-    _semantic.builder.create_pipe_create(value._field_handles(_semantic), capacity, scope, name or "",
-                                         list(fields.keys()), list(reader_names or ()), one_shot)
+    if musa_pipe:
+        value_type = mthreads_pipe.pipe_value
+    elif iluvatar_edge:
+        value_type = iluvatar_pipe.pipe_value
+    else:
+        value_type = gpu_types.pipe_value
+    value = value_type(capacity, scope, name, fields, reader_names, one_shot=one_shot)
+    identity = _semantic.builder.create_pipe_create(value._field_handles(_semantic), capacity, scope, name or "",
+                                                    list(fields.keys()), list(reader_names or ()), one_shot)
+    if not musa_pipe and not iluvatar_edge:
+        value.identity = identity
     return value
 
 

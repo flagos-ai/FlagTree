@@ -11,6 +11,7 @@
 #include <deque>
 
 #ifdef __ILUVATAR__
+#include "Dialect/TritonILUVATARGPU/IR/Dialect.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include <cstdlib>
@@ -189,8 +190,7 @@ constexpr llvm::StringLiteral kIluvatarAluBarrierIntrin =
 
 // Light CTA thread/warp sync only (no memory-queue drain).
 void emitIluvatarAluBarrier(OpBuilder *builder, Location loc) {
-  LLVM::createLLVMIntrinsicCallOp(*builder, loc, kIluvatarAluBarrierIntrin, {},
-                                  {});
+  triton::iluvatargpu::AluBarrierOp::create(*builder, loc);
 }
 
 void emitIluvatarWaitAndAluBarrier(OpBuilder *builder, Location loc,
@@ -222,8 +222,50 @@ bool isIluvatarSmeLocalAlloc(Operation *op) {
 bool isIluvatarAluBarrier(Operation *op) {
   if (!op)
     return false;
+  if (isa<triton::iluvatargpu::AluBarrierOp>(op))
+    return true;
   auto call = dyn_cast<LLVM::CallIntrinsicOp>(op);
   return call && call.getIntrin() == kIluvatarAluBarrierIntrin;
+}
+
+// A register-only scheduling use may sit between the async wait and the
+// warp barrier. Do not skip arbitrary pure ops: their lowering may communicate.
+bool isIluvatarRegInputAsm(Operation *op) {
+  return isa_and_nonnull<triton::iluvatargpu::EmptyAsmRegInputsOp>(op);
+}
+
+// Same purpose as isIluvatarAluBarrier, but has to look past the constant and
+// the waitcnt that precede the barrier when a queue drain was emitted too.
+bool isFollowedByIluvatarBarrier(Operation *op) {
+  for (Operation *next = op->getNextNode(); next; next = next->getNextNode()) {
+    if (isIluvatarAluBarrier(next))
+      return true;
+    if (isIluvatarRegInputAsm(next))
+      continue;
+    if (!isa<LLVM::ConstantOp, LLVM::CallIntrinsicOp>(next))
+      return false;
+  }
+  return false;
+}
+
+// A shared write that does not come from the SME engine (an initialized
+// local_alloc, a local_store) sits in the LM queue, which the async_wait's
+// waitcnt does not drain: that one covers G2S only. Whoever reads the buffer
+// afterwards needs bit2 drained as well, so the barrier that follows the
+// async_wait cannot be a bare rendezvous.
+bool blockHasRegularSharedWrites(Operation *op) {
+  Block *blk = op->getBlock();
+  if (!blk)
+    return false;
+  for (Operation &o : *blk) {
+    if (auto alloc = dyn_cast<triton::gpu::LocalAllocOp>(o)) {
+      if (alloc.getSrc())
+        return true;
+    } else if (isa<triton::gpu::LocalStoreOp>(o)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 // An async copy produced by the Iluvatar SME pipeline has an SME blocked
@@ -269,22 +311,36 @@ void MembarAnalysis::update(Operation *op, BlockInfo *blockInfo,
   if (isa<triton::gpu::AsyncWaitOp, triton::nvidia_gpu::TMAStoreWaitOp>(op) &&
       !isa<gpu::BarrierOp, triton::gpu::LocalBarrierOp>(op->getNextNode())
 #ifdef __ILUVATAR__
-      && !isIluvatarAluBarrier(op->getNextNode())
+      && !isFollowedByIluvatarBarrier(op)
 #endif
   ) {
     // If the current op is an async wait and the next op is not a barrier we
     // insert a barrier op and sync
     builder->setInsertionPointAfter(op);
 #ifdef __ILUVATAR__
-    // For an SME pipeline the async_wait already lowered to a `waitcnt` that
+    // For an SME pipeline the async_wait lowers to a `waitcnt` that
     // drains the G2S queue, so only a light thread/warp sync is needed here,
-    // not a heavy CTA barrier (`sl_barrier`). This keeps the pipelined
-    // (num_stages>1) SME loop light. Non-SME pipelined loops (regular cp.async)
-    // still need the heavy barrier for cross-warp shared-memory visibility.
-    if (blockHasOnlySmeAsyncCopies(op))
-      emitIluvatarAluBarrier(builder, op->getLoc());
-    else
+    // not a heavy CTA barrier (`sl_barrier`). Each issuing warp drains its
+    // queue; the rendezvous separately establishes cross-warp visibility.
+    // Non-SME pipelined loops (regular cp.async) still need the heavy barrier
+    // for cross-warp shared-memory visibility.
+    if (blockHasOnlySmeAsyncCopies(op)) {
+      // Preserve wait -> register anchor -> warp barrier. Never skip loads,
+      // layout conversions or other potentially communicating operations.
+      Operation *anchor = op;
+      while (isIluvatarRegInputAsm(anchor->getNextNode()))
+        anchor = anchor->getNextNode();
+      builder->setInsertionPointAfter(anchor);
+      // A dot with one SME operand and one that missed the stride rules stages
+      // the second one through regular shared stores, which still have to be
+      // drained before the loop reads them back.
+      if (blockHasRegularSharedWrites(op))
+        emitIluvatarWaitAndAluBarrier(builder, op->getLoc(), /*LM=*/4);
+      else
+        emitIluvatarAluBarrier(builder, op->getLoc());
+    } else {
       insertBarrier(op, builder);
+    }
 #else
     insertBarrier(op, builder);
 #endif

@@ -45,10 +45,15 @@ jobs:
       runner: metax3.6
       backend: metax
       gpu-env-var: MACA_VISIBLE_DEVICES
-      flaggems-tag: 'v5.3.5'
+      flaggems-tag: 'v5.5.0.dev1'
+      flaggems-vllm-tag: 'v0.2.1.dev2'
       flagtree-build-command: |
         set -x
         export FLAGTREE_BACKEND=metax
         MAX_JOBS=32 python3 -m pip install . --no-build-isolation -v
     secrets:
       github-token: ${{ secrets.GITHUB_TOKEN }}
+      FLAGTREE_FEISHU_APP_ID: ${{ secrets.FLAGTREE_FEISHU_APP_ID }}
+      FLAGTREE_FEISHU_APP_SECRET: ${{ secrets.FLAGTREE_FEISHU_APP_SECRET }}
+      FLAGTREE_FEISHU_BITABLE_APP_TOKEN: ${{ secrets.FLAGTREE_FEISHU_BITABLE_APP_TOKEN }}
+      FLAGTREE_FLAGGEMS_CICD_FEISHU_CHAT_ID: ${{ secrets.FLAGTREE_FLAGGEMS_CICD_FEISHU_CHAT_ID }}

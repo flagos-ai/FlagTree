@@ -1,3 +1,36 @@
+P800 * 2
+harbor.baai.ac.cn/flagtree/flagtree-xpu3.6-py310-torch2.9.0-ubuntu22.04:20261021-vllm0.24.0-plugin-cx-gems
+Driver Version: 5.0.21.47
+vllm==0.24.0+empty
+torch==2.9.0+cu129
+
+[2026/12/15] vllm-plugin-fl==0.3.0rc2.post1+ge15ddd4 (2026/10/11), flag_gems==5.4.0rc2.post1 (2026/09/14), flagtree===0.8.0+xpu3.6.git6380a888 (2026/12/14)
+# 服务冷启动时间: 8分10秒, 服务热启动时间: 3分11秒
+# 输入长度: 1K, 输出长度: 1K, 并发数: 4
+  Output token throughput (tok/s): 33.95
+  Total token throughput (tok/s): 67.90
+  Median TTFT (ms): 7329.99
+  Median TPOT (ms): 110.77
+  Median ITL (ms): 110.40
+# 输入长度: 512, 输出长度: 512, 并发数: 4
+  Output token throughput (tok/s): 33.61
+  Total token throughput (tok/s): 67.21
+  Median TTFT (ms): 3607.20
+  Median TPOT (ms): 112.10
+  Median ITL (ms): 110.08
+# 输入长度: 256, 输出长度: 256, 并发数: 4
+  Output token throughput (tok/s): 32.89
+  Total token throughput (tok/s): 65.77
+  Median TTFT (ms): 2376.74
+  Median TPOT (ms): 112.58
+  Median ITL (ms): 109.97
+# 输入长度: 128, 输出长度: 128, 并发数: 4
+  Output token throughput (tok/s): 31.72
+  Total token throughput (tok/s): 63.43
+  Median TTFT (ms): 1829.21
+  Median TPOT (ms): 112.44
+  Median ITL (ms): 110.23
+
 P800 * 4
 harbor.baai.ac.cn/flagtree/flagtree-xpu3.6-py310-torch2.9.0-ubuntu22.04:202610-vllm0.24.0-plugin-gems
 Driver Version: 5.0.21.47

@@ -290,6 +290,11 @@ private:
     return name;
   }
 
+  // These bodies describe contiguous, V256-padded buffers in whole tile units.
+  bool usesV256IO() {
+    return kernel_.getKind() == "softmax" || kernel_.getKind() == "relu";
+  }
+
   LogicalResult emitLoadContig(exec::LoadContigOp op) {
     FailureOr<const ExecutableMemoryBinding *> binding =
         requireBinding(op.getPtr());
@@ -311,6 +316,27 @@ private:
           << ">(rpu::local_tile<16, " << maskInfo->blockN << ">(" << *tensorName
           << ", rpu::make_coord(0, 0))));\n";
       bind(op.getResult(), resultName, *maskInfo);
+      return success();
+    }
+    if (usesV256IO()) {
+      os_ << "    auto " << resultName << " = rpu::tile::load_contig<"
+          << op.getN() << ">(" << (*binding)->name << ", &ctx);\n";
+      bind(op.getResult(), resultName);
+      return success();
+    }
+    // Compact vectors use a bounded row view: inactive physical lanes
+    // are zero-filled without reading beyond the logical input extent.
+    if (op.getN() % 256 != 0) {
+      os_ << "    rpu::TensorTileView<half,16," << op.getN()
+          << ",rpu::MemScope::Local> " << resultName << "_view{"
+          << (*binding)->name << ",1," << op.getN() << "," << op.getN()
+          << ",1,0,0};\n"
+          << "    auto " << resultName << "_loaded = ctx.load(" << resultName
+          << "_view);\n"
+          << "    rpu::Tile<half," << op.getN() / 16 << "> " << resultName
+          << "{" << resultName << "_loaded.offset," << resultName
+          << "_loaded.top};\n";
+      bind(op.getResult(), resultName);
       return success();
     }
     // Opt-in board fallback: rpu_tile.h `load_contig<NVEC>` covers
@@ -365,6 +391,19 @@ private:
     if (storedMask) {
       kernel_.emitError(diagnostic_);
       return failure();
+    }
+    if (usesV256IO()) {
+      os_ << "    rpu::tile::store_contig<" << op.getN() << ">("
+          << (*binding)->name << ", " << *valueName << ", &ctx);";
+      return success();
+    }
+    if (op.getN() % 256 != 0) {
+      os_ << "    rpu::TensorTileView<half,16," << op.getN()
+          << ",rpu::MemScope::Local> output_view{" << (*binding)->name << ",1,"
+          << op.getN() << "," << op.getN() << ",1,0,0};\n"
+          << "    ctx.store(output_view, rpu::Tile<half,16," << op.getN()
+          << ">{" << *valueName << ".offset," << *valueName << ".top});";
+      return success();
     }
     if (const char *env = std::getenv("RPU_BOARD_LOAD_CONTIG_NVEC");
         env && env[0] == '1' && env[1] == '\0') {
@@ -554,16 +593,12 @@ private:
     if (failed(inputName))
       return failure();
     std::string resultName = nextTileName(op.getResult());
-    // Mirror emitLoadContig/emitFull's env-gated NVEC scaling: on the board
-    // path the 1D Tile has NVEC = ceil(n/256); otherwise NVEC = n.
-    auto tileType = cast<exec::TileType>(op.getResult().getType());
-    int64_t n = tileType.getShape()[0];
-    int64_t nvec = n;
-    if (const char *env = std::getenv("RPU_BOARD_LOAD_CONTIG_NVEC");
-        env && env[0] == '1' && env[1] == '\0') {
-      nvec = (n + 255) / 256;
-      if (nvec < 1)
-        nvec = 1;
+    const auto type = cast<exec::TileType>(op.getResult().getType());
+    int64_t nvec = type.getShape()[0];
+    if (!usesV256IO()) {
+      if (const char *env = std::getenv("RPU_BOARD_LOAD_CONTIG_NVEC");
+          env && env[0] == '1' && env[1] == '\0')
+        nvec = (nvec + 255) / 256;
     }
     os_ << "    auto " << resultName << " = rpu::maximum(" << *inputName
         << ", ctx.full<half, " << nvec << ">(half(0)));\n";
@@ -776,6 +811,20 @@ static FailureOr<std::string> emitAddOpSequenceBody(exec::KernelOp kernel,
   bool masked = info.masked;
   int64_t logicalN = info.logicalN;
 
+  int64_t blocks = 1;
+  if (auto attr =
+          kernel->getParentOfType<ModuleOp>()->getAttrOfType<IntegerAttr>(
+              "rpu.block_split"))
+    blocks = attr.getInt();
+  if (blocks != 1 || (!masked && n > 256)) {
+    if (blocks < 1 || blocks > 32768 || masked || n % (blocks * 256) != 0) {
+      kernel.emitError(
+          "block_split requires unmasked add with N divisible by blocks * 256");
+      return failure();
+    }
+    return buildSplitAddBody(n, blocks, outArg, lhsArg, rhsArg);
+  }
+
   if (!masked && n <= 128)
     return emitGenericSimpleAddContigOpSequenceBody(kernel, ops, info, outArg,
                                                     lhsArg, rhsArg);
@@ -831,38 +880,7 @@ static FailureOr<std::string> emitAddOpSequenceBody(exec::KernelOp kernel,
     return os.str();
   }
 
-  int64_t totalRows = n * 16;
-  os << llvm::formatv("    auto arg{0}_tensor = rpu::make_tensor<half, 2, "
-                      "rpu::MemScope::Local>(arg{0}, rpu::make_shape({1}, 16), "
-                      "rpu::make_stride(16, 1));\n"
-                      "    auto arg{2}_tensor = rpu::make_tensor<half, 2, "
-                      "rpu::MemScope::Local>(arg{2}, rpu::make_shape({1}, 16), "
-                      "rpu::make_stride(16, 1));\n"
-                      "    auto arg{3}_tensor = rpu::make_tensor<half, 2, "
-                      "rpu::MemScope::Local>(arg{3}, rpu::make_shape({1}, 16), "
-                      "rpu::make_stride(16, 1));\n",
-                      lhsArg, totalRows, rhsArg, outArg);
-  constexpr int64_t kMaxRowsPerFrame = 1024;
-  for (int64_t rowOffset = 0; rowOffset < totalRows;
-       rowOffset += kMaxRowsPerFrame) {
-    int64_t chunkRows =
-        std::min<int64_t>(kMaxRowsPerFrame, totalRows - rowOffset);
-    os << "    {\n";
-    os << "        auto frame = ctx.tile_frame();\n";
-    os << llvm::formatv(
-        "        auto tile0 = static_cast<rpu::Tile<half, {0}, "
-        "16>>(ctx.load<half, {0}, 16>(rpu::local_tile<{0}, 16>(arg{1}_tensor, "
-        "rpu::make_coord({2}, 0))));\n"
-        "        auto tile1 = static_cast<rpu::Tile<half, {0}, "
-        "16>>(ctx.load<half, {0}, 16>(rpu::local_tile<{0}, 16>(arg{3}_tensor, "
-        "rpu::make_coord({2}, 0))));\n"
-        "        auto tile2 = tile0 + tile1;\n"
-        "        ctx.store(rpu::local_tile<{0}, 16>(arg{4}_tensor, "
-        "rpu::make_coord({2}, 0)), tile2);\n",
-        chunkRows, lhsArg, rowOffset, rhsArg, outArg);
-    os << "    }\n";
-  }
-  return os.str();
+  return buildSplitAddBody(n, 1, outArg, lhsArg, rhsArg);
 }
 
 static FailureOr<RPUExecutableEmissionResult> emitAddFromExecutableContract(
@@ -1040,6 +1058,8 @@ emitSoftmaxOpSequenceBody(exec::KernelOp kernel, ArrayRef<Operation *> ops) {
   unsigned inputArg = (*args)[0];
   unsigned outArg = (*args)[1];
 
+  if (info.nvec > 1)
+    return buildMultiVectorSoftmaxBody(info.nvec, inputArg, outArg);
   llvm::SmallVector<ExecutableMemoryBinding, 2> bindings;
   bindings.push_back(ExecutableMemoryBinding{
       info.load.getPtr(), inputArg, pointerExpr(inputArg, 0), std::nullopt});
@@ -1573,14 +1593,9 @@ emitSqrtOpSequenceBody(exec::KernelOp kernel, ArrayRef<Operation *> ops) {
   unsigned inputArg = (*args)[0];
   unsigned outArg = (*args)[1];
 
-  llvm::SmallVector<ExecutableMemoryBinding, 2> bindings;
-  bindings.push_back(ExecutableMemoryBinding{
-      info.load.getPtr(), inputArg, pointerExpr(inputArg, 0), std::nullopt});
-  bindings.push_back(ExecutableMemoryBinding{
-      info.store.getPtr(), outArg, pointerExpr(outArg, 0), std::nullopt});
-  return emitGenericExecutableOpSequenceBody(
-      kernel, ops, bindings,
-      "generic compact Sqrt emission requires bound executable operands");
+  // Compact executable IR retains its historical N16 units; validated compiler
+  // IO uses V256.
+  return buildSqrtBody(info.nvec * 16, inputArg, outArg);
 }
 
 static FailureOr<RPUExecutableEmissionResult> emitSqrtFromExecutableContract(
@@ -1644,15 +1659,9 @@ emitReduceSumAllOpSequenceBody(exec::KernelOp kernel,
   unsigned inputArg = (*args)[0];
   unsigned outArg = (*args)[1];
 
-  llvm::SmallVector<ExecutableMemoryBinding, 2> bindings;
-  bindings.push_back(ExecutableMemoryBinding{
-      info.load.getPtr(), inputArg, pointerExpr(inputArg, 0), std::nullopt});
-  bindings.push_back(ExecutableMemoryBinding{
-      info.store.getPtr(), outArg, pointerExpr(outArg, 0), std::nullopt});
-  return emitGenericExecutableOpSequenceBody(
-      kernel, ops, bindings,
-      "generic compact ReduceSumAll emission requires bound executable "
-      "operands");
+  // Compact executable IR retains its historical N16 units; validated compiler
+  // IO uses V256.
+  return buildReduceSumAllBody(info.nvec * 16, inputArg, outArg);
 }
 
 static FailureOr<RPUExecutableEmissionResult>
@@ -2002,13 +2011,13 @@ emitBroadcastAddOpSequenceBody(exec::KernelOp kernel,
   for (int64_t chunk = 0; chunk < nChunks; ++chunk) {
     int64_t off = chunk * 256;
     os << "    {\n";
-    os << "        auto tile_a = ctx.load_contig<1>(arg" << lhsArg << " + "
-       << off << ");\n";
-    os << "        auto tile_b = ctx.load_contig<1>(arg" << rhsArg << " + "
-       << off << ");\n";
+    os << "        auto tile_a = rpu::tile::load_contig<1>(arg" << lhsArg
+       << " + " << off << ", &ctx);\n";
+    os << "        auto tile_b = rpu::tile::load_contig<1>(arg" << rhsArg
+       << " + " << off << ", &ctx);\n";
     os << "        auto tile_r = tile_a + tile_b;\n";
-    os << "        ctx.store_contig<1>(arg" << outArg << " + " << off
-       << ", tile_r);\n";
+    os << "        rpu::tile::store_contig<1>(arg" << outArg << " + " << off
+       << ", tile_r, &ctx);\n";
     os << "    }\n";
   }
   // Trim trailing newline so the program builder's brace placement stays
@@ -2145,6 +2154,16 @@ emitRPUDSLFromExecutableModule(ModuleOp module) {
           module, "RPU executable .rc emission");
   if (failed(contract))
     return failure();
+
+  if (auto blocks = module->getAttrOfType<IntegerAttr>("rpu.block_split")) {
+    if (blocks.getInt() != 1) {
+      if (contract->kind != "add") {
+        module.emitError("block_split currently supports only canonical add");
+        return failure();
+      }
+      return emitAddFromExecutableContract(*contract);
+    }
+  }
 
   std::optional<const ExecutableEmitterEntry *> entry =
       lookupExecutableEmitterEntry(contract->kind);

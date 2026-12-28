@@ -102,13 +102,6 @@ static void upcast8xMxfp4(RewriterBase &rewriter, Location loc,
     }
     return;
   }
-  /// fp4->bf16 for cdna3
-  if (isaFamily == HCU::ISAFamily::CDNA3 && !useFp16) {
-    SmallVector<Value> v8bf16 =
-        upcastMxfp4_SW(rewriter, op, useFp16, xVals, idx, isaFamily, scale);
-    yVals.append(v8bf16.begin(), v8bf16.end());
-    return;
-  }
   /// fp4->f16 before cdna4, fp4->bf16 before cdna3
   SmallVector<Value> vf16 =
       upcastMxfp4_SW(rewriter, op, useFp16, xVals, idx, isaFamily);

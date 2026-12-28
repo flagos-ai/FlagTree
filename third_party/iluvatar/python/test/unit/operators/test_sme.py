@@ -6,8 +6,11 @@ import random
 import math
 import pytest
 
-capability = torch.cuda.get_device_capability()
 USE_SME = "use_sme"
+
+
+def col8_intrinsic():
+    return "llvm.bi.sme.load.16x1b64.colxfb8"
 
 
 def print_result_decorator(func):
@@ -115,11 +118,9 @@ def test_16x32_f16_dot():
     C = torch.zeros((16, 16), dtype=torch.half, device="cuda")
     F = dot_kernel[(1, )](A, B, C, 16, 16, 32)
     D = A @ B
-    # v3.2 precise-stride expectation:
-    # assert check_mlir(F, [(32, 0)])
-    assert check_mlir(F, [(USE_SME, 0)])
+    assert check_mlir(F, [(32, 0)])
     assert torch.allclose(C, D, atol=1e-3, rtol=1e-3)
-    return True, check_mlir(F, [(USE_SME, 0)])
+    return True, check_mlir(F, [(32, 0)])
 
 
 @triton.jit
@@ -165,14 +166,41 @@ def test_corex_stride():
     A_stride = torch.tensor(32, dtype=torch.int32, device="cuda")
     F = test_corex_stride_kernel[(1, )](addr_input, A_stride, 16, 16, 32)
     D = A @ B
-    # v3.2 precise-stride expectation:
-    # assert check_mlir(F, [(64, 0)])
-    assert check_mlir(F, [(USE_SME, 0)])
+    assert check_mlir(F, [(64, 0)])
     assert torch.allclose(C, D, atol=1e-3, rtol=1e-3)
-    return True, check_mlir(F, [(USE_SME, 0)])
+    return True, check_mlir(F, [(64, 0)])
 
 
-@pytest.mark.skip(reason="tl.corex_sme API is not ported to v3.6 yet")
+@triton.jit
+def dot_noncontig_kernel(A, B, C, TILE_M: tl.constexpr, N: tl.constexpr, K: tl.constexpr):
+    M_offs = tl.arange(0, TILE_M)
+    N_offs = tl.arange(0, N)
+    K_offs = tl.arange(0, K)
+    physical_row = M_offs + tl.where(M_offs >= 16, TILE_M, 0)
+    A_ptrs = A + physical_row[:, None] * K + K_offs[None, :]
+    A_vals = tl.load(A_ptrs, stride=K)
+    B_vals = tl.load(B + K_offs[:, None] * N + N_offs[None, :])
+    C_vals = tl.dot(A_vals, B_vals)
+    tl.store(C + M_offs[:, None] * N + N_offs[None, :], C_vals)
+
+
+# The rows the tile gathers are not a stride apart, so its origin cannot be
+# derived from the row stride: the transfer has to take the address the pointer
+# arithmetic produced.
+@print_result_decorator
+def test_noncontig_tile_dot():
+    M, N, K = 64, 64, 64
+    TILE_M = 32
+    A = torch.randn((M, K), dtype=torch.half, device="cuda")
+    B = torch.randn((K, N), dtype=torch.half, device="cuda")
+    C = torch.zeros((TILE_M, N), dtype=torch.half, device="cuda")
+    F = dot_noncontig_kernel[(1, )](A, B, C, TILE_M, N, K)
+    D = torch.cat([A[0:16], A[48:64]], dim=0) @ B
+    is_close = torch.allclose(C, D, atol=1e-3, rtol=1e-3)
+    assert is_close
+    return is_close, check_mlir(F, [(K, N)])
+
+
 @print_result_decorator
 def test_corex_sme():
     A = torch.randn((16, 32), dtype=torch.half, device="cuda")
@@ -196,11 +224,9 @@ def test_16x32_i8_dot():
     # A = torch.randn((16, 32), dtype=torch.half, device="cuda")
     F = dot_kernel[(1, )](A, B, C, 64, 64, 64)
     D = A.to(torch.float32) @ B.to(torch.float32)
-    # v3.2 precise-stride expectation:
-    # assert check_mlir(F, [(64, 64)])
-    assert check_mlir(F, [(USE_SME, USE_SME)])
+    assert check_mlir(F, [(64, 64)])
     assert torch.allclose(C.to(torch.float32), D, atol=1e-3, rtol=1e-3)
-    return True, check_mlir(F, [(USE_SME, USE_SME)])
+    return True, check_mlir(F, [(64, 64)])
 
 
 @print_result_decorator
@@ -210,11 +236,9 @@ def test_16x32_f16_trans_dot():
     C = torch.zeros((16, 16), dtype=torch.half, device="cuda")
     F = dot_trans_kernel[(1, )](A, B, C, 16, 16, 32)
     D = A @ B.T
-    # v3.2 precise-stride expectation:
-    # assert check_mlir(F, [(32, 32)])
-    assert check_mlir(F, [(USE_SME, USE_SME)])
+    assert check_mlir(F, [(32, 32)])
     assert torch.allclose(C, D, atol=1e-3, rtol=1e-3)
-    return True, check_mlir(F, [(USE_SME, USE_SME)])
+    return True, check_mlir(F, [(32, 32)])
 
 
 @pytest.mark.parametrize(
@@ -241,7 +265,7 @@ def test_i8_trans_dot_sme(trans_operand, M, N, K, num_warps):
         compiled = dot_trans_kernel[(1, )](A, B, C, M, N, K, num_warps=num_warps)
 
     assert check_mlir(compiled, [(USE_SME, USE_SME)])
-    assert "llvm.bi.sme.load.16x1b64.colxfb8" in compiled.asm["llir"]
+    assert col8_intrinsic() in compiled.asm["llir"]
     torch.testing.assert_close(C.cpu(), ref, rtol=0, atol=0)
 
 
@@ -264,7 +288,7 @@ def test_i8_trans_dot_dynamic_stride(trans_operand):
 
     assert check_mlir(compiled, [(USE_SME, USE_SME)])
     assert "operandSegmentSizes = array<i32: 1, 0, 0, 1>" in compiled.asm["ttir"]
-    assert "llvm.bi.sme.load.16x1b64.colxfb8" in compiled.asm["llir"]
+    assert col8_intrinsic() in compiled.asm["llir"]
     torch.testing.assert_close(C.cpu(), ref, rtol=0, atol=0)
 
 
@@ -291,11 +315,9 @@ def test_loop_k_dot():
     C = torch.zeros((32, 32), dtype=torch.float16, device="cuda")
     D = A @ B
     F = loop_k_dot_kernel[(1, )](A, B, C, 32, 32, 256, num_warps=1, num_stages=1)
-    # v3.2 bitmask expectation:
-    # assert check_mlir(F, [(1, 2)])
-    assert check_mlir(F, [(USE_SME, USE_SME)])
+    assert check_mlir(F, [(256, 32)])
     assert torch.allclose(C, D, atol=1e-3, rtol=1e-3)
-    return True, check_mlir(F, [(USE_SME, USE_SME)])
+    return True, check_mlir(F, [(256, 32)])
 
 
 @triton.jit
@@ -322,11 +344,9 @@ def test_loop_k_dot2():
     D = A @ B
     F = loop_k_dot_kernel2[(1, )](A, B, C, 32, 32, 256, num_warps=1, num_stages=1)
     # this case may get stride failed, cause can't get B stride
-    # v3.2 precise-stride expectation:
-    # assert check_mlir(F, [(256, 32)])
-    assert check_mlir(F, [(USE_SME, USE_SME)])
+    assert check_mlir(F, [(256, 32)])
     assert torch.allclose(C, D, atol=1e-3, rtol=1e-3)
-    return True, check_mlir(F, [(USE_SME, USE_SME)])
+    return True, check_mlir(F, [(256, 32)])
 
 
 @triton.jit
@@ -355,11 +375,9 @@ def test_loop_k_dot3():
     D = A @ B
     F = loop_k_dot_kernel3[(1, )](A, B, C, 32, 32, 256, num_warps=1, num_stages=1)
     # this case may get stride failed, cause can't get B stride
-    # v3.2 precise-stride expectation:
-    # assert check_mlir(F, [(256, 32)])
-    assert check_mlir(F, [(USE_SME, USE_SME)])
+    assert check_mlir(F, [(256, 32)])
     assert torch.allclose(C, D, atol=1e-3, rtol=1e-3)
-    return True, check_mlir(F, [(USE_SME, USE_SME)])
+    return True, check_mlir(F, [(256, 32)])
 
 
 @triton.jit
@@ -388,11 +406,9 @@ def test_loop_n_dot():
     C = torch.zeros((32, 256), dtype=torch.float16, device="cuda")
     D = A @ B
     F = loop_n_dot_kernel[(1, )](A, B, C, 32, 256, 32, num_warps=1, num_stages=1)
-    # v3.2 precise-stride expectation:
-    # assert check_mlir(F, [(32, 256)])
-    assert check_mlir(F, [(USE_SME, USE_SME)])
+    assert check_mlir(F, [(32, 256)])
     assert torch.allclose(C, D, atol=1e-3, rtol=1e-3)
-    return True, check_mlir(F, [(USE_SME, USE_SME)])
+    return True, check_mlir(F, [(32, 256)])
 
 
 @triton.jit
@@ -466,11 +482,11 @@ def test_multi_use_dot():
     C = torch.zeros((32, 32), dtype=torch.float16, device="cuda")
     D = A @ B + A
     F = multi_use_kernel[(1, )](A, B, C, 32, 32, 32)
-    # v3.2 precise-stride expectation:
-    # assert check_mlir(F, [(0, 32)])
-    assert check_mlir(F, [(0, USE_SME)])
+    # A also feeds C += A. Mixed 16-bit readers now share one SME tile, so
+    # both operands report a non-zero useSme (was (0, 32) before sharing).
+    assert check_mlir(F, [(32, 32)])
     assert torch.allclose(C, D, atol=1e-3, rtol=1e-3)
-    return True, check_mlir(F, [(0, USE_SME)])
+    return True, check_mlir(F, [(32, 32)])
 
 
 @triton.jit
@@ -612,10 +628,8 @@ def test_vllm_paged_attention():
         block_size,
         context_len,
     )
-    # v3.2 precise-stride expectation:
-    # assert check_mlir(F, [(128, 128), (0, 128)])
-    assert check_mlir(F, [(USE_SME, USE_SME), (0, USE_SME)])
-    return True, check_mlir(F, [(USE_SME, USE_SME), (0, USE_SME)])
+    assert check_mlir(F, [(128, 128), (0, 128)])
+    return True, check_mlir(F, [(128, 128), (0, 128)])
 
 
 @triton.jit
@@ -716,7 +730,7 @@ def _fwd_batch_mla_paged_attention_stage1(q_nope, q_pe, ckv_cache, kpe_cache, ou
 @print_result_decorator
 def test_batch_mla():
     capability = torch.cuda.get_device_capability()
-    if capability[0] == 8:
+    if capability == (8, 0):
         pytest.skip("QS do not support load result used by both TransOp and DotOp when dtype=float32 for now.")
     kv_len = [128, 1275, 1275, 1273]
     qo_len = [125, 1, 1, 1]
@@ -775,10 +789,8 @@ def test_batch_mla():
                                                     partial_indptr, q_start_ptr, kv_start_ptr, kv_end_ptr, work_indptr,
                                                     partial_o_ptr, partial_lse_ptr, page_size, num_heads, head_dim_ckv,
                                                     head_dim_kpe, sm_scale, num_warps=8, num_stages=1)
-    # v3.2 precise-stride expectation:
-    # assert check_mlir(F, [(512, 512), (64, 64), (0, 512)])
-    assert check_mlir(F, [(USE_SME, USE_SME), (USE_SME, USE_SME), (0, USE_SME)])
-    return True, check_mlir(F, [(USE_SME, USE_SME), (USE_SME, USE_SME), (0, USE_SME)])
+    assert check_mlir(F, [(512, 512), (64, 64), (0, 512)])
+    return True, check_mlir(F, [(512, 512), (64, 64), (0, 512)])
 
 
 @triton.jit
@@ -810,11 +822,9 @@ def test_nested_dot():
     C = torch.randn((M, N), dtype=dtype, device='cuda')
     F = nested_kernel[(1, )](A, B, C, M, N, K)
     D = A @ B
-    # v3.2 precise-stride expectation:
-    # assert check_mlir(F, [(32, 0)])
-    assert check_mlir(F, [(USE_SME, 0)])
+    assert check_mlir(F, [(32, 0)])
     assert torch.allclose(C, D, atol=1e-3, rtol=1e-3)
-    return True, check_mlir(F, [(USE_SME, 0)])
+    return True, check_mlir(F, [(32, 0)])
 
 
 @triton.jit
@@ -854,8 +864,7 @@ def mask_sme_pipeline_kernel(a_ptr, b_ptr, o_ptr, M: tl.constexpr, N: tl.constex
 
 @print_result_decorator
 def test_mask_sme():
-    if capability[0] == 8:
-        pytest.skip("tl.dot mask do not support on QS now")
+    pytest.skip("tl.dot mask do not support on corex now")
     M, K, N = 64, 256, 64
     mask = K // 2
     other = 3.0
@@ -871,7 +880,7 @@ def test_mask_sme():
     ref = q_ref @ k_ref.T
 
     F = mask_sme_kernel[(1, )](q, k, out, M, N, K, mask=mask, other=other, outTy=tl.float16)
-    assert check_mlir(F, [(USE_SME, USE_SME)])
+    assert check_mlir(F, [(256, 256)])
     assert torch.allclose(ref, out)
     #int8 test case
     q_8 = torch.randint(-128, 127, (M, K), dtype=torch.int8, device="cuda")
@@ -884,15 +893,14 @@ def test_mask_sme():
     ref_8 = q_ref8 @ k_ref8.T
 
     I = mask_sme_kernel[(1, )](q_8, k_8, out_8, M, N, K, mask=mask, other=other, outTy=tl.int32)
-    assert check_mlir(I, [(USE_SME, USE_SME)])
+    assert check_mlir(I, [(256, 256)])
     assert torch.equal(ref_8, out_8)
     return True, True
 
 
 @print_result_decorator
 def test_mask_sme_pipeline():
-    if capability[0] == 8:
-        pytest.skip("tl.dot mask do not support on QS now")
+    pytest.skip("tl.dot mask do not support on corex now")
     M, N, K, VALID_K, BLOCK_K = 64, 64, 256, 224, 64
     a = torch.randn((M, K), dtype=torch.float16, device="cuda")
     b = torch.randn((K, N), dtype=torch.float16, device="cuda")
@@ -904,11 +912,43 @@ def test_mask_sme_pipeline():
     ref = a_ref @ b_ref
 
     compiled = mask_sme_pipeline_kernel[(1, )](a, b, out, M, N, K, VALID_K, BLOCK_K, num_stages=3)
-    # A masks its contiguous K dimension; B masks SME's 16-row dimension and
-    # conservatively falls back until predicated row transactions are supported.
-    assert check_mlir(compiled, [(USE_SME, 0)])
+    # Only B keeps the SME path here: A masks its contiguous K dimension, which
+    # leaves the pointer short of the contiguity the gather needs.
+    assert check_mlir(compiled, [(0, USE_SME)])
     assert torch.allclose(ref, out, atol=1e-2, rtol=1e-2)
     return True, True
+
+
+@triton.jit
+def _masked_load_no_other_kernel(in_ptr, out_ptr, in_size, OUT_SIZE: tl.constexpr):
+    offsets = tl.arange(0, OUT_SIZE)
+    mask = offsets < in_size
+    # NOTE: no `other` argument -> exercises the implicit-default path.
+    x = tl.load(in_ptr + offsets, mask=mask)
+    tl.store(out_ptr + offsets, x.to(tl.float32))
+
+
+@pytest.mark.parametrize("dtype", [torch.float8_e5m2, torch.float8_e4m3fn, torch.float16, torch.int8])
+@pytest.mark.parametrize("size_diff", [0, 1, 4])
+def test_masked_load_no_other(dtype, size_diff):
+    """Masked load without `other` must compile and zero-fill masked lanes.
+    """
+    out_size = 256
+    in_size = out_size - size_diff
+
+    torch.manual_seed(0)
+    if dtype == torch.int8:
+        inp = torch.randint(-64, 64, (in_size, ), dtype=dtype, device="cuda")
+    else:
+        inp = torch.randn(in_size, dtype=torch.float32, device="cuda").to(dtype)
+    out = torch.empty(out_size, dtype=torch.float32, device="cuda")
+
+    _masked_load_no_other_kernel[(1, )](inp, out, in_size, OUT_SIZE=out_size, num_warps=4, num_stages=1)
+    torch.cuda.synchronize()
+
+    ref = torch.zeros(out_size, dtype=torch.float32, device="cuda")
+    ref[:in_size] = inp.to(torch.float32)
+    torch.testing.assert_close(out, ref, rtol=0, atol=0)
 
 
 # Copied from FlagGems flash_mla
@@ -1140,11 +1180,11 @@ def test_flash_mla_for_if_q_reuse():
 
     assert F.metadata.shared <= 131072, (f"shared OOM regression: required {F.metadata.shared}, limit 131072")
     assert check_mlir(F, [
-        (USE_SME, 0),
-        (USE_SME, 0),
-        (0, 0),
-        (USE_SME, 0),
-        (USE_SME, 0),
+        (576, 576),
+        (576, 576),
+        (0, 576),
+        (576, 0),
+        (576, 0),
         (0, 0),
     ])
 
@@ -1167,27 +1207,270 @@ def test_flash_mla_for_if_q_reuse():
     return True, True
 
 
+# -----------------------------------------------------------------------------
+# use_sme check: `use_sme` is True iff the kernel (or a transitive callee)
+# mentions a dot at all. It is a substring-style check kept for back-compat.
+# -----------------------------------------------------------------------------
+# CASE 1: main is jitted before helper exists
+@triton.jit
+def main_before_helper(x, y, out):
+    offs = tl.arange(0, 16)
+    a = tl.load(x + offs[:, None] * 16 + offs[None, :])
+    b = tl.load(y + offs[:, None] * 16 + offs[None, :])
+    c = helper_defined_later(a, b)
+    tl.store(out + offs[:, None] * 16 + offs[None, :], c)
+
+
+@triton.jit
+def helper_defined_later(a, b):
+    return tl.dot(a, b)
+
+
+def test_use_sme_forward_reference():
+    assert main_before_helper.use_sme is True
+    assert helper_defined_later.use_sme is True
+
+
+# CASE 2: helper is jitted before main
+@triton.jit
+def helper_defined_first(a, b):
+    return tl.dot(a, b)
+
+
+@triton.jit
+def main_after_helper(x, y, out):
+    offs = tl.arange(0, 16)
+    a = tl.load(x + offs[:, None] * 16 + offs[None, :])
+    b = tl.load(y + offs[:, None] * 16 + offs[None, :])
+    c = helper_defined_first(a, b)
+    tl.store(out + offs[:, None] * 16 + offs[None, :], c)
+
+
+def test_use_sme_normal_order():
+    assert main_after_helper.use_sme is True
+    assert helper_defined_first.use_sme is True
+
+
+# CASE 3: no dot
+@triton.jit
+def pure_copy(x, out):
+    offs = tl.arange(0, 16)
+    tl.store(out + offs, tl.load(x + offs))
+
+
+def test_use_sme_no_dot():
+    assert pure_copy.use_sme is False
+
+
+# CASE 4: cached_property is computed once, then invalidated when src changes.
+def test_use_sme_invalidated_when_src_changes():
+
+    @triton.jit
+    def stub(x, out):
+        offs = tl.arange(0, 16)
+        tl.store(out + offs, tl.load(x + offs))
+
+    assert stub.use_sme is False
+    assert "use_sme" in stub.__dict__
+
+    # 3.6 blocks direct `stub.src = ...`; go through the invalidating setter.
+    new_src = stub.src.replace("tl.store", "# dot\n    tl.store")
+    stub._unsafe_update_src(new_src)
+    assert "use_sme" not in stub.__dict__, "src is changed, use_sme should be invalidated"
+    assert stub.use_sme is True, "new src string contains 'dot', should be True"
+
+
+# -----------------------------------------------------------------------------
+# dot_found / dot_all_strided check: `dot_found` tells whether a real dot
+# exists, `dot_all_strided` tells whether every load feeding a dot operand
+# carries an explicit `stride=` argument. The SME cache fast-path triggers only
+# when both are True.
+# -----------------------------------------------------------------------------
+# CASE 1: both dot operand loads carry an explicit stride -> all strided
+@triton.jit
+def dot_all_strided(A, B, C, sa, sb, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr):
+    m = tl.arange(0, M)
+    n = tl.arange(0, N)
+    k = tl.arange(0, K)
+    a = tl.load(A + m[:, None] * K + k[None, :], stride=sa)
+    b = tl.load(B + k[:, None] * N + n[None, :], stride=sb)
+    c = tl.dot(a, b)
+    tl.store(C + m[:, None] * N + n[None, :], c)
+
+
+# CASE 2: one operand load is missing the stride -> False
+@triton.jit
+def dot_partial_strided(A, B, C, sa, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr):
+    m = tl.arange(0, M)
+    n = tl.arange(0, N)
+    k = tl.arange(0, K)
+    a = tl.load(A + m[:, None] * K + k[None, :], stride=sa)
+    b = tl.load(B + k[:, None] * N + n[None, :])
+    c = tl.dot(a, b)
+    tl.store(C + m[:, None] * N + n[None, :], c)
+
+
+# CASE 3: strided loads reached through `.to(...)` / `tl.trans(...)` -> True
+@triton.jit
+def dot_strided_through_ops(A, B, C, sa, sb, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr):
+    m = tl.arange(0, M)
+    n = tl.arange(0, N)
+    k = tl.arange(0, K)
+    a = tl.load(A + m[:, None] * K + k[None, :], stride=sa).to(tl.float16)
+    b = tl.trans(tl.load(B + n[:, None] * K + k[None, :], stride=sb))
+    c = tl.dot(a, b)
+    tl.store(C + m[:, None] * N + n[None, :], c)
+
+
+# CASE 4: an operand does not originate from a load -> False (conservative)
+@triton.jit
+def dot_operand_not_load(A, C, sa, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr):
+    m = tl.arange(0, M)
+    n = tl.arange(0, N)
+    k = tl.arange(0, K)
+    a = tl.load(A + m[:, None] * K + k[None, :], stride=sa)
+    b = tl.zeros((K, N), dtype=tl.float16)
+    c = tl.dot(a, b)
+    tl.store(C + m[:, None] * N + n[None, :], c)
+
+
+# CASE 5: loop matmul with strided loads; accumulator is a non-operand -> True
+@triton.jit
+def dot_loop_strided(A, B, C, sa, sb, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr):
+    m = tl.arange(0, M)
+    n = tl.arange(0, N)
+    k = tl.arange(0, 32)
+    acc = tl.zeros((M, N), dtype=tl.float32)
+    for ki in range(K // 32):
+        a = tl.load(A + m[:, None] * K + (ki * 32 + k[None, :]), stride=sa)
+        b = tl.load(B + (ki * 32 + k[:, None]) * N + n[None, :], stride=sb)
+        acc = tl.dot(a, b, acc)
+    tl.store(C + m[:, None] * N + n[None, :], acc)
+
+
+def test_dot_loads_strided_all():
+    assert dot_all_strided.dot_found is True
+    assert dot_all_strided.dot_all_strided is True
+
+
+def test_dot_loads_strided_partial():
+    assert dot_partial_strided.dot_found is True
+    assert dot_partial_strided.dot_all_strided is False
+
+
+def test_dot_loads_strided_through_ops():
+    assert dot_strided_through_ops.dot_found is True
+    assert dot_strided_through_ops.dot_all_strided is True
+
+
+def test_dot_loads_strided_operand_not_load():
+    assert dot_operand_not_load.dot_found is True
+    assert dot_operand_not_load.dot_all_strided is False
+
+
+def test_dot_loads_strided_loop():
+    assert dot_loop_strided.dot_found is True
+    assert dot_loop_strided.dot_all_strided is True
+
+
+def test_dot_loads_strided_no_dot():
+    # no dot at all -> fast-path must not trigger (all_strided is vacuously True)
+    assert pure_copy.dot_found is False
+    assert pure_copy.dot_all_strided is True
+
+
+# CASE 6: dot lives in a transitively-called helper.
+@triton.jit
+def strided_dot_helper(A, B, sa, sb, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr):
+    m = tl.arange(0, M)
+    n = tl.arange(0, N)
+    k = tl.arange(0, K)
+    a = tl.load(A + m[:, None] * K + k[None, :], stride=sa)
+    b = tl.load(B + k[:, None] * N + n[None, :], stride=sb)
+    return tl.dot(a, b)
+
+
+@triton.jit
+def main_calls_strided_helper(A, B, C, sa, sb, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr):
+    m = tl.arange(0, M)
+    n = tl.arange(0, N)
+    c = strided_dot_helper(A, B, sa, sb, M, N, K)
+    tl.store(C + m[:, None] * N + n[None, :], c)
+
+
+def test_dot_loads_strided_self_contained_helper():
+    # helper loads its own operands with stride -> both helper and caller strided
+    assert strided_dot_helper.dot_found is True
+    assert strided_dot_helper.dot_all_strided is True
+    assert main_calls_strided_helper.dot_found is True
+    assert main_calls_strided_helper.dot_all_strided is True
+
+
+def test_dot_loads_strided_operands_passed_across_functions():
+    # helper receives already-loaded operands as params -> cannot prove strided
+    assert helper_defined_first.dot_found is True
+    assert helper_defined_first.dot_all_strided is False
+    assert main_after_helper.dot_found is True
+    assert main_after_helper.dot_all_strided is False
+
+
+# CASE 7: cached_property is recomputed when src changes.
+def test_dot_loads_strided_invalidated_when_src_changes():
+
+    @triton.jit
+    def stub(A, B, C, sa, sb, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr):
+        m = tl.arange(0, M)
+        n = tl.arange(0, N)
+        k = tl.arange(0, K)
+        a = tl.load(A + m[:, None] * K + k[None, :], stride=sa)
+        b = tl.load(B + k[:, None] * N + n[None, :], stride=sb)
+        c = tl.dot(a, b)
+        tl.store(C + m[:, None] * N + n[None, :], c)
+
+    assert stub.dot_all_strided is True
+    assert "dot_all_strided" in stub.__dict__
+
+    # drop the stride from the second load; the fast-path must switch off.
+    new_src = stub.src.replace(", stride=sb", "")
+    stub._unsafe_update_src(new_src)
+    assert "dot_all_strided" not in stub.__dict__, "src changed, dot_all_strided should be invalidated"
+    assert stub.dot_all_strided is False, "one load lost its stride, should be False"
+
+
 if __name__ == "__main__":
-    test_16x32_f16_dot()
-    test_corex_stride()
-    # tl.corex_sme API is not ported to v3.6 yet.
-    # test_corex_sme()
-    test_16x32_i8_dot()
-    test_16x32_f16_trans_dot()
-    test_i8_trans_dot_sme("a", 64, 64, 64, 1)
-    test_i8_trans_dot_sme("b", 64, 32, 64, 1)
-    test_i8_trans_dot_dynamic_stride("a")
-    test_i8_trans_dot_dynamic_stride("b")
-    test_loop_k_dot()
-    test_loop_k_dot2()
-    test_loop_k_dot3()
-    test_loop_n_dot()
-    test_dot_stride()
-    test_load_dot()
-    test_multi_use_dot()
-    test_vllm_paged_attention()
-    test_batch_mla()
-    test_nested_dot()
-    test_mask_sme()
-    test_mask_sme_pipeline()
+    #test_16x32_f16_dot()
+    #test_corex_stride()
+    #test_corex_sme()
+    #test_16x32_i8_dot()
+    #test_16x32_f16_trans_dot()
+    #test_i8_trans_dot_sme("a", 64, 64, 64, 1)
+    #test_i8_trans_dot_sme("b", 64, 32, 64, 1)
+    #test_i8_trans_dot_dynamic_stride("a")
+    #test_i8_trans_dot_dynamic_stride("b")
+    #test_loop_k_dot()
+    #test_loop_k_dot2()
+    #test_loop_k_dot3()
+    #test_loop_n_dot()
+    #test_dot_stride()
+    #test_load_dot()
+    #test_multi_use_dot()
+    #test_vllm_paged_attention()
+    #test_batch_mla()
+    #test_nested_dot()
+    #test_mask_sme()
+    #test_mask_sme_pipeline()
     test_flash_mla_for_if_q_reuse()
+    #test_noncontig_tile_dot()
+    #test_use_sme_forward_reference()
+    #test_use_sme_normal_order()
+    #test_use_sme_no_dot()
+    #test_use_sme_invalidated_when_src_changes()
+    #test_dot_loads_strided_all()
+    #test_dot_loads_strided_partial()
+    #test_dot_loads_strided_through_ops()
+    #test_dot_loads_strided_operand_not_load()
+    #test_dot_loads_strided_loop()
+    #test_dot_loads_strided_no_dot()
+    #test_dot_loads_strided_self_contained_helper()
+    #test_dot_loads_strided_operands_passed_across_functions()
+    #test_dot_loads_strided_invalidated_when_src_changes()

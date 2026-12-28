@@ -17,7 +17,6 @@
 #include "mlir/Dialect/Arith/Transforms/Passes.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/LLVMIR/NVVMDialect.h"
-#include "mlir/Dialect/LLVMIR/ROCDLDialect.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "triton/Analysis/Allocation.h"
@@ -45,7 +44,6 @@ public:
   explicit TritonLLVMFunctionConversionTarget(MLIRContext &ctx)
       : ConversionTarget(ctx) {
     addLegalDialect<LLVM::LLVMDialect>();
-    addLegalDialect<ROCDL::ROCDLDialect>();
     addLegalDialect<mlir::scf::SCFDialect>();
     addLegalOp<mlir::UnrealizedConversionCastOp>();
   }
@@ -76,15 +74,16 @@ public:
 struct ConvertTritonILUVATARGPUToLLVM
     : public triton::impl::ConvertTritonILUVATARGPUToLLVMBase<
           ConvertTritonILUVATARGPUToLLVM> {
-  explicit ConvertTritonILUVATARGPUToLLVM(StringRef targetArch, bool ftz) {
+  explicit ConvertTritonILUVATARGPUToLLVM(StringRef targetArch, bool ftz,
+                                          bool enableFPFusion) {
     this->arch = targetArch.str();
     this->ftz = ftz;
+    this->enableFPFusion = enableFPFusion;
   }
 
   void getDependentDialects(DialectRegistry &registry) const override {
-    registry
-        .insert<LLVM::LLVMDialect, NVVM::NVVMDialect, mlir::ROCDL::ROCDLDialect,
-                mlir::triton::iluvatargpu::TritonILUVATARGPUDialect>();
+    registry.insert<LLVM::LLVMDialect, NVVM::NVVMDialect,
+                    mlir::triton::iluvatargpu::TritonILUVATARGPUDialect>();
 #ifdef __ILUVATAR_TLE__
     mlir::triton::iluvatar_tle::registerDialects(registry);
 #endif
@@ -183,16 +182,14 @@ struct ConvertTritonILUVATARGPUToLLVM
         typeConverter, targetInfo, patterns, commonBenefit);
     ILUVATAR::populateDotOpToLLVMPatterns(typeConverter, patterns,
                                           axisInfoAnalysis, ILUVATARBenefit);
-    ILUVATAR::populateElementwiseOpToLLVMPatterns(typeConverter, patterns, ftz,
-                                                  axisInfoAnalysis, allocation,
-                                                  targetInfo, ILUVATARBenefit);
+    ILUVATAR::populateElementwiseOpToLLVMPatterns(
+        typeConverter, patterns, ftz, enableFPFusion, axisInfoAnalysis,
+        allocation, targetInfo, ILUVATARBenefit);
     ILUVATAR::populateLoadStoreOpToLLVMPatterns(
         typeConverter, targetInfo, patterns, axisInfoAnalysis, ILUVATARBenefit);
     ILUVATAR::populateMaskedOpsToLLVMPatterns(patterns, targetInfo);
     ILUVATAR::populateBarrierOpToLLVMPatterns(typeConverter, patterns,
                                               ILUVATARBenefit, targetInfo);
-    // ILUVATAR::populateTensorPtrOpsToLLVMPatterns(typeConverter, patterns,
-    //                                         ILUVATARBenefit);
 
     populatePatterns7(mlir::triton::populateReduceOpToLLVMPatterns,
                       commonBenefit);
@@ -204,11 +201,14 @@ struct ConvertTritonILUVATARGPUToLLVM
                       commonBenefit);
     populatePatterns7(mlir::triton::populateGatherOpToLLVMPatterns,
                       commonBenefit);
-
+    // Must out-rank the common local_load pattern, so that the Iluvatar
+    // shared-memory formats win the match before the generic path claims them.
+    populatePatterns7(mlir::triton::ILUVATAR::populateMemoryOpToLLVMPatterns,
+                      ILUVATARBenefit);
     mlir::triton::populateMemoryOpToLLVMPatterns(typeConverter, targetInfo,
                                                  patterns, commonBenefit);
-    mlir::triton::populateMakeRangeOpToLLVMPattern(typeConverter, targetInfo,
-                                                   patterns, commonBenefit);
+    ILUVATAR::populateMakeRangeOpToLLVMPattern(typeConverter, targetInfo,
+                                               patterns, ILUVATARBenefit);
     mlir::triton::populateAssertOpToLLVMPattern(typeConverter, patterns,
                                                 targetInfo, commonBenefit);
     mlir::triton::populateControlFlowOpToLLVMPattern(typeConverter, patterns,
@@ -217,7 +217,11 @@ struct ConvertTritonILUVATARGPUToLLVM
                                               targetInfo, commonBenefit);
     ILUVATAR::populateSPMDOpToLLVMPattern(typeConverter, patterns,
                                           ILUVATARBenefit);
-
+    ILUVATAR::populateFp4ToFpToLLVMPatterns(typeConverter, patterns,
+                                            ILUVATARBenefit);
+    // TODO(thomas): this should probably be done in a separate step to not
+    // interfere with our own lowering of arith ops. Add arith/math's patterns
+    // to help convert scalar expression to LLVM.
     mlir::arith::populateCeilFloorDivExpandOpsPatterns(patterns);
     mlir::arith::populateArithToLLVMConversionPatterns(typeConverter, patterns);
     mlir::populateMathToLLVMConversionPatterns(typeConverter, patterns);
@@ -230,9 +234,8 @@ struct ConvertTritonILUVATARGPUToLLVM
                                                targetInfo, commonBenefit);
     mlir::ub::populateUBToLLVMConversionPatterns(typeConverter, patterns);
 
-    if (failed(applyPartialConversion(mod, convTarget, std::move(patterns)))) {
+    if (failed(applyPartialConversion(mod, convTarget, std::move(patterns))))
       return signalPassFailure();
-    }
 
     // Equivalent layouts can still leave materialization casts because dialect
     // conversion bridges original tensor SSA values to their LLVM struct form.
@@ -261,7 +264,6 @@ private:
     auto global = LLVM::GlobalOp::create(
         b, loc, arrayTy, /*isConstant=*/false, LLVM::Linkage::External,
         "global_smem", /*value=*/Attribute(), /*alignment=*/16,
-        // Add ROCm support.
         static_cast<unsigned>(NVVM::NVVMMemorySpace::Shared));
   }
 
@@ -302,8 +304,10 @@ private:
 namespace mlir::triton {
 
 std::unique_ptr<OperationPass<ModuleOp>>
-createConvertTritonILUVATARGPUToLLVMPass(StringRef targetArch, bool ftz) {
-  return std::make_unique<ConvertTritonILUVATARGPUToLLVM>(targetArch, ftz);
+createConvertTritonILUVATARGPUToLLVMPass(StringRef targetArch, bool ftz,
+                                         bool enableFPFusion) {
+  return std::make_unique<ConvertTritonILUVATARGPUToLLVM>(targetArch, ftz,
+                                                          enableFPFusion);
 }
 
 } // namespace mlir::triton

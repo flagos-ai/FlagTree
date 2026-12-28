@@ -151,7 +151,7 @@ class SunriseBackend(BaseBackend):
         flag = knobs_sunrise.flag
         if flag is None or flag == []:
             # flag = ['enable-predicate', 'stpu-warp-alu'] # stpu-warp-alu 某些情况下会出错 ones:#12470
-            flag = ['enable-predicate']
+            flag = ['enable-predicate', 'stpu-warp-alu=0']
         if isinstance(flag, str):
             flag = flag.split()
         if opt.arch.lower() == "s3":
@@ -209,6 +209,9 @@ class SunriseBackend(BaseBackend):
 
     @staticmethod
     def make_ttgir(mod, metadata, opt):
+        # flagtree keep smem read order
+        keep_smem_read_order = knobs.compilation.keep_smem_read_order
+
         num_stages = opt.num_stages if opt.num_stages <= 3 else 3
         # TTIR -> TTGIR
         pm = ir.pass_manager(mod.context)
@@ -237,7 +240,11 @@ class SunriseBackend(BaseBackend):
         tle.passes.add_early_assign_memory_space(pm)
         tle.passes.add_select_encodings(pm)
         tle.passes.add_insert_local_pointer_barriers(pm)
-        tle.passes.add_optimize_local_pointer_loads(pm)
+        # flagtree keep smem read order
+        if keep_smem_read_order:
+            tle.passes.add_optimize_local_pointer_loads(pm, keep_smem_read_order)
+        else:
+            tle.passes.add_optimize_local_pointer_loads(pm)
         tle.passes.add_optimize_local_pointer_stores(pm)
         # flagtree tle: promote transient local_store staging to pipelineable
         # local_alloc (target-independent perf optimization).
@@ -271,15 +278,25 @@ class SunriseBackend(BaseBackend):
                 passes.ttir.add_loop_aware_cse(pm)
                 passes.ttgpuir.add_prefetch(pm)
         else:
+            passes.ttgpuir.add_fuse_nested_loops(pm)
+            passes.common.add_canonicalizer(pm)
+            passes.ttir.add_triton_licm(pm)
+            passes.common.add_canonicalizer(pm)
+            passes.ttgpuir.add_combine_tensor_select_and_if(pm)
             if os.getenv('OFF_ASYNC', '0') == '0':
-                passes.ttir.add_loop_aware_cse(pm)
                 sunrise.passes.ttgpuir.add_pipeline(pm, num_stages)
+                passes.ttgpuir.add_remove_layout_conversions(pm)
             if os.getenv('OFF_PREF', '0') == '0':
                 passes.common.add_canonicalizer(pm)
                 passes.ttir.add_loop_aware_cse(pm)
                 sunrise.passes.ttgpuir.add_prefetch(pm, 256)  # 256bit = Kdim_16_elem * fp16_2byte * 8bit
         passes.ttgpuir.add_reduce_data_duplication(pm)
-        passes.ttgpuir.add_reorder_instructions(pm)
+        # flagtree keep smem read order: the option has its own binding, which exists only in a build that
+        # defines __FLAGTREE_KEEP_SMEM_READ_ORDER__; any other build runs the original pass
+        if keep_smem_read_order and hasattr(passes.ttgpuir, "add_reorder_instructions_keep_smem_read_order"):
+            passes.ttgpuir.add_reorder_instructions_keep_smem_read_order(pm)
+        else:
+            passes.ttgpuir.add_reorder_instructions(pm)
         # flagtree tle: downgrade async copies that cannot be lowered (e.g. width
         # constraints) back to plain load+local_store, before async-load lowering.
         tle.passes.add_downgrade_invalid_async_copy(pm)

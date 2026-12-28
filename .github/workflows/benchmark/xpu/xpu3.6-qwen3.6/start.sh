@@ -47,6 +47,7 @@ if [[ -f "$PID_FILE" ]]; then
     fi
 fi
 bash "${SCRIPT_DIR}/clear_fuser_process.sh"
+rm -f /dev/shm/* 2>/dev/null || true
 
 start=$(date +%s)
 
@@ -55,14 +56,14 @@ export VLLM_CONFIGURE_LOGGING=1
 export GEMS_VENDOR=kunlunxin
 
 nohup vllm serve ./Qwen3.6-27B/  \
-    --tensor-parallel-size 4 \
+    --tensor-parallel-size 2 \
     --port "${VLLM_QWEN3_PORT}" \
     --served-model-name qwen36 \
-    --max-model-len 16384 \
-    --max-num-seqs 256 \
+    --max-model-len 8192 \
+    --max-num-seqs 64 \
     --gpu-memory-utilization 0.8 \
     --trust-remote-code \
-    --dtype bfloat16 2>&1 >vllm.log &
+    --dtype bfloat16 >vllm.log 2>&1 &
 echo "$!" >pid.txt
 
 PID_FILE="pid.txt"

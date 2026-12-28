@@ -25,6 +25,7 @@ import builtins
 import triton.language.core as tl
 from typing import Optional, Sequence, TYPE_CHECKING
 from enum import Enum
+from triton._C.libtriton import ir
 from . import types as tle
 from . import semantic as tle_semantic
 from .mthreads import common as mthreads_common
@@ -34,12 +35,12 @@ from .mthreads import warp_specialize as mthreads_warp_specialize
 from .mthreads import wgmma as mthreads_wgmma
 from .iluvatar import copy as iluvatar_copy
 from .iluvatar import layout as iluvatar_layout
+from .metax import layout as metax_layout
 from triton.compiler.code_generator import flatten_values_to_ir, unflatten_ir_values
 
 from triton.language.core import (
     constexpr,
     tensor,
-    range,
     range as _tl_range,
 )
 
@@ -72,21 +73,6 @@ def _is_wgmma_user_promise_marked(_generator):
     return mode == _WGMMA_PIPELINE_MODE_USER_PROMISE
 
 
-class pipeline(range):
-    """
-    Iterator that counts upward forever, with parallel execution semantics.
-
-    This is a special iterator used to implement similar semantics to Python's :code:`range` in the context of
-    :code:`triton.jit` functions. In addition, it allows user to pass extra attributes to the compiler.
-    :param bind_sub_block: Tells the compiler if multiple vector cores participate in the loop.
-        This is used in the mixed cube-vector kernel on 910B. The number of vector cores is determined by the number of
-        iteration in this loop. Currently on 910B, max 2 vector cores could be used.
-    """
-
-    def __init__(self, arg1, arg2=None, step=None, num_stages=None, loop_unroll_factor=None):
-        super().__init__(arg1, arg2, step, num_stages, loop_unroll_factor)
-
-
 @tl.builtin
 def set_layout(value, layout, _semantic=None):
     """tle.gpu.set_layout op"""
@@ -109,31 +95,110 @@ def set_layout(value, layout, _semantic=None):
         int(getattr(options, "num_ctas", 1)),
     )
     target_encoding = layout.to_ir(_semantic.builder)
+    if tle_semantic.COMMON_IR_ENABLED and hasattr(_semantic.builder, "create_tile_set_layout"):
+        return tl.tensor(_semantic.builder.create_tile_set_layout(value.handle, target_encoding), value.type)
     return tl.tensor(
         _semantic.builder.create_tle_gpu_set_layout(value.handle, target_encoding),
         value.type,
     )
 
 
+@tl.builtin
+def tensor_map_fenceproxy_acquire(descriptor, _semantic=None):
+    """Acquire host-written tensor-map data before its first TMA use."""
+    if not isinstance(descriptor, tl.tensor) or not isinstance(descriptor.type, tl.pointer_type):
+        raise ValueError("tensor_map_fenceproxy_acquire expects a pointer")
+    builder = _semantic.builder
+    if not hasattr(builder, "create_tle_gpu_tensor_map_fenceproxy_acquire"):
+        raise RuntimeError("tensor_map_fenceproxy_acquire requires a Triton build with "
+                           "__TLE__ tensor-map support")
+    builder.create_tle_gpu_tensor_map_fenceproxy_acquire(descriptor.handle)
+
+
+@tl.builtin
+def reinterpret_tensor_map(descriptor, destination, _semantic=None):
+    """Type a raw tensor-map entry for copies into ``destination``."""
+    if not isinstance(descriptor, tl.tensor) or not isinstance(descriptor.type, tl.pointer_type):
+        raise ValueError("reinterpret_tensor_map descriptor must be a pointer")
+    if not isinstance(destination, tle.buffered_tensor):
+        raise ValueError("reinterpret_tensor_map destination must be a buffered_tensor")
+    builder = _semantic.builder
+    if not hasattr(builder, "create_tle_gpu_reinterpret_tensor_map"):
+        raise RuntimeError("reinterpret_tensor_map requires a Triton build with __TLE__ "
+                           "tensor-map support")
+    # Scope cloning restores buffered shapes as Python tuples; block_type
+    # accepts lists or Triton tuples, so normalize at this TLE boundary.
+    block_type = tl.block_type(destination.dtype, list(destination.shape))
+    handle = builder.create_tle_gpu_reinterpret_tensor_map(
+        descriptor.handle,
+        block_type.to_ir(builder),
+        destination.dtype.is_int_signed(),
+    )
+    shape = [tl.full((), extent, tl.int32, _semantic=_semantic) for extent in destination.shape]
+    running_stride = 1
+    stride_values = []
+    for extent in reversed(destination.shape):
+        stride_values.append(running_stride)
+        running_stride *= extent
+    strides = [tl.full((), stride, tl.int64, _semantic=_semantic) for stride in reversed(stride_values)]
+    return tl.tensor_descriptor(handle, shape, strides, block_type)
+
+
 class range(_tl_range):
     """
     FlagTree/TLE extension of :func:`triton.language.range`.
 
-    Behaves exactly like ``tl.range`` but adds the ``reorder`` hint, a TLE-specific
-    extension that is intentionally kept out of the upstream Triton primitive.
+    Behaves exactly like ``tl.range`` but adds the ``reorder`` and
+    ``loop_vectorize_factor`` hints, TLE-specific extensions that are intentionally
+    kept out of the upstream Triton primitive.
 
-    :param reorder: If ``True`` (and ``loop_unroll_factor`` is set), instructs the
-        FlagTree ``reorder-loop-loads`` optimization to cluster loads produced by the
-        unrolled loop body ahead of the remaining ops, improving memory-latency hiding.
-        Requires a FlagTree build with ``__FLAGTREE_REORDER_LOOP_LOADS__`` enabled.
+    :param reorder: Only takes effect together with ``loop_unroll_factor``; instructs the
+        FlagTree ``reorder-loop-loads`` optimization to issue the loads of later unrolled
+        iterations ahead of the compute of earlier ones, so that more loads are in flight.
+        ``True`` moves the loads of every unrolled iteration to the front, which is the same
+        as ``k = loop_unroll_factor - 1``; an ``int`` k >= 1 keeps the loads at most k
+        iterations ahead of the compute that consumes them, which bounds the registers that
+        hold the prefetched values (``reorder=1`` is usually the right choice when the
+        unrolled body is large or ``num_warps`` is small).
+        When ``reorder`` is a ``tl.constexpr`` argument, ``True`` and ``1`` are compiled
+        separately although ``True == 1`` in Python: Triton's launch key keeps a bool apart
+        from an int.
+        The hint asserts that the loads of one unrolled iteration do not alias the stores of
+        another one. Loads that follow a write of their own iteration, volatile loads, and
+        loads that depend on a side effect are never moved, and no load is moved across an
+        atomic or another op with unknown side effects. A barrier (``tl.debug_barrier``)
+        orders the loads and stores of its own iteration only: a load after it stays after
+        it, while the loads of later iterations may still be issued ahead of it.
+        Requires a FlagTree build with ``__FLAGTREE_REORDER_LOOP_LOADS__`` enabled;
+        ``FLAGTREE_REORDER_LOOP_LOADS=0`` (``knobs.language.reorder_loop_loads``)
+        drops the hint at run time.
     :type reorder: bool
+
+    :param loop_vectorize_factor: Number of independent iterations to vectorize
+        together. Must be a compile-time integer and a positive power of two.
+
+        When vectorization produces a vector loop and a scalar tail, both inherit
+        ``loop_unroll_factor`` and ``reorder``. With ``loop_unroll_factor=k`` and
+        ``reorder=True``, load reordering in the vector loop covers ``k`` vector
+        groups, corresponding to ``k * loop_vectorize_factor`` original iterations.
+        In the scalar tail, ``k`` still counts original iterations.
     """
 
     def __init__(self, arg1, arg2=None, step=None, num_stages=None, loop_unroll_factor=None,
                  disallow_acc_multi_buffer=False, flatten=False, warp_specialize=False, disable_licm=False,
-                 reorder=False):
+                 reorder=False, loop_vectorize_factor=None):
+        factor = tl._unwrap_if_constexpr(loop_vectorize_factor)
+        if factor is not None:
+            if isinstance(factor, bool) or not isinstance(factor, int):
+                raise ValueError("loop_vectorize_factor must be a compile-time integer")
+            if factor <= 0 or factor & (factor - 1):
+                raise ValueError("loop_vectorize_factor must be a positive power of two")
         super().__init__(arg1, arg2, step, num_stages, loop_unroll_factor, disallow_acc_multi_buffer, flatten,
                          warp_specialize, disable_licm)
+        self.loop_vectorize_factor = loop_vectorize_factor
+        reorder = tl._unwrap_if_constexpr(reorder)
+        if not (isinstance(reorder, builtins.bool) or (isinstance(reorder, builtins.int) and reorder >= 1)):
+            raise ValueError(f"tle.range: reorder must be a bool or an int >= 1, got {reorder!r}")
         self.reorder = reorder
 
 
@@ -149,33 +214,101 @@ class WarpSpecializeCallerContext:
         fn.set_attr("ttg.num-warps", builder.get_int32_attr(self.num_warps))
 
 
+def _is_distributed_rt_context(value):
+    try:
+        from triton.runtime import DistributedRtContext
+    except ImportError:
+        return False
+    return isinstance(value, DistributedRtContext)
+
+
+def _unwrap_warp_specialize_values(value):
+    """Unwrap static values without losing distributed runtime handles.
+
+    ``tl._unwrap_if_constexpr`` reconstructs every nested ``tl.tuple``.  A
+    ``DistributedRtContext`` is deliberately a host-side static handle, so
+    unwrapping it to the raw object makes tuple construction ask for a Triton
+    ``.type`` that the handle does not have.  Keep that one value wrapped and
+    let the TLE distributed builtins unwrap it at their boundary.
+    """
+    if isinstance(value, tl.constexpr):
+        if _is_distributed_rt_context(value.value):
+            return value
+        return _unwrap_warp_specialize_values(value.value)
+    if _is_distributed_rt_context(value):
+        return tl.constexpr(value)
+    if isinstance(value, tl.tuple):
+        return tl.tuple(
+            [_unwrap_warp_specialize_values(item) for item in value.values],
+            value.type,
+        )
+    if isinstance(value, list):
+        return [_unwrap_warp_specialize_values(item) for item in value]
+    if isinstance(value, builtins.tuple):
+        return builtins.tuple(_unwrap_warp_specialize_values(item) for item in value)
+    return value
+
+
 def _as_call_args(args):
-    args = tl._unwrap_if_constexpr(args)
+    args = _unwrap_warp_specialize_values(args)
     if isinstance(args, tl.tuple):
-        args = tuple(args.values)
-    elif isinstance(args, tuple):
-        args = args
-    else:
+        args = builtins.tuple(args.values)
+    elif not isinstance(args, builtins.tuple):
         raise ValueError(f"warp_specialize function arguments must be a tuple, got {type(args).__name__}")
 
     def normalize(arg):
-        if isinstance(arg, (tl.dtype, float, int, bool, str, tuple)) or isinstance(getattr(arg, "type", None),
-                                                                                   tl.constexpr_type):
+        # A tl.tuple is an IR container, not a static value: recurse so compile-
+        # time leaves that _unwrap_warp_specialize_values stripped (e.g. a
+        # ``constexpr(mesh)`` nested in the argument tuple) are re-wrapped as
+        # constexpr, while tensor leaves stay IR values that get captured.  Reuse
+        # the original tuple type; it already marks each compile-time slot as
+        # constexpr_type, so rebuilding does not need to re-derive it (which
+        # would ask a bare device_mesh for ``.type``).
+        if isinstance(arg, tl.tuple):
+            values = [normalize(item) for item in arg.values]
+            rebuilt = tl.tuple(values, arg.type)
+            # A tuple of compile-time leaves that includes a host-only object
+            # (e.g. ``tle.device_mesh``) cannot cross the call boundary as an
+            # IR ``tl.tuple``: when the callee unpacks it, the generic
+            # assignment sanitizer unwraps each constexpr leaf and feeds it to
+            # ``to_tensor``, which rejects objects with no tensor form.  Carry
+            # the whole tuple as one constexpr instead; that routes it through
+            # the constexpr arg channel and keeps the leaves intact through
+            # unpacking/indexing in the callee.
+            if all(isinstance(item, constexpr)
+                   for item in values) and any(not isinstance(item.value, (bool, int, float, tl.tensor))
+                                               for item in values):
+                return tl.constexpr(rebuilt)
+            return rebuilt
+        if isinstance(arg, (tl.dtype, float, int, bool, str, builtins.tuple)) or isinstance(
+                getattr(arg, "type", None), tl.constexpr_type):
+            return tl.constexpr(arg)
+        # Compile-time objects that are not triton IR values (e.g. tle.device_mesh)
+        # must be carried as constexpr so call_JitFunction routes them through the
+        # constexpr arg channel (args_cst) instead of flatten_values_to_ir, which
+        # would otherwise treat them as IR values and require .type/_flatten_ir.
+        if not isinstance(arg, tl.base_value) and not isinstance(arg, constexpr):
+            return tl.constexpr(arg)
+        # Distributed runtime contexts are host-side constexpr handles.  They
+        # must not be captured as warp-specialize IR operands (they have no
+        # ``type``/SSA value); wrapping them preserves the context for the
+        # callee's TLE builtins while keeping the capture list empty.
+        if _is_distributed_rt_context(arg):
             return tl.constexpr(arg)
         return arg
 
-    return tuple(normalize(arg) for arg in args)
+    return builtins.tuple(normalize(arg) for arg in args)
 
 
 def _as_warp_specialize_entry(entry, index: int):
-    entry = tl._unwrap_if_constexpr(entry)
+    entry = _unwrap_warp_specialize_values(entry)
     if isinstance(entry, tl.tuple):
-        entry = tuple(entry.values)
-    if not isinstance(entry, tuple):
+        entry = builtins.tuple(entry.values)
+    if not isinstance(entry, builtins.tuple):
         raise ValueError(f"warp_specialize entry {index} must be a tuple, got {type(entry).__name__}")
     if len(entry) != 2:
         raise ValueError(f"warp_specialize entry {index} must be (fn, args); pass cid as a normal constexpr arg")
-    if not isinstance(tl._unwrap_if_constexpr(entry[1]), (tuple, tl.tuple)):
+    if not isinstance(_unwrap_warp_specialize_values(entry[1]), (tuple, tl.tuple)):
         raise ValueError(f"warp_specialize entry {index} args must be a tuple")
     return entry
 
@@ -234,7 +367,7 @@ def warp_specialize(
     """
     if _generator is None:
         raise ValueError("warp_specialize requires a Triton code generator")
-    functions_and_args = tl._unwrap_if_constexpr(functions_and_args)
+    functions_and_args = _unwrap_warp_specialize_values(functions_and_args)
     mthreads_enabled = mthreads_common.enabled()
     if mthreads_enabled:
         worker_num_warps, worker_num_regs = mthreads_warp_specialize.normalize_config(worker_num_warps, worker_num_regs)
@@ -330,6 +463,97 @@ def memory_space(input, space, _builder=None, _semantic: TLESemantic | None = No
     return input
 
 
+_SHARDING_BACKENDS = ("enflame", )
+_SHARDING_ARCHS = ("gcu400", "gcu410")
+_CLUSTER_AXIS_TOKENS = ("cluster_x", "cluster_y", "cluster_z")
+
+
+def _require_sharding_backend(_semantic=None):
+    """Reject cluster placement on backends/archs that ignore the placement attrs."""
+    from triton import _flagtree_backend
+    backend = getattr(_flagtree_backend, "FLAGTREE_BACKEND", "")
+    options = getattr(getattr(_semantic, "builder", None), "options", None)
+    arch = getattr(options, "arch", None)
+    enflame_sharding_arch = arch is None or arch in _SHARDING_ARCHS
+    if backend not in _SHARDING_BACKENDS or not enflame_sharding_arch:
+        raise ValueError("tle.gpu.alloc sharding is only supported on the Enflame (GCU400/410) placement pipeline; "
+                         f"current FLAGTREE_BACKEND is {backend!r}, target arch is {arch!r}")
+
+
+def _resolve_sharding_placement(sharding, storage, _semantic, *, split_ranks=None):
+    if storage is not tle.smem:
+        raise ValueError("sharding is only supported for tle.gpu.smem allocations")
+
+    split = getattr(sharding, "split", None)
+    partial = getattr(sharding, "partial", None)
+    if split is None or partial is None:
+        raise TypeError(f"sharding must be a tle.sharding(...) spec, got {type(sharding).__name__}")
+    if partial:
+        raise ValueError(f"alloc sharding cannot be partial, got {list(partial)}")
+
+    if split and split_ranks is not None and len(split) > max(split_ranks):
+        raise ValueError(f"alloc sharding splits {len(split)} tensor dims, "
+                         f"but the buffer contract accepts at most {max(split_ranks)}")
+
+    mesh = getattr(sharding, "mesh", None)
+    axes = {axis for dim_axes in split for axis in dim_axes}
+    cluster_axes = tuple(mesh._physical_cluster_dim_names) if mesh is not None else ()
+    if mesh is None:
+        if axes:
+            raise TypeError("alloc sharding requires a mesh to resolve the split axis")
+    elif not cluster_axes:
+        raise ValueError(f"alloc sharding requires a block_cluster mesh; "
+                         f"mesh axes are {list(mesh.dim_names)}")
+
+    if mesh is not None:
+        invalid_names = [name for name in cluster_axes if not name.startswith("cluster_")]
+        if invalid_names:
+            raise ValueError(f"enflame block_cluster axes must be named 'cluster_*', got {invalid_names}")
+        extra_launch_axes = [name for name in mesh.launch_dim_names if name not in cluster_axes]
+        if extra_launch_axes:
+            raise ValueError(f"enflame alloc sharding does not support mixing block_cluster with other "
+                             f"launch axes: {extra_launch_axes}")
+        if len(cluster_axes) > len(_CLUSTER_AXIS_TOKENS):
+            raise ValueError(f"mesh exposes {len(cluster_axes)} cluster axes; only "
+                             f"{len(_CLUSTER_AXIS_TOKENS)} are supported")
+
+    invalid = sorted(axis for axis in axes if axis not in cluster_axes)
+    if invalid:
+        raise ValueError(f"alloc sharding split axes must be cluster dimensions "
+                         f"{list(cluster_axes)}, got {invalid}")
+
+    if mesh is not None and (mesh.shape != mesh._physical_shape or mesh.dim_names != mesh._physical_dim_names
+                             or tuple(mesh._physical_ids) != tuple(builtins.range(len(mesh._physical_ids)))):
+        raise ValueError(f"alloc sharding does not support reshaped or sliced meshes; "
+                         f"mesh member mapping does not match the physical topology "
+                         f"(shape {mesh.shape}, physical shape {mesh._physical_shape})")
+
+    for axis in sorted(axes):
+        if axis not in mesh.dim_names:
+            raise ValueError(f"alloc sharding split axis {axis!r} is not a mesh dimension; "
+                             f"mesh axes are {list(mesh.dim_names)}")
+
+    canonical_axis = None
+    if len(axes) > 1:
+        if len(axes) == len(cluster_axes):
+            # Splitting over every cluster axis leaves no single replica axis:
+            # the buffer is shared by the whole cluster.
+            canonical_axis = None
+        else:
+            raise ValueError(f"alloc sharding supports at most one split axis, got {sorted(axes)}")
+    elif axes:
+        axis = next(iter(axes))
+        index = cluster_axes.index(axis)
+        canonical_axis = _CLUSTER_AXIS_TOKENS[index]
+
+    # Make the launch cluster dimensions available even when the kernel never
+    # calls tle.remote(..., scope=mesh). Imported lazily to avoid a module cycle.
+    if mesh is not None and _semantic is not None:
+        from ..distributed import _apply_mesh_cluster_launch
+        _apply_mesh_cluster_launch(mesh, _semantic)
+    return canonical_axis
+
+
 @tl.builtin
 def alloc(
     shape: tuple,
@@ -340,6 +564,8 @@ def alloc(
     alias: Optional[tle.buffered_tensor] = None,
     alias_offset_bytes: int = 0,
     nv_mma_shared_layout=True,
+    alignment_bytes: Optional[int] = None,
+    sharding=None,
     _semantic: TLESemantic | None = None,
 ) -> tle.buffered_tensor:
     """
@@ -351,7 +577,9 @@ def alloc(
             NVIDIA SMEM supports one non-power-of-two matrix dimension (a
             multiple of 16) through the logical-domain storage planner.
         dtype: Data type
-        layout: Memory layout encoding (optional)
+        layout: Memory layout encoding (optional). An explicit shared encoding
+            describes a physical MemDesc and preserves its leading extent;
+            layout=None selects automatic logical-matrix storage planning.
         scope: Storage type (default to shared memory)
         init_value: Optional initial register tensor with the padded matrix shape.
             For a 3D allocation, a matrix initializes every slot with the same
@@ -369,6 +597,30 @@ def alloc(
             when the tile is a TCU-eligible 2D operand; otherwise it uses the
             generic swizzled encoding. An explicit ``nv_mma_shared_layout``
             object is still rejected.
+        alignment_bytes: Additional power-of-two alignment for a new Shared
+            allocation (for example, a byte arena containing aligned aliases).
+            Does not weaken the layout alignment. Not valid for alias views.
+        sharding: Optional ``tle.sharding(...)`` spec declaring the cluster
+            placement of this buffer:
+              * one split axis  -> cluster-shared, one replica per coordinate on
+                that axis (records the low-level ``mesh_axis`` attribute);
+              * no split axis   -> cluster-shared, a single replica reused by the
+                whole cluster;
+              * omitted         -> CTA-private, one replica per CTA.
+            On Enflame the mesh must be a ``block_cluster`` mesh (``node``/
+            ``device``-only and ``block``-only meshes are rejected) and every
+            split axis must be a cluster dimension (``cluster_x``,
+            ``cluster_m``, ...), mapped onto the canonical cluster dimension by
+            position. ``split`` describes the logical payload tile: a rank-3
+            allocation with a leading pipeline-stage dimension accepts either
+            the payload rank or the storage rank, and any other rank is
+            rejected. Partial specs are rejected. Splitting across every cluster
+            axis makes the buffer shared by the whole cluster (no ``mesh_axis``);
+            splitting a proper subset of more than one axis is rejected. Only
+            the Enflame GCU400/410 lowering consumes
+            ``ttg.local_alloc.mesh_share`` / ``mesh_axis``; elsewhere the
+            placement is rejected rather than silently kept CTA-private.
+            ``alias`` and ``init_value`` are not supported with ``sharding``.
         _semantic: Semantic analyzer (internal use)
 
     Returns:
@@ -397,6 +649,13 @@ def alloc(
 
     alias = tl._unwrap_if_constexpr(alias)
     alias_offset_bytes = tl._unwrap_if_constexpr(alias_offset_bytes)
+    alignment_bytes = tl._unwrap_if_constexpr(alignment_bytes)
+    if alignment_bytes is not None:
+        if (isinstance(alignment_bytes, bool) or not isinstance(alignment_bytes, int) or alignment_bytes <= 0
+                or alignment_bytes & (alignment_bytes - 1) or alignment_bytes > (1 << 30)):
+            raise ValueError("alignment_bytes must be a positive power of two fitting signed i32")
+        if alias is not None or scope is not tle.smem:
+            raise ValueError("alignment_bytes is valid only for a new Shared allocation, not an alias")
     if alias is not None:
         if init_value is not None:
             raise ValueError("alloc alias mode cannot be combined with init_value")
@@ -431,11 +690,14 @@ def alloc(
     storage = scope
     if tle_semantic.COMMON_IR_ENABLED:
         if storage is not tle.smem:
+            if storage is tle.tmem and mthreads_common.enabled():
+                raise ValueError("mthreads TLE alloc does not support tmem storage")
             raise ValueError("GPU CommonIR currently supports only shared-memory buffers")
-        if alias is not None:
+        if alias is not None and not hasattr(_semantic.builder, "create_tile_buffer_from_memdesc"):
             raise ValueError("GPU CommonIR alloc does not yet support alias buffers")
     mthreads_auto_sqmma_shared_layout = (mthreads_common.enabled() and storage == tle.smem
                                          and mthreads_wgmma.use_auto_shared_layout(layout, nv_mma_shared_layout))
+    metax_auto_shared_layout = storage == tle.smem and metax_layout.use_auto_shared_layout(layout)
 
     try:
         unwrapped_shape = [tl._unwrap_if_constexpr(dim) for dim in shape]
@@ -453,7 +715,36 @@ def alloc(
             _semantic.builder, unwrapped_shape))
         if use_mthreads_buffer:
             mthreads_buffer.validate_shape(unwrapped_shape)
-        non_power_payload_axes = ([] if use_mthreads_buffer else
+
+        # Normalize and validate the cluster placement before dispatching to a
+        # storage implementation, so every path either honors the spec or
+        # reports that it cannot.
+        sharding = tl._unwrap_if_constexpr(sharding)
+        sharding_axis = None
+        if sharding is not None:
+            _require_sharding_backend(_semantic)
+            if use_mthreads_buffer:
+                raise ValueError("tle.gpu.alloc sharding is not supported with mthreads buffers")
+            if alias is not None:
+                raise ValueError("tle.gpu.alloc sharding is not supported on alias views")
+            if init_value is not None:
+                raise ValueError("tle.gpu.alloc sharding is not supported with init_value")
+            # A rank-3 allocation carries a leading pipeline-stage dimension and
+            # its split spec describes the payload tile, so accept both ranks.
+            split_ranks = {len(unwrapped_shape)}
+            if len(unwrapped_shape) == 3:
+                split_ranks.add(len(unwrapped_shape) - 1)
+            sharding_axis = _resolve_sharding_placement(sharding, storage, _semantic, split_ranks=split_ranks)
+
+        # Linear arenas and higher-rank staging buffers use physical MemDescs.
+        # Preserve their leading extent under both automatic and explicit shared layouts.
+        automatic_staging_layout = storage is tle.smem and layout is None and len(unwrapped_shape) > 3
+        physical_layout = isinstance(layout, tle.shared_layout) or automatic_staging_layout
+        power_of_two_payload = all(dim & (dim - 1) == 0 for dim in unwrapped_shape[1:])
+        physical_buffer = ((len(unwrapped_shape) == 1 and not nv_mma_shared_layout)
+                           or (physical_layout and power_of_two_payload))
+
+        non_power_payload_axes = ([] if use_mthreads_buffer or physical_buffer else
                                   [axis for axis, dim in enumerate(payload_shape, payload_offset) if dim & (dim - 1)])
         if len(non_power_payload_axes) > 1:
             raise ValueError("tle.gpu.alloc permits at most one non-power-of-two matrix dimension")
@@ -502,6 +793,8 @@ def alloc(
                 if iluvatar_copy.enabled():
                     layout, layout_handle = iluvatar_layout.select_default_smem_layout(
                         _semantic.builder, unwrapped_shape, dtype, nv_mma_shared_layout)
+                elif metax_auto_shared_layout:
+                    layout, layout_handle = metax_layout.select_default_smem_layout(_semantic.builder, unwrapped_shape)
                 elif mthreads_auto_sqmma_shared_layout or not nv_mma_shared_layout:
                     layout = tle.swizzled_shared_layout.make_default(rank=len(unwrapped_shape))
                     layout_handle = _semantic.builder.make_swizzled_shared_encoding_attr(
@@ -539,8 +832,16 @@ def alloc(
             # Use provided layout
             layout_handle = layout.to_ir(_semantic.builder)
 
-        if tle_semantic.COMMON_IR_ENABLED:
-            return tle_semantic.alloc(
+        alignment_attr = None
+        if alignment_bytes is not None:
+            # NVMMA's largest swizzle period is 1024 B; ordinary Swizzled
+            # layouts require 16 B. An explicit arena requirement is a
+            # lower bound, never an override that weakens either layout.
+            layout_alignment = 1024 if isinstance(layout, tle.nv_mma_shared_layout) else 16
+            alignment_attr = _semantic.builder.get_int32_attr(max(alignment_bytes, layout_alignment))
+
+        if tle_semantic.COMMON_IR_ENABLED and alias is None:
+            buffer = tle_semantic.alloc(
                 unwrapped_shape,
                 dtype,
                 storage,
@@ -549,11 +850,28 @@ def alloc(
                 init_value,
                 _semantic,
             )
+            if alignment_attr is not None:
+                buffer.handle.set_attr("alignment", alignment_attr)
+            if metax_auto_shared_layout:
+                buffer.handle.set_attr("metax.auto_shared_layout", _semantic.builder.get_unit_attr())
+            if mthreads_auto_sqmma_shared_layout:
+                buffer.handle.set_attr("musa_tle.auto_shared_layout", _semantic.builder.get_unit_attr())
+            if init_value is not None and mthreads_common.enabled():
+                buffer.handle.set_attr("musa_tle.initialized_alloc", _semantic.builder.get_unit_attr())
+            if sharding is not None:
+                buffer.handle.set_attr("ttg.local_alloc.mesh_share", _semantic.builder.get_bool_attr(True))
+                if sharding_axis is not None:
+                    buffer.handle.set_attr("ttg.local_alloc.mesh_axis",
+                                           _semantic.builder.get_string_attr(sharding_axis))
+            return buffer
 
         if storage == tle.smem:
             if alias is not None:
                 alias_ty = _semantic.builder.get_memdesc_type(storage_shape, elem_type, layout_handle, "smem")
-                tensor_handle = _semantic.builder.create_memdesc_alias(alias_ty, alias.handle, alias_offset_bytes)
+                # Under CommonIR the source buffer handle is a tile.buf, but
+                # tle.memdesc_alias consumes a MemDesc: unwrap it first.
+                alias_handle = tle_semantic.get_memdesc(alias, _semantic, storage_view_backends=("cuda", "musa"))
+                tensor_handle = _semantic.builder.create_memdesc_alias(alias_ty, alias_handle, alias_offset_bytes)
             else:
                 if init_value is None:
                     tensor_handle = _semantic.builder.create_local_alloc(storage_shape, elem_type, layout_handle)
@@ -583,15 +901,29 @@ def alloc(
                             value = _semantic.reshape(value, storage_shape[1:], False)
                         slot = buffer.slot(stage, _semantic=_semantic)
                         _semantic.builder.create_local_store(slot.handle, value.handle)
+            if alignment_attr is not None:
+                tensor_handle.set_attr("alignment", alignment_attr)
             if mthreads_auto_sqmma_shared_layout and alias is None:
                 mthreads_wgmma.mark_auto_shared_layout(_semantic.builder, tensor_handle)
             if logical_candidate:
                 _semantic.builder.mark_logical_alloc_candidate(tensor_handle, unwrapped_shape, logical_non_power_axis)
+            # Cluster placement of this buffer. Three states, all expressed through
+            # ttg.local_alloc.mesh_share / mesh_axis:
+            #   sharding with one split axis -> mesh_share, mesh_axis=<that axis>
+            #                                   (one replica per axis coordinate)
+            #   sharding with no split axis  -> mesh_share only
+            #                                   (one replica for the whole cluster)
+            #   no sharding                  -> CTA-private (one replica per CTA)
+            if sharding is not None:
+                tensor_handle.set_attr("ttg.local_alloc.mesh_share", _semantic.builder.get_bool_attr(True))
+                if sharding_axis is not None:
+                    tensor_handle.set_attr("ttg.local_alloc.mesh_axis",
+                                           _semantic.builder.get_string_attr(sharding_axis))
         else:
             raise ValueError(f"Storage type {storage} not yet supported")
 
         if use_mthreads_buffer:
-            return mthreads_buffer.create_buffered_tensor(
+            buffer = mthreads_buffer.create_buffered_tensor(
                 tensor_handle,
                 dtype,
                 unwrapped_shape,
@@ -599,7 +931,15 @@ def alloc(
                 layout,
                 _semantic,
             )
-        return tle.buffered_tensor(tensor_handle, dtype, storage_shape, storage, layout, _semantic)
+        else:
+            buffer = tle.buffered_tensor(tensor_handle, dtype, storage_shape, storage, layout, _semantic)
+        if tle_semantic.COMMON_IR_ENABLED:
+            # An alias is still created as a raw MemDesc alias (the tile dialect has no
+            # byte-offset buffer alias op); bridge it to a tile buffer so it round-trips
+            # through the shared CommonIRToTTGIR pass like any other CommonIR allocation.
+            buffer.handle = _semantic.builder.create_tile_buffer_from_memdesc(buffer.type.to_ir(_semantic.builder),
+                                                                              buffer.handle)
+        return buffer
 
     except Exception as e:
         raise RuntimeError(f"Memory allocation failed: {str(e)}") from e
@@ -744,7 +1084,18 @@ def alloc_barriers(
     _semantic: TLESemantic | None = None,
     _generator=None,
 ) -> tle.barrier:
-    """Allocate a TLE GPU barrier array."""
+    """Allocate a TLE GPU barrier array.
+
+    A barrier with ``init=PENDING`` and no ``expect_bytes`` can be used as a
+    hardware named barrier (``barrier_wait``/``barrier_arrive`` without
+    ``phaseIdx``); ``init=READY`` or ``expect_bytes`` select the mbarrier
+    forms.
+
+    PPU: only the named form exists. The compiler rejects a phased
+    ``barrier_wait``/``barrier_arrive``, and a barrier allocated with
+    ``init=READY`` or ``expect_bytes`` cannot be used as a named one. See
+    ``barrier_wait`` for what a named barrier orders on PPU.
+    """
     _mark_wgmma_user_promise(_semantic, _generator)
 
     num_barriers = _require_barrier_int(num_barriers, "num_barriers")
@@ -793,7 +1144,7 @@ def alloc_barrier(
     _semantic: TLESemantic | None = None,
     _generator=None,
 ) -> tle.barrier:
-    """Allocate a single TLE GPU barrier."""
+    """Allocate a single TLE GPU barrier; see ``alloc_barriers``."""
     return alloc_barriers(
         1,
         arrive_count,
@@ -806,7 +1157,19 @@ def alloc_barrier(
 
 @tl.builtin
 def barrier_wait(barr, phaseIdx=None, _semantic: TLESemantic | None = None, _generator=None) -> None:
-    """Wait on a TLE GPU barrier slot."""
+    """Wait on a TLE GPU barrier slot.
+
+    Without ``phaseIdx`` the slot is a hardware named barrier (``bar.sync`` on
+    NVIDIA); with ``phaseIdx`` it is an mbarrier.
+
+    PPU: only the named form exists, and it orders shared memory between the
+    warp groups, not global memory (``bar.sync`` orders both): the arriving
+    warps drain their shared-memory accesses before signalling, their global
+    stores may still be in flight when the wait returns. Data handed to
+    another group through global memory must be ordered by the kernel, for
+    example with ``tl.debug_barrier()`` in the writing group before it
+    arrives, which drains that group's global accesses.
+    """
     slot = _barrier_slot(barr, _semantic)
     if phaseIdx is None:
         if slot.expect_bytes is not None:
@@ -828,7 +1191,15 @@ def barrier_wait(barr, phaseIdx=None, _semantic: TLESemantic | None = None, _gen
 
 @tl.builtin
 def barrier_arrive(barr, arrive_count=1, phaseIdx=None, _semantic: TLESemantic | None = None, _generator=None) -> None:
-    """Arrive on a TLE GPU barrier slot."""
+    """Arrive on a TLE GPU barrier slot.
+
+    Without ``phaseIdx`` the slot is a hardware named barrier (``bar.arrive``
+    on NVIDIA); with ``phaseIdx`` it is an mbarrier.
+
+    PPU: only the named form exists, and it publishes the arriving warps'
+    shared-memory accesses only, not their global stores; see
+    ``barrier_wait`` for how to order data handed over through global memory.
+    """
     slot = _barrier_slot(barr, _semantic)
     arrive_count = _require_barrier_int(arrive_count, "arrive_count")
     if arrive_count <= 0:
@@ -986,16 +1357,23 @@ def wgmma(
     _semantic: TLESemantic | None = None,
 ) -> tl.tensor:
     """
-    Issue an asynchronous Hopper WGMMA.
+    Issue an asynchronous WGMMA, using SQMMA on MThreads.
 
     A may be a shared-memory TLE buffer or a register tensor. B must currently
     be a shared-memory TLE buffer. ``trans_a`` and ``trans_b`` are rank-2
     descriptor/tensor transpose requests; shared-memory transposes are emitted
-    as descriptor-only views.
+    as descriptor-only views. MThreads requires shared A/B buffers. Its FP32
+    accumulator may be reused across FP16, BF16, and E4M3FN calls with the same
+    result shape and compatible C layouts.
 
     The returned accumulator is an async WGMMA dependency value. Use
     ``tle.gpu.wgmma_wait(pendings, acc)`` before consuming it with ordinary
     tensor operations or storing it.
+    MThreads can carry this dependency through nested runtime ``for`` loops.
+    A direct single-SQMMA loop result also supports an implicit completion wait
+    before ordinary tensor consumption.
+    NVIDIA requires a wait before yielding it from a runtime loop; unwaited
+    loop yields are rejected during lowering.
 
     Logical N/K extents are not user-facing WGMMA parameters. The early
     logical-domain planner derives them from fragment dataflow and attaches
@@ -1123,6 +1501,8 @@ def copy(
     mask=None,
     cache_policy=None,
     other=None,
+    is_async: bool = False,
+    eviction_policy: str = "",
     _semantic: TLESemantic | None = None,
 ) -> None:
     """
@@ -1180,6 +1560,15 @@ def copy(
             Triton has no fill value without one - and is only valid for
             global-to-local copies; the whole destination is always written,
             so its content is deterministic.
+        is_async: Emit a transport-level global-to-shared asynchronous copy.
+            The copy is not implicitly committed or waited. Call
+            :func:`async_commit_group` after issuing a group and
+            :func:`async_wait_group` before consuming its destination.
+            Only a tensor of global pointers copied to a shared-memory
+            ``buffered_tensor`` is supported. Defaults to ``False`` so the
+            existing synchronous behavior is unchanged.
+        eviction_policy: L2 eviction policy for global-memory reads. Supported
+            values are ``""``, ``"evict_first"``, and ``"evict_last"``.
         _semantic: Internal semantic analyzer for validation and compilation (user-provided)
 
     Raises:
@@ -1221,6 +1610,9 @@ def copy(
         cache_policy = mthreads_copy.normalize_cache_policy(cache_policy)
     elif cache_policy is not None:
         raise ValueError("copy cache_policy is not supported by this backend")
+    is_async = tl._unwrap_if_constexpr(is_async)
+    if not isinstance(is_async, builtins.bool):
+        raise ValueError(f"copy is_async must be a compile-time bool, got {type(is_async).__name__}")
 
     def normcopy(
         src: tl.tensor,
@@ -1258,14 +1650,31 @@ def copy(
         boundary_check = ()
         padding_option = ""
         cache_modifier = ""
-        eviction_policy = ""
         volatile = False
 
         try:
             if direction == CopyDirection.GM_TO_LOCAL:
-                if iluvatar_enabled:
-                    # Iluvatar's semantic.load carries an extra `stride` (SME) slot
-                    # right after `other`; TLE copy never uses the SME path.
+                if is_async:
+                    if not hasattr(_semantic.builder, "create_async_copy_global_to_local"):
+                        raise RuntimeError(
+                            "copy(is_async=True) requires a Triton build with explicit TLE async-copy support")
+                    mask_handle = ir.value() if mask is None else mask.handle
+                    other_handle = (ir.value() if mask is None else _semantic.broadcast_impl_shape(
+                        other.to(dst.dtype, _semantic=_semantic), list(src.type.shape)).handle)
+                    _semantic.builder.create_async_copy_global_to_local(
+                        dst.handle,
+                        src.handle,
+                        mask_handle,
+                        other_handle,
+                        _semantic._str_to_load_cache_modifier(cache_modifier),
+                        _semantic._str_to_eviction_policy(eviction_policy),
+                        volatile,
+                    )
+                elif iluvatar_enabled:
+                    # Iluvatar's semantic.load carries an extra stride slot
+                    # after other; ordinary TLE copies leave it unset. A copy
+                    # that declares the row stride goes through
+                    # tle.gpu.iluvatar.copy instead.
                     tt_load = _semantic.load(src, mask, other, None, boundary_check, padding_option, cache_modifier,
                                              eviction_policy, volatile)
                 else:
@@ -1273,17 +1682,18 @@ def copy(
                     load_extra_args = () if mthreads_enabled else (None, )
                     tt_load = _semantic.load(src, mask, other, boundary_check, padding_option, cache_modifier,
                                              eviction_policy, volatile, *load_extra_args)
-                local_ptrs = local_ptr(dst, _make_full_indices(dst, _semantic), _semantic=_semantic)
-                # Every local element is initialized. A false source mask is
-                # represented by the loaded other value rather than by suppressing
-                # the shared-memory store.
-                _semantic.store(local_ptrs, tt_load, None, boundary_check, cache_modifier, eviction_policy)
-                if hasattr(_semantic.builder, "mark_logical_pointer_copy"):
-                    # Preserve the requested copy extent independently of the
-                    # Python value type. TTIR checks it against the destination
-                    # domain after inlining and plans the actual storage tiles.
-                    _semantic.builder.mark_logical_pointer_copy(local_ptrs.handle,
-                                                                [int(tl._unwrap_if_constexpr(dim)) for dim in shape])
+                if not is_async:
+                    local_ptrs = local_ptr(dst, _make_full_indices(dst, _semantic), _semantic=_semantic)
+                    # Every local element is initialized. A false source mask is
+                    # represented by the loaded other value rather than by suppressing
+                    # the shared-memory store.
+                    _semantic.store(local_ptrs, tt_load, None, boundary_check, cache_modifier, eviction_policy)
+                    if hasattr(_semantic.builder, "mark_logical_pointer_copy"):
+                        # Preserve the requested copy extent independently of the
+                        # Python value type. TTIR checks it against the destination
+                        # domain after inlining and plans the actual storage tiles.
+                        _semantic.builder.mark_logical_pointer_copy(
+                            local_ptrs.handle, [int(tl._unwrap_if_constexpr(dim)) for dim in shape])
             else:
                 local_ptrs = local_ptr(src, _make_full_indices(src, _semantic), _semantic=_semantic)
                 load = tl.load(local_ptrs, _semantic=_semantic)
@@ -1360,6 +1770,8 @@ def copy(
             copy_shape_args = (shape, )
         assert len(offsets) == len(desc.shape), "Offsets and shape must have the same length"
         offsets = _semantic._convert_to_ir_values(offsets, require_i64=False)
+        copy_policy_args = ({} if not eviction_policy else
+                            {"eviction_policy": _semantic._str_to_eviction_policy(eviction_policy)})
         _semantic.builder.create_tma_copy(
             src.handle,
             dst.handle,
@@ -1367,6 +1779,7 @@ def copy(
             None if barrier_slot is None else barrier_slot.handle,
             expect_bytes,
             *copy_shape_args,
+            **copy_policy_args,
         )
         return
 
@@ -1403,6 +1816,53 @@ def copy(
 
     if cache_policy is not None and (is_normcopy or direction != CopyDirection.GM_TO_LOCAL):
         raise ValueError("copy cache_policy is only supported for descriptor-to-shared copies")
+    if is_async:
+        backend = getattr(getattr(_semantic.builder, "options", None), "backend_name", None)
+        if backend == "maca" and not tle_semantic.COMMON_IR_ENABLED:
+            raise ValueError("MetaX copy(is_async=True) requires CommonIR")
+        if mthreads_enabled:
+            raise ValueError("copy(is_async=True) is currently supported only by the NVIDIA, Iluvatar, "
+                             "and MetaX (with CommonIR enabled) TLE backends")
+        if not is_normcopy or direction != CopyDirection.GM_TO_LOCAL:
+            raise ValueError(
+                "copy(is_async=True) supports only a tl.tensor of global pointers copied to a shared-memory "
+                "tle.buffered_tensor")
+        if dst.type.storage is not tle.smem:
+            raise ValueError("copy(is_async=True) destination must use tle.gpu.smem storage")
+        if barrier is not None:
+            raise ValueError("copy(is_async=True) does not accept a TMA completion barrier")
+        if offsets is not None:
+            raise ValueError("copy(is_async=True) does not accept descriptor offsets")
+        if not src.type.is_block() or not src.type.element_ty.is_ptr():
+            raise ValueError("copy(is_async=True) source must be a tensor of global pointers")
+        pointer_type = src.type.element_ty
+        if pointer_type.address_space != 1:
+            raise ValueError(
+                f"copy(is_async=True) source pointer must use global address space 1, got {pointer_type.address_space}")
+        if pointer_type.element_ty != dst.dtype:
+            raise ValueError(f"copy(is_async=True) element type mismatch: source points to {pointer_type.element_ty}, "
+                             f"destination stores {dst.dtype}")
+
+        async_shape = tl._unwrap_if_constexpr(shape)
+        if isinstance(async_shape, tl.tuple):
+            async_shape = tuple(async_shape.values)
+        if not isinstance(async_shape, (tuple, list)):
+            raise ValueError("copy(is_async=True) shape must be a tuple/list of positive static integers")
+        async_shape = tuple(tl._unwrap_if_constexpr(dim) for dim in async_shape)
+        if any(isinstance(dim, builtins.bool) or not isinstance(dim, builtins.int) or dim <= 0 for dim in async_shape):
+            raise ValueError("copy(is_async=True) shape must contain only positive static integers")
+        src_shape = tuple(src.type.shape)
+        dst_shape = tuple(int(tl._unwrap_if_constexpr(dim)) for dim in dst.type.shape)
+        if async_shape != src_shape or async_shape != dst_shape:
+            raise ValueError("copy(is_async=True) requires shape to exactly match both operands: "
+                             f"shape={async_shape}, source={src_shape}, destination={dst_shape}")
+        if mask is not None:
+            mask = _semantic.to_tensor(mask)
+            if mask.dtype != tl.int1:
+                raise ValueError("copy mask must have boolean elements")
+            mask = _semantic.broadcast_impl_shape(mask, list(src_shape))
+    elif mask is not None and not is_normcopy:
+        raise ValueError("copy mask is only supported for standard pointer-tensor copies")
 
     if not isinstance(shape, (tuple, list)):
         # Try to handle Triton tuple-like objects
@@ -1422,9 +1882,24 @@ def copy(
         raise ValueError("copy other requires a mask: it is the fill value of the lanes the mask excludes")
 
     if tle_semantic.COMMON_IR_ENABLED:
-        if other is not None:
+        from triton._flagtree_backend import FLAGTREE_BACKEND
+
+        backend = getattr(getattr(_semantic.builder, "options", None), "backend_name", None)
+        if is_async:
+            if backend == "maca":
+                if other is not None or eviction_policy:
+                    raise ValueError("MetaX async copy supports zero fill and the default eviction policy only")
+                _semantic.builder.create_tile_copy(src.handle, dst.handle, False, is_async,
+                                                   mask=mask.handle if mask is not None else None)
+                return
+            if backend not in ("cuda", "corex"):
+                raise ValueError("GPU CommonIR copy does not support explicit async transport")
+        # Iluvatar's masked tile.copy supports only synchronous transfers.
+        supports_masked_copy = (backend == "cuda" or mthreads_enabled or FLAGTREE_BACKEND in ("enflame", "hcu", "metax")
+                                or (iluvatar_enabled and not is_async))
+        if other is not None and not supports_masked_copy:
             raise ValueError("GPU CommonIR copy does not yet support other")
-        if mask is not None:
+        if mask is not None and not supports_masked_copy:
             raise ValueError("GPU CommonIR copy does not yet support masks")
         descriptor = src if isinstance(
             src, tl.tensor_descriptor) else (dst if isinstance(dst, tl.tensor_descriptor) else None)
@@ -1433,6 +1908,12 @@ def copy(
             if descriptor is None or direction != CopyDirection.GM_TO_LOCAL:
                 raise ValueError("TMA copy barrier is only supported for global-to-shared TMA copy")
             barrier_slot = _tma_completion_barrier_slot(barrier, _semantic)
+        if mthreads_enabled:
+            if descriptor is None:
+                mthreads_copy.validate_normal_copy(src, dst, shape, direction)
+            else:
+                buffer = dst if src is descriptor else src
+                offsets = mthreads_copy.validate_descriptor_copy(descriptor, buffer, shape, offsets)
         if descriptor is not None:
             if offsets is None:
                 raise ValueError("TMA copy requires offsets")
@@ -1443,8 +1924,12 @@ def copy(
                     raise ValueError(f"Offsets must be tuple or list, but got {type(offsets)}")
             if len(offsets) != len(descriptor.shape):
                 raise ValueError("Offsets and descriptor shape must have the same rank")
-        elif tl._unwrap_if_constexpr(offsets) is not None:
-            raise ValueError("GPU CommonIR normal copy does not support offsets; offset the global pointers instead")
+        else:
+            if eviction_policy:
+                raise ValueError("GPU CommonIR copy does not support eviction policies")
+            if tl._unwrap_if_constexpr(offsets) is not None:
+                raise ValueError(
+                    "GPU CommonIR normal copy does not support offsets; offset the global pointers instead")
         return tle_semantic.copy(
             src,
             dst,
@@ -1452,7 +1937,12 @@ def copy(
             offsets if descriptor is not None else None,
             direction,
             _semantic,
+            mask=mask,
+            other=other,
+            is_async=is_async,
             completion_barrier=barrier_slot,
+            eviction_policy=eviction_policy,
+            cache_policy=cache_policy,
         )
     if is_normcopy:
         if barrier is not None:
@@ -1461,6 +1951,8 @@ def copy(
     if mask is not None:
         raise ValueError("copy mask is only supported for standard pointer-tensor copies")
     if mthreads_enabled:
+        if eviction_policy:
+            raise ValueError("TMA eviction policies are not supported by the mthreads backend")
         barrier_slot = None
         if barrier is not None:
             if direction != CopyDirection.GM_TO_LOCAL:
@@ -1470,6 +1962,56 @@ def copy(
                                      _semantic=_semantic)
     else:
         return tmacopy(src, dst, direction, shape, offsets, barrier, _semantic)
+
+
+@tl.builtin
+def to_tensor(
+    memref: tle.buffered_tensor,
+    writable: bool = True,
+    target_shape=None,
+    _semantic=None,
+) -> tl.tensor:
+    if not isinstance(memref, tle.buffered_tensor):
+        raise ValueError(f"memref must be tle.gpu.buffered_tensor, got {type(memref).__name__}")
+
+    target_shape = tl._unwrap_if_constexpr(target_shape)
+    shape = list(memref.shape if target_shape is None else target_shape)
+    writable = tl._unwrap_if_constexpr(writable)
+    return tle_semantic.to_tensor(memref, bool(writable), tl.block_type(memref.dtype, shape), _semantic)
+
+
+@tl.builtin
+def store_tensor(tensor_value: tl.tensor, dst: tle.buffered_tensor, _semantic=None) -> None:
+    if not isinstance(dst, tle.buffered_tensor):
+        raise ValueError(f"dst must be tle.gpu.buffered_tensor, got {type(dst).__name__}")
+    tle_semantic.store_tensor(tensor_value, dst, _semantic)
+
+
+@tl.builtin
+def async_commit_group(_semantic=None) -> None:
+    """Commit all transport-level asynchronous copies issued since the previous commit."""
+    if not hasattr(_semantic.builder, "create_async_commit_group"):
+        raise RuntimeError("async_commit_group requires a Triton build with explicit TLE async-copy support")
+    _semantic.builder.create_async_commit_group()
+
+
+@tl.builtin
+def async_wait_group(max_pending: int = 0, _semantic=None) -> None:
+    """Wait until at most ``max_pending`` committed asynchronous-copy groups remain.
+
+    The explicit group bound belongs to the caller's transport schedule and
+    is preserved during automatic pipeline token inference. Required data
+    dependencies may still introduce additional waits.
+    """
+    max_pending = tl._unwrap_if_constexpr(max_pending)
+    if isinstance(max_pending, builtins.bool) or not isinstance(max_pending, builtins.int):
+        raise ValueError(f"async_wait_group max_pending must be a compile-time integer in [0, 7], "
+                         f"got {type(max_pending).__name__}")
+    if max_pending < 0 or max_pending > 7:
+        raise ValueError(f"async_wait_group max_pending must be in [0, 7], got {max_pending}")
+    if not hasattr(_semantic.builder, "create_async_wait_group"):
+        raise RuntimeError("async_wait_group requires a Triton build with explicit TLE async-copy support")
+    _semantic.builder.create_async_wait_group(max_pending)
 
 
 def _expand_index_to_shape(index: tl.tensor, shape: Sequence[int], axis: int,
@@ -1496,6 +2038,7 @@ def _make_full_indices(buffer: tle.buffered_tensor, _semantic: TLESemantic | Non
 def local_ptr(
     buffer: tle.buffered_tensor,
     indices: Optional[Sequence] = None,
+    shape: Optional[Sequence[int]] = None,
     _semantic: TLESemantic | None = None,
     _generator=None,
 ) -> tl.tensor:
@@ -1508,6 +2051,9 @@ def local_ptr(
             length must equal ``rank(buffer)`` and every tensor must have the
             same shape. If ``None``, emit a full-view pointer tensor over
             ``buffer`` shape (or scalar pointer for rank-0 buffer).
+        shape: Optional explicit result tensor shape. Indices are broadcast to
+            this shape; their values are not reshaped. With ``indices=None``,
+            it must match the full buffer shape.
         _semantic: Semantic analyzer (internal use).
         _generator: Triton code generator (internal use).
 
@@ -1526,6 +2072,17 @@ def local_ptr(
     remote_buffer_marker = remote_shard_id is not None
 
     buffer_shape = tuple(int(tl._unwrap_if_constexpr(dim)) for dim in buffer.type.shape)
+    requested_shape = tl._unwrap_if_constexpr(shape)
+    if requested_shape is not None:
+        if isinstance(requested_shape, tl.tuple):
+            requested_shape = tuple(requested_shape.values)
+        elif isinstance(requested_shape, (tuple, list)):
+            requested_shape = tuple(requested_shape)
+        else:
+            raise ValueError("local_ptr shape must be a tuple/list of compile-time integers or None")
+        requested_shape = tuple(int(tl._unwrap_if_constexpr(dim)) for dim in requested_shape)
+        if any(dim <= 0 for dim in requested_shape):
+            raise ValueError("local_ptr shape dimensions must be positive")
     indices = tl._unwrap_if_constexpr(indices)
     no_indices = indices is None
     if no_indices:
@@ -1547,6 +2104,12 @@ def local_ptr(
             idx_tensor = idx if isinstance(idx, tensor) else _semantic.to_tensor(idx)
             if not idx_tensor.dtype.is_int():
                 raise ValueError("local_ptr indices must use integer dtypes")
+            if requested_shape is not None:
+                idx_tensor = tl.broadcast_to(idx_tensor, *requested_shape, _semantic=_semantic)
+                idx_tensors.append(idx_tensor)
+                scalar_index_flags.append(False)
+                view_shape = requested_shape
+                continue
             is_scalar_index = not idx_tensor.type.is_block()
             scalar_index_flags.append(is_scalar_index)
             if is_scalar_index:
@@ -1570,6 +2133,9 @@ def local_ptr(
         all_scalar_indices = len(buffer_shape) == 0
         if not all_scalar_indices:
             view_shape = buffer_shape
+        if requested_shape is not None and tuple(view_shape or ()) != requested_shape:
+            raise ValueError(
+                f"local_ptr explicit shape {requested_shape} does not match full buffer shape {view_shape}")
 
     try:
         from .semantic import TLESemantic
@@ -1596,8 +2162,20 @@ def local_ptr(
     else:
         result_ty = tl.block_type(ptr_dtype, list(view_shape))
         result_ir = result_ty.to_ir(_semantic.builder)
+    options = getattr(_semantic.builder, "options", None)
+    backend = getattr(options, "backend_name", None)
     if tle_semantic.COMMON_IR_ENABLED and remote_buffer_marker:
-        raise ValueError("GPU CommonIR local_ptr does not yet support remote buffers")
+        # Cluster shared memory is available on CUDA targets starting at SM90.
+        arch = getattr(options, "arch", None)
+        # CUDA exposes cluster shared memory from SM90 on. The Enflame GCU
+        # backend has its own remote-pointer lowering (tle.remote_pointers ->
+        # GCU distributed shared memory), so it may use this path as well.
+        cuda_ok = (backend == "cuda" and isinstance(arch, str) and arch.startswith("sm") and arch[2:].isdigit()
+                   and int(arch[2:]) >= 90)
+        # Iluvatar (corex) has no CTA cluster; its intra-node remote goes through
+        # flagcx device space and reuses the _remote_pointer lowering below.
+        if not (cuda_ok or backend == "gcu" or backend == "corex"):
+            raise ValueError("GPU CommonIR local_ptr does not yet support remote buffers")
     local_ptr_op = tle_semantic.local_ptr(result_ir, buffer, idx_tensors, _semantic)
 
     result_tensor = tl.tensor(local_ptr_op.get_result(0), result_ty)
@@ -1608,9 +2186,12 @@ def local_ptr(
         # to both block and scalar pointer views so remote/local_ptr semantics
         # stay aligned with local shared-memory local_ptr.
         from triton.experimental.tle.language import distributed as _tle_distributed
+        # Iluvatar's intra-node remote is flagcx device space, not CTA cluster.
+        remote_space = "device" if backend == "corex" else "cluster"
         result_tensor = _tle_distributed._remote_pointer(
             result_tensor,
             remote_shard_id,
+            space=remote_space,
             scope=remote_scope,
             _semantic=_semantic,
         )

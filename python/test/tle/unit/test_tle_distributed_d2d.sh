@@ -4,9 +4,20 @@ rm -rf ~/.triton/cache
 
 export FLAGCX_IB_HCA=mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_6,mlx5_7,mlx5_8,mlx5_9
 export FLAGCX_USE_HETERO_COMM=1
+# Optional: set FLAGCX_PATH to a FlagCX build/install prefix before running.
+if [ -n "${FLAGCX_PATH:-}" ]; then
+    export LD_LIBRARY_PATH="${FLAGCX_PATH}/lib:${LD_LIBRARY_PATH:-}"
+fi
 export FLAGCX_MEM_ENABLE=1
-export FLAGCX_VMM_ENABLE=0
-export FLAGCX_P2P_DISABLE=1
+export FLAGCX_VMM_ENABLE="${FLAGCX_VMM_ENABLE:-0}"
+# MUSA ASYMMETRIC/IPC windows need P2P; other backends keep historical default.
+if [ -z "${FLAGCX_P2P_DISABLE+x}" ]; then
+    if [ "${FLAGTREE_BACKEND:-}" = "mthreads" ]; then
+        export FLAGCX_P2P_DISABLE=0
+    else
+        export FLAGCX_P2P_DISABLE=1
+    fi
+fi
 
 port=8333
 # Check whether port is occupied

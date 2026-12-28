@@ -137,10 +137,18 @@ struct CanonicalizeMaskedLoadPattern : public OpRewritePattern<LoadOp> {
 
     if (splatMask.getSplatValue<IntegerAttr>().getValue() == true) {
       // mask = splat(1)
+#ifdef __TLE__
+      // Keep the result and memory layout constraints on the load.
+      rewriter.modifyOpInPlace(loadOp, [&] {
+        loadOp.getMaskMutable().clear();
+        loadOp.getOtherMutable().clear();
+      });
+#else
       rewriter.replaceOpWithNewOp<LoadOp>(
           loadOp, loadOp.getType(), loadOp.getPtr(), Value(), Value(),
           loadOp.getBoundaryCheckAttr(), loadOp.getPaddingAttr(),
           loadOp.getCache(), loadOp.getEvict(), loadOp.getIsVolatile());
+#endif
     } else {
       // mask = splat(0)
 
@@ -149,6 +157,11 @@ struct CanonicalizeMaskedLoadPattern : public OpRewritePattern<LoadOp> {
       auto otherVal = loadOp.getOther();
       if (!otherVal)
         return failure();
+#ifdef __TLE__
+      // TritonGPU folds this case with a layout constraint on the replacement.
+      if (loadOp->hasAttr("tle.explicit_encoding.0"))
+        return failure();
+#endif
       rewriter.replaceOp(loadOp, otherVal);
     }
     return success();

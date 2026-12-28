@@ -1,4 +1,6 @@
 TLE_SUPPORTED_PRIMITIVES = [
+    ## TLE-Lite
+    "range",
     "load",
     "extract_tile",
     "insert_tile",
@@ -11,16 +13,32 @@ TLE_SUPPORTED_PRIMITIVES = [
     "pipe.writer.acquire",
     "pipe.writer.commit",
     "pipe.writer.close",
+
+    ## TLE distributed (FlagCX)
+    "device_mesh",
+    "distributed_barrier",
+    "sharding",
+    "shard_id",
+    "n_pes",
+    "remote",
+    "signal",
+    "signal_wait",
+
+    ## TLE-Struct GPU
+    "gpu.buffered_tensor.slot",
+    "gpu.buffered_tensor.subslice",
     "gpu.alloc",
     "gpu.copy",
+    "gpu.to_tensor",
+    "gpu.store_tensor",
     "gpu.local_ptr",
     "gpu.memory_space",
     "gpu.set_layout",
     "gpu.warp_specialize",
     "gpu.alloc_barrier",
     "gpu.alloc_barriers",
-    "gpu.barrier_arrive",
     "gpu.barrier_wait",
+    "gpu.barrier_arrive",
     "gpu.wgmma",
     "gpu.wgmma_wait",
 ]

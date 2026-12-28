@@ -29,6 +29,7 @@
 #include <numeric>
 #include <utility>
 
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/UB/IR/UBOps.h"
 #include "mlir/IR/DialectImplementation.h"
 #include "mlir/IR/OpImplementation.h"
@@ -3959,10 +3960,11 @@ LogicalResult TritonGPUDialect::verifyOperationAttribute(Operation *op,
     return op->emitOpError("has unexpected attribute ")
            << attr.getName() << " which is expected only on `module` ops";
   }
-  if (attr.getName() == AttrNumWarpsName && !isa<ModuleOp, FuncOp>(op)) {
+  if (attr.getName() == AttrNumWarpsName &&
+      !isa<ModuleOp, FunctionOpInterface>(op)) {
     return op->emitOpError("has unexpected attribute ")
            << attr.getName()
-           << " which is expected only on `module` or `tt.func` ops";
+           << " which is expected only on `module` or function-like ops";
   }
 
   // Verify that all ops in a tt.warp_specialize op have partition ids
@@ -4110,8 +4112,15 @@ int TritonGPUDialect::getThreadsPerWarp(ModuleOp module) {
 }
 
 std::optional<int> triton::gpu::maybeLookupNumWarps(Operation *op) {
-  if (isa<ModuleOp, FuncOp>(op)) {
+  if (isa<ModuleOp, FunctionOpInterface>(op)) {
     if (auto attr = op->getAttrOfType<IntegerAttr>(AttrNumWarpsName))
+      return attr.getInt();
+    // The GPU to LLVM conversion records the warp count an outlined device
+    // function was compiled for as ws_num_warps next to the TritonGPU
+    // attribute it copies over. Queries from inside such a function, e.g. the
+    // thread-index mask built by getThreadId, must use that count instead of
+    // the module's default warp group, which is what walking up would find.
+    if (auto attr = op->getAttrOfType<IntegerAttr>("ws_num_warps"))
       return attr.getInt();
   } else if (auto partitions =
                  dyn_cast<WarpSpecializePartitionsOp>(op->getParentOp())) {

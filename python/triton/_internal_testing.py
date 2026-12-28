@@ -102,6 +102,11 @@ def is_ivcore11():
     return target is not None and target.backend == "corex" and target.arch == 71
 
 
+def is_ivcore30():
+    target = get_current_target()
+    return target is not None and target.backend == "cuda" and target.arch == 81
+
+
 def is_hip():
     target = get_current_target()
     return False if target is None else target.backend == "hip"
@@ -285,7 +290,14 @@ requires_tma = pytest.mark.skipif(not supports_tma(), reason=tma_skip_msg())
 
 
 def default_alloc_fn(size: int, align: int, _):
-    return torch.empty(size, dtype=torch.int8, device="cuda")
+    # Prefer a zeroed buffer: grid/grid_axis barrier counters assume a clean start.
+    # On pure MUSA builds, device="cuda" raises NotImplementedError (no CUDA backend).
+    device = "cuda"
+    if not torch.cuda.is_available():
+        musa = getattr(torch, "musa", None)
+        if musa is not None and musa.is_available():
+            device = "musa"
+    return torch.zeros(size, dtype=torch.int8, device=device)
 
 
 def unwrap_tensor(t: Union[torch.Tensor, triton.runtime.jit.TensorWrapper]) -> torch.Tensor:

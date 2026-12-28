@@ -13,7 +13,7 @@ from triton.backends.driver import GPUDriver
 from triton.runtime._distributed import DistributedRtContext
 
 dirname = os.path.dirname(os.path.realpath(__file__))
-include_dirs = [os.path.join(dirname, "include"), os.path.join(knobs.iluvatar.libcuda_path, "include")]
+include_dirs = [os.path.join(knobs.iluvatar.libcuda_path, "include")]
 libdevice_dir = os.path.join(dirname, "lib")
 libraries = ['libcuda.so.1']
 # PyCUtensorMap = None

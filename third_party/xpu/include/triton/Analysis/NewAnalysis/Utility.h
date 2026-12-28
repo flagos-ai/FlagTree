@@ -5,6 +5,7 @@
 #include "triton/Dialect/Triton/IR/Utility.h"
 
 #include "triton/Dialect/TritonXPU/IR/Dialect.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Support/Casting.h"
 #include <unordered_set>
 #include <vector>
@@ -60,18 +61,19 @@ template <> struct is_xpu_memory_op<triton::xpu::SM2GMMaskOp> {
   arith::AddFOp, arith::MulFOp, arith::MaxNumFOp, arith::MinNumFOp,            \
       arith::OrIOp, arith::XOrIOp, arith::AndIOp
 
-#define COMBINE_OP COMBINE_BINARY_OP, arith::CmpFOp
-
-// Combine-region ops admitted for TLE kernels only.
-// `reduceCombineIsVectorizable` gates them on the reduce's module actually
-// containing TLE ops, so the generic path keeps the historical list above
-// byte-for-byte. The retype Case in Vectorize.cpp and the `emitCombineOp` arms
-// in ReduceOpToLLVM.cpp list them unconditionally: those run only on reduces
-// the predicate already admitted.
-#define COMBINE_OP_TLE_EXT                                                     \
-  arith::CmpIOp, arith::AddIOp, arith::SubIOp, arith::MulIOp, arith::MaxSIOp,  \
-      arith::MinSIOp, arith::MaxUIOp, arith::MinUIOp, arith::MaximumFOp,       \
-      arith::MinimumFOp, arith::DivSIOp, arith::DivUIOp
+// The full combine-region op set for reduce/scan vectorization. The integer ops
+// (cmpi, int arithmetic, signed/unsigned int max/min, int div) and the
+// NaN-propagating float max/min were once gated to TLE kernels only; that gate
+// is lifted (KTC-148) -- they are admitted for every kernel. The retype Cases
+// in Vectorize.cpp and the emitCombineOp arms in ReduceOpToLLVM.cpp already
+// list them, and the select element-type gate in VectorizabilityAnalysis
+// matches what VSelectOpConversion lowers (F16/F32/i32; i8/i16 have no vector
+// select).
+#define COMBINE_OP                                                             \
+  COMBINE_BINARY_OP, arith::CmpFOp, arith::CmpIOp, arith::AddIOp,              \
+      arith::SubIOp, arith::MulIOp, arith::MaxSIOp, arith::MinSIOp,            \
+      arith::MaxUIOp, arith::MinUIOp, arith::MaximumFOp, arith::MinimumFOp,    \
+      arith::DivSIOp, arith::DivUIOp
 
 enum class OffsetState {
   Unknown = -1,
@@ -135,11 +137,14 @@ bool inOpChain(llvm::SetVector<Operation *> &opChain, Operation *op);
 
 void getOpChainBwd(llvm::SetVector<Operation *> &opChain, Operation *op);
 void getOpChainFwd(llvm::SetVector<Operation *> &opChain, Operation *op);
-void getOpTreeBwd(llvm::SetVector<Operation *> &opTree,
-                  llvm::SetVector<Operation *> &visitedOps, Operation *op);
-void getOpTreeBwd(llvm::SetVector<Operation *> &opTree,
-                  llvm::SetVector<Operation *> &visitedOps, Operation *op,
-                  Block *block);
+void getOpTreeBwd(
+    llvm::SetVector<Operation *> &opTree,
+    llvm::SetVector<Operation *> &visitedOps, Operation *op,
+    const llvm::SmallPtrSetImpl<mlir::Value> *stopValues = nullptr);
+void getOpTreeBwd(
+    llvm::SetVector<Operation *> &opTree,
+    llvm::SetVector<Operation *> &visitedOps, Operation *op, Block *block,
+    const llvm::SmallPtrSetImpl<mlir::Value> *stopValues = nullptr);
 void checkDefUseShapeMatch(ModuleOp &m, MLIRContext *context);
 
 llvm::SmallVector<Operation *>
@@ -155,7 +160,7 @@ void getOpLine(ModuleOp &m, DenseMap<mlir::Operation *, unsigned> &op2Line);
 
 int64_t getTensorSize(Type type);
 
-template <typename opType>
+template <typename... opTypes>
 Operation *findUserOpImpl(Operation *op,
                           llvm::SetVector<Operation *> &visitedOps) {
   if (!op || op->use_empty() || visitedOps.contains(op))
@@ -163,12 +168,12 @@ Operation *findUserOpImpl(Operation *op,
 
   visitedOps.insert(op);
 
-  if (isa<opType>(op)) {
+  if (isa<opTypes...>(op)) {
     return op;
   }
 
   for (Operation *user : op->getUsers()) {
-    Operation *userOp = findUserOpImpl<opType>(user, visitedOps);
+    Operation *userOp = findUserOpImpl<opTypes...>(user, visitedOps);
     if (userOp) {
       return userOp;
     }
@@ -177,9 +182,9 @@ Operation *findUserOpImpl(Operation *op,
   return nullptr;
 }
 
-template <typename opType> Operation *findUserOp(Operation *op) {
+template <typename... opTypes> Operation *findUserOp(Operation *op) {
   llvm::SetVector<Operation *> visitedOps;
-  return findUserOpImpl<opType>(op, visitedOps);
+  return findUserOpImpl<opTypes...>(op, visitedOps);
 }
 
 template <typename opType>
@@ -215,21 +220,35 @@ std::vector<Operation *> findAllTypeUserOps(Operation *startOp) {
   return found;
 }
 
-template <typename opType> opType findDefOpBwd(const Value &val) {
+template <typename opType>
+opType findDefOpBwdImpl(const Value &val,
+                        llvm::SmallPtrSetImpl<Operation *> &visited) {
   if (!val || !val.getDefiningOp()) {
     return nullptr;
   }
-  auto op = val.getDefiningOp();
-  if (op && isa<opType>(op)) {
+  Operation *op = val.getDefiningOp();
+  // Without memoisation the walk enumerates every path through the def DAG.
+  // Shared subexpressions (e.g. the inlined fp64 pow/sin/cos chains) make that
+  // exponential: one vander kernel spent 85 s here.  A visited node whose
+  // subtree was already explored cannot contain a match, so skipping it keeps
+  // the same first-match result.
+  if (!visited.insert(op).second) {
+    return nullptr;
+  }
+  if (isa<opType>(op)) {
     return cast<opType>(op);
   }
   for (auto operand : op->getOperands()) {
-    op = findDefOpBwd<opType>(operand);
-    if (op) {
-      return cast<opType>(op);
+    if (auto found = findDefOpBwdImpl<opType>(operand, visited)) {
+      return found;
     }
   }
   return nullptr;
+}
+
+template <typename opType> opType findDefOpBwd(const Value &val) {
+  llvm::SmallPtrSet<Operation *, 16> visited;
+  return findDefOpBwdImpl<opType>(val, visited);
 }
 
 } // namespace mlir

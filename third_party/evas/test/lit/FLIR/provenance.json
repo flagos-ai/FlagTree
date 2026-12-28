@@ -1,0 +1,51 @@
+{
+  "repository": "https://github.com/facebookincubator/triton-shared.git",
+  "revision": "fd026774901f2c499d8c5164b12f535a0473c3a9",
+  "tests": {
+    "unstructured-mask-disabled.mlir": {
+      "original_path": "test/Conversion/TritonToStructured/unstructured-mask-disabled.mlir",
+      "original_sha256": "1ec7d9320ab754cc3ba3bfd113154e043a025ac3328e2f705a2ac3fb1045f71c",
+      "known_failure": null
+    },
+    "branch-local-pointers.mlir": {
+      "original_path": "test/Conversion/TritonToUnstructured/branch-local-pointers.mlir",
+      "original_sha256": "a87a6b09611cc9150349f7da532a599d724e7b1f79309ed7c361a41b11e814d9",
+      "known_failure": null
+    },
+    "loop-in-if.mlir": {
+      "original_path": "test/Conversion/TritonToUnstructured/loop-in-if.mlir",
+      "original_sha256": "1d52455b666fd8bc5a24e6c1222659c4722a862d5c12d53feefa23e7de5603b7",
+      "known_failure": null
+    },
+    "pointer-shape-properties.mlir": {
+      "original_path": "test/Conversion/TritonToUnstructured/pointer-shape-properties.mlir",
+      "original_sha256": "f10a37fdc37aebd751ecf0ef5bdc470e763f38270716252056b89216fde75f6d",
+      "known_failure": null
+    },
+    "pointer-use-iteration.mlir": {
+      "original_path": "test/Conversion/TritonToUnstructured/pointer-use-iteration.mlir",
+      "original_sha256": "19ebe8625ed3260a2b0a348cbd02965eb3f6ec79196696f30ee60d6aa637d4dc",
+      "known_failure": "FLIR mutates the pointer use-list during traversal."
+    },
+    "gather.mlir": {
+      "original_path": "test/Conversion/TritonArithToLinalg/gather.mlir",
+      "original_sha256": "a7a8da3f13503501f7cf6d92f25ced41ab488f2a108d10248bd7266cc549d940",
+      "known_failure": "FLIR generic arithmetic conversion leaves tt.gather."
+    },
+    "gather-e2e.mlir": {
+      "original_path": "test/Conversion/TensorGatherToLinalg/gather-e2e.mlir",
+      "original_sha256": "c87e79688083a8f905676852e2705ba10ac69994d5b4f11e28e34fb57585019e",
+      "known_failure": "FLIR does not register tensor-gather-to-linalg."
+    },
+    "unstructured_mask_3d_kernel.mlir": {
+      "original_path": "test/Conversion/TritonToStructured/unstructured_mask_3d_kernel.mlir",
+      "original_sha256": "a49617a76127de8b6d5ccbe1094e656f7682fe35cfecf953a377b561194a7251",
+      "known_failure": "3D mask structural equivalence is not established."
+    },
+    "func.mlir": {
+      "original_path": "test/Transform/AddLLVMDebugInfo/func.mlir",
+      "original_sha256": "714d31bdbe2405d82b3e1989318a6cd5465b00163cd222bf2c65eaaf96190931",
+      "known_failure": "FLIR does not register add-llvm-debug-info."
+    }
+  }
+}

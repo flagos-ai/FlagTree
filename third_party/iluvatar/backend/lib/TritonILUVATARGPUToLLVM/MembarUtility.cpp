@@ -27,10 +27,24 @@ bool filterAsyncLocalLoadsDependencies(Operation *op1, Operation *op2) {
   return isLocalLoadSyncedViaAsyncWait(op1) ||
          isLocalLoadSyncedViaAsyncWait(op2);
 }
+
+// Two G2S transfers never need a barrier between them. Membar sees one buffer
+// id for the whole multi-buffered allocation, so the pipeliner's copies into
+// distinct slots read as a write-write conflict; they are disjoint in fact, and
+// even on the same bytes the engine's queue keeps a warp's transfers in order,
+// while every consumer waits on the queue before reading.
+bool filterAsyncCopyPairs(Operation *op1, Operation *op2) {
+  auto isSmeAsyncLoad = [](Operation *op) {
+    auto cp = dyn_cast<triton::gpu::AsyncCopyGlobalToLocalOp>(op);
+    return cp && cp.isIluvatarSmeAsyncCopy();
+  };
+  return isSmeAsyncLoad(op1) && isSmeAsyncLoad(op2);
+}
 } // namespace
 
 bool membarFilter(Operation *op1, Operation *op2) {
-  return filterAsyncLocalLoadsDependencies(op1, op2);
+  return filterAsyncLocalLoadsDependencies(op1, op2) ||
+         filterAsyncCopyPairs(op1, op2);
 }
 
 } // namespace mlir::triton::ILUVATAR

@@ -88,6 +88,7 @@ add_triton_library(IluvatarTleTransforms
   lib/Transforms/TleAddDistributedParams.cpp
   lib/Transforms/ConvertArgToMemDesc.cpp
   lib/Transforms/DSLRegionInline.cpp
+  lib/Transforms/TleDowngradeInvalidAsyncCopy.cpp
   lib/Transforms/TleEarlyAssignMemorySpace.cpp
   lib/Transforms/TleInsertLocalPointerBarriers.cpp
   lib/Transforms/TleLowerAsyncLoad.cpp
@@ -112,4 +113,5 @@ add_triton_library(IluvatarTleTransforms
   TritonGPUIR
   TritonGPUTransforms
   TritonAnalysis
+  TritonILUVATARGPUTransforms
 )

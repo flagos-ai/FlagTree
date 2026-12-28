@@ -61,10 +61,22 @@ void init_triton_passes_ttgpuir(py::module &&m) {
                      createTritonGPUOptimizeThreadLocality);
   ADD_PASS_OPTION_WRAPPER_1("add_hoist_tmem_alloc",
                             createTritonGPUHoistTMEMAlloc, bool);
-  ADD_PASS_OPTION_WRAPPER_1("add_assign_latencies",
-                            createTritonGPUAssignLatencies, int);
+  m.def(
+      "add_assign_latencies",
+      [](mlir::PassManager &pm, int num_stages) {
+        pm.addPass(createTritonGPUAssignLatencies({num_stages}));
+      },
+      py::arg("pm"), py::arg("num_stages"));
   ADD_PASS_WRAPPER_0("add_schedule_loops", createTritonGPUScheduleLoops);
-  ADD_PASS_OPTION_WRAPPER_2("add_pipeline", createTritonGPUPipeline, int, bool);
+  m.def(
+      "add_pipeline",
+      [](mlir::PassManager &pm, int num_stages, bool dump_intermediate_steps) {
+        pm.addPass(
+            createTritonGPUPipeline({num_stages, dump_intermediate_steps}));
+      },
+      py::arg("pm"), py::arg("num_stages"), py::arg("dump_intermediate_steps"));
+  // Iluvatar does not build AutomaticWarpSpecialization.cpp. ivcore11/20/30
+  // never take the capability >= 100 branch that would call this.
   // ADD_PASS_OPTION_WRAPPER_1("add_warp_specialize",
   //                           createTritonGPUAutomaticWarpSpecialization, int);
   ADD_PASS_WRAPPER_0("add_prefetch", createTritonGPUPrefetch);

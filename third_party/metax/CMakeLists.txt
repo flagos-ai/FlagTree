@@ -1,8 +1,17 @@
+# [metax+CommonIR] Strip the global __TLE__ define: MetaX's own lowering is
+# compiled against its fork's non-TLE headers.
+remove_definitions(-D__TLE__)
+list(REMOVE_ITEM LLVM_TABLEGEN_FLAGS -D__TLE__)
+
 # The shared Triton core targets are created by FlagTreeOptions.cmake. Keep
 # this backend CMake file focused on MetaX-only sources and plugins.
 target_sources(TritonTools PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/spec_cpp/lib/Tools/SwizzleDumpUtils.cpp
 )
+
+if(FLAGTREE_COMMON_IR_ENABLED)
+  add_subdirectory(commonir)
+endif()
 
 if(FLAGTREE_PLUGIN)
   set(PLUGIN_DIR "${Python3_SITELIB}/triton/_C")
@@ -40,5 +49,8 @@ endif()
 
 if(BUILD_MCTLE)
   add_dependencies(TritonAnalysis McTleTableGen)
+  # FlagPrism：generate MCTLE headers before compiling MetaX TritonGPUIR sources.
+  add_dependencies(TritonGPUIR McTleTableGen)
+  # FlagPrism end
   target_link_libraries(TritonToTritonGPU PUBLIC McTleIR)
 endif()

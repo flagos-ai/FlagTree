@@ -105,7 +105,9 @@ def Tle_LocalPointerResultType : AnyTypeOf<[TT_Tensor, TT_Ptr, TT_Int]>;
 def Tle_LocalPointerIndexType : AnyTypeOf<[TT_Tensor, TT_Int]>;
 def Tle_WGMMAAType : AnyTypeOf<[TT_FpIntTensor, TTG_MemDescType]>;
 
-def Tle_LocalPointersOp : Tle_Op<"local_pointers", [Pure]> {
+// Tensor indices and the pointer result share a register encoding. The source
+// MemDesc has an independent storage encoding (ignored by this tensor trait).
+def Tle_LocalPointersOp : Tle_Op<"local_pointers", [Pure, SameOperandsAndResultEncoding]> {
   let arguments = (ins TTG_MemDescType:$src,
       Variadic<Tle_LocalPointerIndexType>:$indices);
   let results = (outs Tle_LocalPointerResultType:$result);
@@ -175,12 +177,14 @@ def Tle_PipeCreateOp : Tle_Op<"pipe.create"> {
     OptionalAttr<ArrayAttr>:$readers,
     OptionalAttr<BoolAttr>:$one_shot
   );
-  let assemblyFormat = "$fields attr-dict `:` type($fields)";
+  let results = (outs I32:$identity);
+  let assemblyFormat = "($fields^)? attr-dict (`:` type($fields)^)?";
   let hasVerifier = 1;
 }
 
 def Tle_PipeWriterAcquireOp : Tle_Op<"pipe.writer_acquire"> {
   let arguments = (ins
+    I32:$identity,
     Variadic<TTG_MemDescType>:$fields,
     I32:$stage,
     I1:$phase,
@@ -189,12 +193,13 @@ def Tle_PipeWriterAcquireOp : Tle_Op<"pipe.writer_acquire"> {
     OptionalAttr<StrAttr>:$pipe_name,
     ArrayAttr:$field_names
   );
-  let assemblyFormat = "$fields `[` $stage `,` $phase `]` attr-dict `:` type($fields)";
+  let assemblyFormat = "$identity `,` $fields `[` $stage `,` $phase `]` attr-dict (`:` type($fields)^)?";
   let hasVerifier = 1;
 }
 
 def Tle_PipeWriterCommitOp : Tle_Op<"pipe.writer_commit"> {
   let arguments = (ins
+    I32:$identity,
     Variadic<TTG_MemDescType>:$fields,
     I32:$stage,
     I32Attr:$capacity,
@@ -202,12 +207,13 @@ def Tle_PipeWriterCommitOp : Tle_Op<"pipe.writer_commit"> {
     OptionalAttr<StrAttr>:$pipe_name,
     ArrayAttr:$field_names
   );
-  let assemblyFormat = "$fields `[` $stage `]` attr-dict `:` type($fields)";
+  let assemblyFormat = "$identity `,` $fields `[` $stage `]` attr-dict (`:` type($fields)^)?";
   let hasVerifier = 1;
 }
 
 def Tle_PipeWriterCloseOp : Tle_Op<"pipe.writer_close"> {
   let arguments = (ins
+    I32:$identity,
     Variadic<TTG_MemDescType>:$fields,
     I32:$stage,
     I1:$phase,
@@ -216,12 +222,13 @@ def Tle_PipeWriterCloseOp : Tle_Op<"pipe.writer_close"> {
     OptionalAttr<StrAttr>:$pipe_name,
     ArrayAttr:$field_names
   );
-  let assemblyFormat = "$fields `[` $stage `,` $phase `]` attr-dict `:` type($fields)";
+  let assemblyFormat = "$identity `,` $fields `[` $stage `,` $phase `]` attr-dict (`:` type($fields)^)?";
   let hasVerifier = 1;
 }
 
 def Tle_PipeReaderWaitOp : Tle_Op<"pipe.reader_wait"> {
   let arguments = (ins
+    I32:$identity,
     Variadic<TTG_MemDescType>:$fields,
     I32:$stage,
     I1:$phase,
@@ -232,7 +239,7 @@ def Tle_PipeReaderWaitOp : Tle_Op<"pipe.reader_wait"> {
     OptionalAttr<StrAttr>:$reader_name
   );
   let results = (outs I1:$is_closed);
-  let assemblyFormat = "$fields `[` $stage `,` $phase `]` attr-dict `:` type($fields)";
+  let assemblyFormat = "$identity `,` $fields `[` $stage `,` $phase `]` attr-dict (`:` type($fields)^)?";
   let hasVerifier = 1;
 }
 
@@ -240,6 +247,7 @@ def Tle_PipeReaderReleaseOp : Tle_Op<"pipe.reader_release", [
   DeclareOpInterfaceMethods<MemoryEffectsOpInterface>
 ]> {
   let arguments = (ins
+    I32:$identity,
     Variadic<TTG_MemDescType>:$fields,
     I32:$stage,
     I32Attr:$capacity,
@@ -248,7 +256,57 @@ def Tle_PipeReaderReleaseOp : Tle_Op<"pipe.reader_release", [
     ArrayAttr:$field_names,
     OptionalAttr<StrAttr>:$reader_name
   );
-  let assemblyFormat = "$fields `[` $stage `]` attr-dict `:` type($fields)";
+  let assemblyFormat = "$identity `,` $fields `[` $stage `]` attr-dict (`:` type($fields)^)?";
+  let hasVerifier = 1;
+}
+
+def Tle_PipeDrainOp : Tle_Op<"pipe.drain", [
+  DeclareOpInterfaceMethods<MemoryEffectsOpInterface>
+]> {
+  let summary = "rendezvous all pipe participants before whole-storage reuse";
+  let description = [{
+    `tle.pipe.drain` marks a one-shot lifecycle boundary for a whole pipe. The
+    op is emitted by the writer task after `pipe.writer_close` and by every
+    reader task after its final `pipe.reader_release`. Lowering verifies that
+    all required participants reach the drain exactly once, outside conditional
+    and loop regions of the task. It emits a dedicated mbarrier before the pipe
+    backing storage may be reused through aliases.
+  }];
+  let arguments = (ins
+    I32:$identity,
+    Variadic<TTG_MemDescType>:$fields,
+    I32Attr:$capacity,
+    StrAttr:$scope,
+    OptionalAttr<StrAttr>:$pipe_name,
+    ArrayAttr:$field_names
+  );
+  let assemblyFormat = "$identity `,` $fields attr-dict (`:` type($fields)^)?";
+  let hasVerifier = 1;
+}
+
+def Tle_PipeCallBeginOp : Tle_Op<"pipe.call_begin"> {
+  let summary = "mark the beginning of a temporarily inlined pipe helper call";
+  let arguments = (ins
+    Variadic<AnyType>:$arguments,
+    StrAttr:$callee,
+    I64Attr:$call_id
+  );
+  let results = (outs Variadic<AnyType>:$aliases);
+  let assemblyFormat = "$arguments attr-dict `:` functional-type($arguments, $aliases)";
+  let hasVerifier = 1;
+}
+
+def Tle_PipeCallEndOp : Tle_Op<"pipe.call_end"> {
+  let summary = "mark the end of a temporarily inlined pipe helper call";
+  let arguments = (ins StrAttr:$callee, I64Attr:$call_id);
+  let assemblyFormat = "attr-dict";
+}
+
+def Tle_PipeCallReturnOp : Tle_Op<"pipe.call_return"> {
+  let summary = "preserve the result ABI of a temporarily inlined pipe call";
+  let arguments = (ins Variadic<AnyType>:$values, I64Attr:$call_id);
+  let results = (outs Variadic<AnyType>:$aliases);
+  let assemblyFormat = "$values attr-dict `:` functional-type($values, $aliases)";
   let hasVerifier = 1;
 }
 
@@ -357,6 +415,13 @@ def Tle_WGMMAWaitOp : Tle_Op<"wgmma_wait", [
 
 def Tle_BarrierAllocOp : Tle_Op<"barrier.alloc"> {
   let summary = "create a typed TLE GPU barrier array";
+  let description = [{
+    The allocation owns its mbarrier objects for the defining structured region.
+    The lowering publishes initialization and invalidates owned objects before
+    leaving that region. The descriptor must not escape the region; allocate in
+    an enclosing region or caller when later users need a longer lifetime.
+    A barrier passed to another function is borrowed by that function.
+  }];
   let arguments = (ins
     I32Attr:$num_barriers,
     I32Attr:$arrive_count,
@@ -423,7 +488,8 @@ def Tle_DistributedBarrierOp : Tle_Op<"distributed_barrier",
     OptionalAttr<I32Attr>:$group_rank,
     OptionalAttr<DenseI32ArrayAttr>:$group_shape,
     OptionalAttr<DenseI32ArrayAttr>:$group_axes,
-    OptionalAttr<DenseI32ArrayAttr>:$group_mask
+    OptionalAttr<DenseI32ArrayAttr>:$group_mask,
+    OptionalAttr<DenseI32ArrayAttr>:$group_domain_shape
   );
   let hasVerifier = 1;
 }
@@ -439,11 +505,16 @@ def Tle_RemotePointersOp : Tle_Op<"remote_pointers", [
     StrAttr:$space,
     Optional<TT_IntLike>:$offset,
     OptionalAttr<I32Attr>:$context_id,
-    OptionalAttr<Tle_FlagCXCoopKindAttr>:$coop_kind
+    OptionalAttr<Tle_FlagCXCoopKindAttr>:$coop_kind,
+    UnitAttr:$transfer,
+    OptionalAttr<Tle_MemoryOrderAttr>:$order
   );
 
   let results = (outs Tle_LocalPointerResultType:$result);
   let hasVerifier = 1;
+  let extraClassDeclaration = [{
+    bool isTransferMarker() { return getSpace() == "node" || getTransfer(); }
+  }];
 }
 
 def Tle_GetNumPesOp : Tle_Op<"get_num_pes"> {
@@ -455,17 +526,20 @@ def Tle_GetNumPesOp : Tle_Op<"get_num_pes"> {
   let hasVerifier = 1;
 }
 
-class Tle_NodeTransferOp<string mnemonic> : Tle_Op<mnemonic, [
+class Tle_RemoteTransferOp<string mnemonic> : Tle_Op<mnemonic, [
     MemoryEffects<[MemRead, MemWrite]>
 ]> {
-  let summary = "execute a fused inter-node memory transfer";
+  let summary = "execute a fused FlagCX memory transfer";
   let description = [{
-    Represents an explicit inter-node transfer after a node-space
-    tle.remote_pointers marker and its load/store users have been fused.
+    Represents a transfer after a tle.remote_pointers marker and its
+    load/store users have been fused. team_kind selects the rank domain.
+    INTRA interprets peer as a node-local rank. WORLD interprets peer as
+    a global rank and is the default.
     Offsets and nelems are expressed in elements; elem_bytes is applied during
     lowering to form byte offsets and the byte count passed to FlagCX. Nelems
     must be greater than zero. context_id must be an i32 attribute in
-    [0, INT32_MAX] selecting an existing network context.
+    [0, INT32_MAX] selecting a context when FlagCX uses the network path.
+    order selects the FlagCX memory order and defaults to relaxed.
   }];
 
   let arguments = (ins
@@ -478,18 +552,20 @@ class Tle_NodeTransferOp<string mnemonic> : Tle_Op<mnemonic, [
     I64:$nelems,
     I32Attr:$context_id,
     I64Attr:$elem_bytes,
-    Tle_FlagCXCoopKindAttr:$coop_kind
+    Tle_FlagCXCoopKindAttr:$coop_kind,
+    DefaultValuedAttr<Tle_FlagCXTeamKindAttr, "::mlir::triton::tle::FlagCXTeamKind::WORLD">:$team_kind,
+    DefaultValuedAttr<Tle_MemoryOrderAttr, "::mlir::triton::tle::MemoryOrder::RELAXED">:$order
   );
 
   let hasVerifier = 1;
 }
 
-def Tle_NodePutOp : Tle_NodeTransferOp<"node_put"> {
-  let summary = "put data from local registered memory to a remote node";
+def Tle_RemotePutOp : Tle_RemoteTransferOp<"remote_put"> {
+  let summary = "put data from local registered memory to a peer";
 }
 
-def Tle_NodeGetOp : Tle_NodeTransferOp<"node_get"> {
-  let summary = "get data from a remote node into local registered memory";
+def Tle_RemoteGetOp : Tle_RemoteTransferOp<"remote_get"> {
+  let summary = "get data from a peer into local registered memory";
 }
 
 def Tle_GetDeviceIdOp : Tle_Op<"get_device_id"> {

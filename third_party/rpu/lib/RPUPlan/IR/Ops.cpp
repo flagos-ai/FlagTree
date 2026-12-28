@@ -1,6 +1,8 @@
+#include "../../RPUTransforms/RPUProfileMatcher.h"
 #include "RPUPlan/IR/Dialect.h"
 
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/BuiltinTypes.h"
 #include "llvm/ADT/StringSwitch.h"
 
 using namespace mlir;
@@ -12,6 +14,7 @@ bool isSupportedPattern(StringRef pattern) {
   return llvm::StringSwitch<bool>(pattern)
       .Case("add", true)
       .Case("gemm", true)
+      .Case("flashattention", true)
       .Case("softmax", true)
       .Case("convkxk", true)
       .Case("resnet_block", true)
@@ -66,6 +69,14 @@ LogicalResult verifyRequiredShapes(KernelOp op, StringRef pattern,
       return failure();
     return success();
   }
+  if (pattern == "flashattention") {
+    for (StringRef name : {"batch", "q_heads", "kv_heads", "seq_q", "seq_k",
+                           "head_dim", "q_block", "k_block", "qk_loop",
+                           "pv_loop", "grid_q", "grid_kv", "cores", "warps"})
+      if (failed(requirePositiveShape(op, shape, name)))
+        return failure();
+    return success();
+  }
   if (pattern == "softmax")
     return requirePositiveShape(op, shape, "n");
   if (pattern == "convkxk") {
@@ -95,6 +106,12 @@ LogicalResult verifyRequiredArgs(KernelOp op, StringRef pattern,
                                  DictionaryAttr args, int64_t paramCount) {
   if (pattern == "add" || pattern == "gemm") {
     for (StringRef name : {"out", "lhs", "rhs"})
+      if (failed(requireArg(op, args, name, paramCount)))
+        return failure();
+    return success();
+  }
+  if (pattern == "flashattention") {
+    for (StringRef name : {"q", "k", "v", "out"})
       if (failed(requireArg(op, args, name, paramCount)))
         return failure();
     return success();
@@ -170,6 +187,88 @@ LogicalResult KernelOp::verify() {
   if (!params)
     return emitOpError("requires signature.params array");
 
+  if (module->hasAttr("rpu.pl_m") || getShape().get("pl") ||
+      (source.getNumArguments() && source.getArgAttr(0, "tt.rpu.pl_profile"))) {
+    auto c = mlir::rpu::pl_detail::recognize(source);
+    if (pattern != "gemm" || !c ||
+        params.size() != size_t(c->fullKAccumulation ? (c->bias ? 4 : 3) : 5))
+      return emitOpError(
+          "packed ParallelLinear requires its FP16 source graph");
+    auto check = [](DictionaryAttr attrs, StringRef key, int64_t value) {
+      auto field = getIntegerField(attrs, key);
+      return field && field.getInt() == value;
+    };
+    for (auto [key, value] :
+         std::initializer_list<std::pair<StringRef, int64_t>>{
+             {"pl", 1},
+             {"m", c->m},
+             {"n", c->localN()},
+             {"k", c->localK()},
+             {"global_n", c->n},
+             {"global_k", c->k},
+             {"cores", c->cores},
+             {"tile_m", c->tileM},
+             {"tile_n", c->tileN},
+             {"row", c->row},
+             {"bias", c->bias},
+             {"full_k_accumulation", c->fullKAccumulation},
+             {"grid_x", c->gridX},
+             {"grid_y", c->gridY}})
+      if (!check(getShape(), key, value))
+        return emitOpError("ParallelLinear shape disagrees with its source: ")
+               << key;
+    for (auto [key, value] :
+         std::initializer_list<std::pair<StringRef, int64_t>>{
+             {"lhs", c->fullKAccumulation ? 1 : 0},
+             {"rhs", c->fullKAccumulation ? 2 : 1},
+             {"out", c->fullKAccumulation ? 0 : 4}})
+      if (!check(getArgs(), key, value))
+        return emitOpError("invalid ParallelLinear argument index: ") << key;
+    for (auto [key, value] :
+         std::initializer_list<std::pair<StringRef, int64_t>>{
+             {"lhs", c->fullKAccumulation ? 1 : 0},
+             {"rhs", c->fullKAccumulation ? 2 : 1},
+             {"out", c->fullKAccumulation ? 0 : 4},
+             {"m", c->m},
+             {"n", c->localN()},
+             {"k", c->localK()}})
+      if (!check(getEmission(), key, value))
+        return emitOpError("invalid ParallelLinear emission field: ") << key;
+    if ((!c->fullKAccumulation &&
+         (!check(getArgs(), "scale", 2) || !check(getArgs(), "bias", 3))) ||
+        (c->fullKAccumulation && c->bias && !check(getArgs(), "bias", 3)))
+      return emitOpError("invalid ParallelLinear optional ABI argument");
+    auto flag = [](DictionaryAttr attrs, StringRef key) {
+      auto field =
+          attrs ? dyn_cast_or_null<BoolAttr>(attrs.get(key)) : BoolAttr{};
+      return field && field.getValue();
+    };
+    if (!flag(getEmission(), "pl") ||
+        getStringField(getEmission(), "kind") !=
+            StringAttr::get(getContext(), "gemm") ||
+        !flag(getMask(), "masked") || !flag(getMask(), "tile_padding") ||
+        !check(getLayout(), "pack", 16))
+      return emitOpError("invalid ParallelLinear packing, emission or mask");
+    for (auto [key, value] :
+         std::initializer_list<std::pair<StringRef, StringRef>>{
+             {"rounding", c->fullKAccumulation
+                              ? "fp32_full_k_then_bias_then_fp16"
+                              : "dot_fp32_half_carry"},
+             {"access", "tensor_parallel_packed"},
+             {"order", "nb_kb_core_n16_pack"},
+             {"memory", "local_x_y_ddr_weight"},
+             {"collective", "none"},
+             {"output", c->row ? "partial_y" : "column_shard"}})
+      if (getStringField(getLayout(), key) !=
+          StringAttr::get(getContext(), value))
+        return emitOpError("invalid ParallelLinear layout: ") << key;
+    for (StringRef feature :
+         {"ctx.load", "tile.load_explicit_2d", "ctx.mma", "ctx.store"})
+      if (!llvm::is_contained(getRequiredDslFeatures(),
+                              StringAttr::get(getContext(), feature)))
+        return emitOpError("missing ParallelLinear feature: ") << feature;
+  }
+
   for (auto [index, paramAttr] : llvm::enumerate(params)) {
     auto param = dyn_cast<DictionaryAttr>(paramAttr);
     if (!param)
@@ -180,10 +279,28 @@ LogicalResult KernelOp::verify() {
       return emitOpError("signature.params indices must be contiguous");
 
     StringAttr kind = getStringField(param, "kind");
+    StringAttr elementType = getStringField(param, "element_type");
+    bool flashBoardScalar =
+        pattern == "flashattention" && kind && kind.getValue() == "scalar" &&
+        elementType &&
+        (elementType.getValue() == "i32" || elementType.getValue() == "u32");
+    if (flashBoardScalar) {
+      if (static_cast<int64_t>(index) >=
+              source.getFunctionType().getNumInputs() ||
+          !isa<IntegerType>(source.getFunctionType().getInput(index)) ||
+          cast<IntegerType>(source.getFunctionType().getInput(index))
+                  .getWidth() != 32)
+        return emitOpError("flashattention scalar signature entry must match "
+                           "i32 source argument");
+      continue;
+    }
+    bool flashBoardDDR = pattern == "flashattention" && kind &&
+                         kind.getValue() == "ddr_large" && elementType &&
+                         elementType.getValue() == "f16";
+    if (flashBoardDDR)
+      continue;
     if (!kind || kind.getValue() != "ptr")
       return emitOpError("signature.params kind must be ptr");
-
-    StringAttr elementType = getStringField(param, "element_type");
     if (!elementType || elementType.getValue() != "f16")
       return emitOpError("signature.params element_type must be f16");
   }
