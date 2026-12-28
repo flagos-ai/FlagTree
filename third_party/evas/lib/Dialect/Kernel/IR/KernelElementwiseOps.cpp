@@ -148,6 +148,21 @@ Value buildComparisonPayload(OpBuilder &builder, Location loc, StringRef name,
   return convertPredicateToResultType(builder, loc, result, output);
 }
 
+Value buildSigmoidPayload(OpBuilder &builder, Location loc, Value input) {
+  Type original = input.getType();
+  if (original.getIntOrFloatBitWidth() < 32)
+    input = builder.create<arith::ExtFOp>(loc, builder.getF32Type(), input);
+  Value one = builder.create<arith::ConstantOp>(
+      loc, builder.getFloatAttr(input.getType(), 1.0));
+  Value neg = builder.create<arith::NegFOp>(loc, input);
+  Value exp = builder.create<math::ExpOp>(loc, neg);
+  Value sum = builder.create<arith::AddFOp>(loc, one, exp);
+  Value result = builder.create<arith::DivFOp>(loc, one, sum);
+  if (result.getType() != original)
+    result = builder.create<arith::TruncFOp>(loc, original, result);
+  return result;
+}
+
 Value buildGeluPayload(OpBuilder &builder, Location loc, Value input,
                        ArrayRef<NamedAttribute> attributes) {
   Type original = input.getType();
@@ -217,6 +232,8 @@ Value buildElementwisePayload(OpBuilder &builder, Location loc, StringRef name,
         buildNonzeroPredicate(builder, loc, inputs[1]));
     return convertPredicateToResultType(builder, loc, result, output);
   }
+  if (name == "kernel.sigmoid")
+    return buildSigmoidPayload(builder, loc, inputs[0]);
   if (name == "kernel.gelu")
     return buildGeluPayload(builder, loc, inputs[0], attrs);
   if (name == "kernel.equal" || name == "kernel.not_equal" ||
@@ -370,6 +387,7 @@ DEFINE_ELEMENTWISE_INTERFACES(EqualOp)
 DEFINE_ELEMENTWISE_INTERFACES(LessOp)
 DEFINE_ELEMENTWISE_INTERFACES(LessEqualOp)
 DEFINE_ELEMENTWISE_INTERFACES(NotEqualOp)
+DEFINE_ELEMENTWISE_INTERFACES(SigmoidOp)
 DEFINE_ELEMENTWISE_INTERFACES(GeluOp)
 DEFINE_ELEMENTWISE_INTERFACES(TruncdivOp)
 DEFINE_ELEMENTWISE_INTERFACES(BitcastOp)

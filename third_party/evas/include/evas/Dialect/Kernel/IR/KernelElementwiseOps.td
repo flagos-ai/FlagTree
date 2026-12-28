@@ -134,6 +134,8 @@ def Kernel_LessEqualOp : Kernel_BinaryOp<"less_equal"> {}
 def Kernel_NotEqualOp : Kernel_BinaryOp<"not_equal"> {}
 
 
+def Kernel_SigmoidOp : Kernel_UnaryOp<"sigmoid"> {}
+
 def Kernel_GeluOp : Kernel_UnaryOp<"gelu"> {
   let arguments = (ins
       Variadic<AnyShaped>:$inputs,

@@ -472,6 +472,11 @@ def __getattr__(name):
 
 
 @core.extern
+def sigmoid(arg0, _semantic=None):
+    return _extern_unary("__evas_sigmoid_f32", arg0, _semantic)
+
+
+@core.extern
 def gelu_none(arg0, _semantic=None):
     return _extern_unary("__evas_gelu_none_f32", arg0, _semantic)
 

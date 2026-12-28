@@ -728,6 +728,18 @@ def _is_local_root(descriptor):
             and root.numel() * root.element_size() == descriptor.root_bytes)
 
 
+def _unwindowable_broadcast(descriptor):
+    """A stride-0 view of a singleton split allocation needs special handling.
+
+    Singleton split storage has no two-shard unzip (``_allocation_shards`` keeps a
+    single piece), so a window that reaches die 1 cannot be copied from a
+    per-die physical piece. Ordinary sharded roots keep two pieces and their
+    proven local windows.
+    """
+    return (descriptor.materialize and len(descriptor.pieces) < 2
+            and any(size > 1 and stride == 0 for size, stride in zip(descriptor.shape, descriptor.strides)))
+
+
 def _rebase_view(view, descriptor):
     """Rebase one alias; physical identity was already checked by storage grouping.
 
@@ -869,6 +881,15 @@ class LocalBufferPlan:
                     raise ValueError("EVAS local writes disagree with argument access roles")
 
     def _plan_group(self, group, merged):
+        # Any alias position may carry stride-0 geometry, not just the group descriptor.
+        # 82c makes die-0 singleton windows safe without flattening or unzip.
+        # Keep the fallback for writes and whenever die 1 would need the same
+        # singleton broadcast allocation. A stride-0 write has aliased logical
+        # destinations, and there is still no physical die-1 piece to copy.
+        if (any(_unwindowable_broadcast(view) for _, view in group["positions"])
+                and (group["write"] or merged[1]["read"] or merged[1]["write"])):
+            raise UnsupportedLocalAccess(
+                "local windows cannot prove singleton broadcast access is read-only and die-0 local")
         _validate_dependencies(merged, group["descriptor"].root.numel())
         if not group["write"]:
             dies = tuple(die for die in (0, 1) if merged[die]["read"])
@@ -962,9 +983,7 @@ class LocalBufferPlan:
         runtime = self.normal.runtime
         descriptor = window["group"]["descriptor"]
         begin, end, die = window["begin"], window["end"], window["die"]
-        # The SDK cannot unzip a split axis of length one, even for die 0.
-        singleton = descriptor.split_dim == 0 and descriptor.root.shape[0] < 2
-        temporary = None if singleton else runtime.borrow_local(descriptor, begin, end, die)
+        temporary = runtime.borrow_local(descriptor, begin, end, die)
         borrowed = temporary is not None
         if not borrowed:
             temporary = runtime.allocate_local(descriptor, end - begin, die)
@@ -973,7 +992,8 @@ class LocalBufferPlan:
         window.update(temporary=temporary, borrowed=borrowed)
         copied = not borrowed and window["read"]
         if copied:
-            runtime.copy(temporary, runtime.flat_view(descriptor.root, begin, end - begin))
+            source, target = runtime.local_copy_views(descriptor, begin, temporary)
+            runtime.copy(target, source)
         counter = f"borrowed_die{die}_bytes" if borrowed else f"die{die}_bytes"
         self.local_report[counter] += (end - begin) * descriptor.itemsize
         self.local_report["windows"].append(
@@ -1070,8 +1090,9 @@ class LocalBufferPlan:
         for window in windows:
             for region in window["segments"]:
                 size = region.last - region.start + 1
-                target = runtime.flat_view(window["group"]["descriptor"].root, region.start, size)[::region.step]
-                source = runtime.flat_view(window["temporary"], region.start - window["begin"], size)[::region.step]
+                temporary = runtime.flat_view(window["temporary"], region.start - window["begin"], size)
+                target, source = runtime.local_copy_views(window["group"]["descriptor"], region.start, temporary,
+                                                          region.step)
                 runtime.copy(target, source)
 
     def __exit__(self, exc_type, exc_value, traceback):
