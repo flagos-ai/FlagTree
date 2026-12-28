@@ -72,11 +72,17 @@ def _node_get_kernel(
 
 
 def main():
+    hca_per_rank = os.environ.get("FLAGCX_IB_HCA_PER_RANK")
+    if hca_per_rank:
+        local_rank = int(os.environ["LOCAL_RANK"])
+        os.environ["FLAGCX_IB_HCA"] = hca_per_rank.split(",")[local_rank].strip()
+
     mem_pool = tle.get_mem_pool()
     rank = dist.get_rank()
     world_size = dist.get_world_size()
     local_rank = int(os.environ.get("LOCAL_RANK", rank))
-    torch.cuda.set_device(local_rank)
+    device_module = torch.get_device_module(tle.device_type)
+    device_module.set_device(local_rank)
     n_elements = 64
     get_bias = 10000
 
@@ -95,18 +101,18 @@ def main():
     peer_world_rank = (rank + local_world_size) % world_size
     sender_world_rank = (rank - local_world_size) % world_size
 
-    with torch.cuda.use_mem_pool(mem_pool):
-        put_buffer = torch.empty(2 * n_elements, dtype=torch.float32, device="cuda")
-        get_buffer = torch.empty(2 * n_elements, dtype=torch.float32, device="cuda")
+    with device_module.use_mem_pool(mem_pool):
+        put_buffer = torch.empty(2 * n_elements, dtype=torch.float32, device=tle.device_type)
+        get_buffer = torch.empty(2 * n_elements, dtype=torch.float32, device=tle.device_type)
 
-        put_buffer[:n_elements] = (torch.arange(n_elements, dtype=torch.float32, device="cuda") + rank * 1000)
+        put_buffer[:n_elements] = (torch.arange(n_elements, dtype=torch.float32, device=tle.device_type) + rank * 1000)
         put_buffer[n_elements:].fill_(-1)
 
-        get_buffer[:n_elements] = (torch.arange(n_elements, dtype=torch.float32, device="cuda") + rank * 10000 +
-                                   get_bias)
+        get_buffer[:n_elements] = (torch.arange(n_elements, dtype=torch.float32, device=tle.device_type) +
+                                   rank * 10000 + get_bias)
         get_buffer[n_elements:].fill_(-1)
 
-    torch.cuda.synchronize()
+    device_module.synchronize()
     # Each communication path has its own buffer and registered context. The
     # collective registrations must happen in the same order on every rank.
     put_ctx = tle.create_dist_tensor(put_buffer)
@@ -124,11 +130,11 @@ def main():
         num_ctas=1,
         num_warps=4,
     )
-    torch.cuda.synchronize()
+    device_module.synchronize()
     dist.barrier()
-    torch.cuda.synchronize()
+    device_module.synchronize()
 
-    expected = torch.arange(n_elements, dtype=torch.float32, device="cuda") + sender_world_rank * 1000
+    expected = torch.arange(n_elements, dtype=torch.float32, device=tle.device_type) + sender_world_rank * 1000
     received = put_buffer[n_elements:]
     if torch.equal(received, expected):
         print(f"[Rank {rank}] node remote put from world rank {sender_world_rank}: PASSED")
@@ -139,7 +145,7 @@ def main():
     put_result = torch.tensor(
         [int(torch.equal(received, expected))],
         dtype=torch.int32,
-        device="cuda",
+        device=tle.device_type,
     )
     dist.all_reduce(put_result, op=dist.ReduceOp.MIN)
     if not bool(put_result.item()):
@@ -158,11 +164,12 @@ def main():
         num_ctas=1,
         num_warps=4,
     )
-    torch.cuda.synchronize()
+    device_module.synchronize()
     dist.barrier()
-    torch.cuda.synchronize()
+    device_module.synchronize()
 
-    expected = (torch.arange(n_elements, dtype=torch.float32, device="cuda") + peer_world_rank * 10000 + get_bias)
+    expected = (torch.arange(n_elements, dtype=torch.float32, device=tle.device_type) + peer_world_rank * 10000 +
+                get_bias)
     received = get_buffer[n_elements:]
     get_validation_result = torch.all(received == expected)
     if bool(get_validation_result.item()):

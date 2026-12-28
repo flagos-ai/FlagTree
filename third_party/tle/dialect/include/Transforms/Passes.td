@@ -547,16 +547,11 @@ def TritonTleAddDistributedParams
   let summary = "Add distributed runtime parameters to Triton kernel functions";
 
   let description = [{
-    This pass updates Triton kernel function signatures by inserting two
-    runtime parameters at the beginning of each kernel function:
-
-      * device_comm_ptr
-      * device_mem_ptr
-
-    These parameters provide device-side communication and runtime state
-    required by distributed TLE operations.
-
-    All call sites and function argument uses are updated accordingly.
+    Prepend device_comm_ptr and device_mem_ptr for distributed kernels.
+    MUSA Lite uses [mem0, comm, mem1, ...] in first-use order, rewrites
+    FlagCX handle operands to the corresponding arguments, and records the
+    layout in musa.flagcx_handles. Kernels without implicit handles keep
+    their original signature.
   }];
 
   let dependentDialects = [
