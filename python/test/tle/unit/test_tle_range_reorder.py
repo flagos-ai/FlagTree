@@ -20,8 +20,7 @@ _TARGETS = [
         GPUTarget("hip", "gfx1100", 32),
         GPUTarget("maca", 80, 64),
         GPUTarget("musa", 31, 32),
-    ) if any(
-        backend.compiler.supports_target(target) for backend in backends.values())
+    ) if any(backend.compiler.supports_target(target) for backend in backends.values())
 ]
 
 
