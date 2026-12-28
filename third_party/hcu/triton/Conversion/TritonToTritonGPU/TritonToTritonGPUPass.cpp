@@ -511,10 +511,13 @@ public:
       auto type = dyn_cast<RankedTensorType>(value.getType());
       if (!type || type.getEncoding() == encoding)
         continue;
+      // Leave synthesized memory-operand conversions unpinned so
+      // RemoveLayoutConversions can backward-rematerialize pure address, mask,
+      // and constant DAGs directly in `encoding` instead of shuffling them
+      // through LDS. The memory op itself remains pinned via
+      // `tle.explicit_memory_encoding`.
       auto converted = triton::gpu::ConvertLayoutOp::create(
           rewriter, op.getLoc(), type.cloneWithEncoding(encoding), value);
-      setTleExplicitResultEncoding(cast<OpResult>(converted.getResult()),
-                                   encoding);
       value = converted;
     }
     rewriter.replaceOpWithNewOp<Op>(op, results, operands, op->getAttrs());

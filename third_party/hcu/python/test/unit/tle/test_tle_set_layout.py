@@ -114,3 +114,33 @@ def test_hcu_set_layout_transpose_and_reshape():
     _transpose_and_reshape_layout_kernel[(1, )](src, trans_out, reshape_out, matrix, flat, dst, num_warps=4)
     torch.testing.assert_close(trans_out, src.t().contiguous())
     torch.testing.assert_close(reshape_out, src)
+
+
+@triton.jit
+def _set_layout_masked_load_store_kernel(src, dst, n, BLOCK: tl.constexpr, LAYOUT: tl.constexpr):
+    offs = tl.arange(0, BLOCK)
+    mask = offs < n
+    x = tl.load(src + offs, mask=mask, other=0.0)
+    y = tle.gpu.set_layout(x, LAYOUT)
+    tl.store(dst + offs, y, mask=mask)
+
+
+def test_set_layout_memory_operands_rematerialize_without_lds():
+    target = triton.runtime.driver.active.get_current_target()
+    block = target.warp_size * 4 * 16
+    layout = tle.gpu.BlockEncoding([16], [target.warp_size], [4], [0])
+    source = triton.compiler.ASTSource(
+        fn=_set_layout_masked_load_store_kernel,
+        signature={
+            "src": "*fp16",
+            "dst": "*fp16",
+            "n": "i32",
+            "BLOCK": "constexpr",
+            "LAYOUT": "constexpr",
+        },
+        constexprs={"BLOCK": block, "LAYOUT": layout},
+    )
+    compiled = triton.compile(source, target=target, options={"num_warps": 4})
+    assert "sizePerThread = [16]" in compiled.asm["ttgir"]
+    assert "ttg.convert_layout" not in compiled.asm["ttgir"]
+    assert compiled.metadata.shared == 0
