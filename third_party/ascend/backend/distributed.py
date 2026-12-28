@@ -19,6 +19,8 @@
 # SOFTWARE.
 """Ascend NPU runtime adapter for FlagCX-backed TLE distributed primitives."""
 
+import functools
+import hashlib
 import importlib.util
 import os
 from pathlib import Path
@@ -175,6 +177,57 @@ class AscendFlagCXBackendAdapter(FlagCXBackendAdapter):
                 tensor = torch.empty(shape, dtype=dtype, device=device)
         tensor._tle_window_pool = pool
         return tensor
+
+
+def _ascend_arch_family(target_arch: str = "") -> str:
+    arch = str(target_arch or "")
+    if arch.startswith(("Ascend910_95", "Ascend950")):
+        return "c310"
+    return "c220"
+
+
+def get_flagcx_bitcode_path(target_arch: str = ""):
+    """Return the discovered FlagCX device bitcode path when FlagCX is enabled."""
+    if not flagcx_rt_conf.is_available or not flagcx_rt_conf.bitcode_path:
+        return None
+    return str(flagcx_rt_conf.bitcode_path)
+
+
+def get_tle_flagcx_wrapper_path(target_arch: str = ""):
+    """Return the MLIR C-interface wrapper bitcode for the active target."""
+    if not flagcx_rt_conf.is_available:
+        return None
+    override = os.environ.get("FLAGTREE_TLE_FLAGCX_WRAPPER")
+    if override:
+        path = Path(override).expanduser()
+        return str(path) if path.is_file() else None
+    family = _ascend_arch_family(target_arch)
+    path = Path(__file__).resolve().parent / "lib" / f"tle_flagcx_wrapper.{family}.bc"
+    return str(path) if path.is_file() else None
+
+
+@functools.lru_cache(maxsize=64)
+def _file_hash(filename: str, identity):
+    digest = hashlib.sha256()
+    with open(filename, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def bitcode_content_hash(filename) -> str:
+    if not filename:
+        return ""
+    path = Path(filename)
+    try:
+        stat = path.stat()
+    except OSError:
+        return ""
+    identity = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    try:
+        return _file_hash(str(path), identity)
+    except OSError:
+        return ""
 
 
 backend_adapter = AscendFlagCXBackendAdapter()

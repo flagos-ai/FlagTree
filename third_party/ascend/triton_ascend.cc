@@ -23,6 +23,7 @@
 #include "ascend/include/TritonToLinalg/Passes.h"
 #include "ascend/include/TritonToStructured/Passes.h"
 #include "ascend/include/TritonToUnstructure/Passes.h"
+#include "ascend/include/TleDistributedToHIVM/Passes.h"
 
 #include "ascend/include/DynamicCVPipeline/AnalyzeDataFlow.h"
 #include "ascend/include/DynamicCVPipeline/Common/BufferCountManager.h"
@@ -31,7 +32,6 @@
 
 #include "ascend/include/CommonIRToHIVM/Passes.h"
 #include "ascend/include/CommonIRToHIVM/ReduceSumStrengthPass.h"
-#include "ascend/include/TleDistributedToHIVM/Passes.h"
 #include "mlir-ext/Dialect/CommonIR/IR/CommonIRDialect.h"
 #include "mlir-ext/Dialect/CommonIR/Transforms/Passes.h"
 #include "mlir/Dialect/Func/Extensions/InlinerExtension.h"
@@ -144,15 +144,10 @@ void init_triton_ascend_passes_ttir(py::module &&m) {
 
   m.def(
       "add_tle_distributed_to_hivm",
-      [](mlir::PassManager &pm, const std::string &bitcodePath,
-         const std::string &symbolSuffix) {
-        TleDistributedToHIVMOptions opts;
-        opts.bitcodePath = bitcodePath;
-        opts.symbolSuffix = symbolSuffix;
-        pm.addPass(mlir::triton::createTleDistributedToHIVMPass(opts));
+      [](mlir::PassManager &pm, const std::string &bitcodePath) {
+        pm.addPass(mlir::triton::createTleDistributedToHIVMPass(bitcodePath));
       },
-      py::arg("pm"), py::arg("bitcode_path") = "",
-      py::arg("symbol_suffix") = "");
+      py::arg("pm"), py::arg("bitcode_path") = "");
 
   m.def("add_triton_to_llvm", [](mlir::PassManager &pm) {
     pm.addPass(mlir::triton::createTritonToLLVMPass());

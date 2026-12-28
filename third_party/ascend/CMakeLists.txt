@@ -133,7 +133,7 @@ add_triton_plugin(TritonAscend
 )
 
 target_compile_definitions(TritonAscend PRIVATE __TLE_DSA__)
-target_link_libraries(TritonAscend PRIVATE CommonIRToHIVM CommonIRTransforms)
+target_link_libraries(TritonAscend PRIVATE CommonIRToHIVM CommonIRTransforms TleDistributedToHIVM)
 if(TARGET CommonIRIR)
   add_dependencies(TritonAscend CommonIRIR)
 endif()
@@ -203,6 +203,10 @@ if(ASCEND_CCEC_EXECUTABLE AND ASCEND_LLVM_LINK_EXECUTABLE AND EXISTS "${_ASCEND_
   endif()
 
   set(ASCEND_CUSTOM_OPS_BITCODES "")
+  set(ASCEND_TLE_FLAGCX_WRAPPER_BITCODES "")
+  set(ASCEND_TLE_FLAGCX_WRAPPER_DIR "${PROJECT_SOURCE_DIR}/third_party/ascend/backend/lib")
+  set(ASCEND_TLE_FLAGCX_WRAPPER_SRC "${CMAKE_CURRENT_SOURCE_DIR}/tle_distributed/tle_flagcx_wrapper.cpp")
+  file(MAKE_DIRECTORY "${ASCEND_TLE_FLAGCX_WRAPPER_DIR}")
   foreach(family IN LISTS ASCEND_CUSTOM_OPS_ARCH_FAMILIES)
     file(MAKE_DIRECTORY "${ASCEND_CUSTOM_OPS_BC_DIR}/${family}")
 
@@ -344,10 +348,23 @@ if(ASCEND_CCEC_EXECUTABLE AND ASCEND_LLVM_LINK_EXECUTABLE AND EXISTS "${_ASCEND_
       COMMENT "llvm-link -> ${family_bitcode}"
       VERBATIM)
     list(APPEND ASCEND_CUSTOM_OPS_BITCODES "${family_bitcode}")
+    set(wrapper_bc "${ASCEND_TLE_FLAGCX_WRAPPER_DIR}/tle_flagcx_wrapper.${family}.bc")
+    add_custom_command(
+      OUTPUT "${wrapper_bc}"
+      COMMAND "${ASCEND_CCEC_EXECUTABLE}" ${_family_flags}
+        --cce-aicore-arch=dav-${family}-vec
+        "${ASCEND_TLE_FLAGCX_WRAPPER_SRC}"
+        -emit-llvm -c -o "${wrapper_bc}"
+      DEPENDS "${ASCEND_TLE_FLAGCX_WRAPPER_SRC}"
+      COMMENT "ccec ${family} tle_flagcx_wrapper"
+      VERBATIM)
+    list(APPEND ASCEND_TLE_FLAGCX_WRAPPER_BITCODES "${wrapper_bc}")
   endforeach()
 
   add_custom_target(AscendCustomOpsBitcode DEPENDS ${ASCEND_CUSTOM_OPS_BITCODES})
   add_dependencies(TritonAscend AscendCustomOpsBitcode)
+  add_custom_target(AscendTleFlagcxWrapperBitcode DEPENDS ${ASCEND_TLE_FLAGCX_WRAPPER_BITCODES})
+  add_dependencies(TritonAscend AscendTleFlagcxWrapperBitcode)
   message(STATUS
     "Ascend custom ops: ${ASCEND_CUSTOM_OPS_ARCH_FAMILIES} bitcode will be built from ${ASCEND_CUSTOM_OPS_DIR}")
 else()
