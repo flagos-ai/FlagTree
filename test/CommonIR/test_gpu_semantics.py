@@ -81,15 +81,17 @@ def _logical_pointer_copy(src, ROWS: tl.constexpr, COPY_ROWS: tl.constexpr):
 
 
 @pytest.mark.skipif(FLAGTREE_BACKEND != "", reason="logical shared allocations require NVIDIA")
-@pytest.mark.parametrize("rows, copy_rows, message", [
-    (128, 80, "partial CommonIR pointer copy requires a logical stage"),
-    (96, 80, "logical pointer copy shape must match the logical stage shape"),
-    (80, 96, "logical pointer copy shape must match the logical stage shape"),
-])
-def test_logical_pointer_copy_requires_matching_stage(rows, copy_rows, message, capfd):
+def test_masked_pointer_copy_to_dense_buffer():
+    # As in the native path, the mask controls reads on a dense destination.
+    _logical_pointer_copy.warmup(torch.float16, 128, 80, grid=(1, ))
+
+
+@pytest.mark.skipif(FLAGTREE_BACKEND != "", reason="logical shared allocations require NVIDIA")
+@pytest.mark.parametrize("rows, copy_rows", [(96, 80), (80, 96)])
+def test_logical_pointer_copy_requires_matching_stage(rows, copy_rows, capfd):
     with pytest.raises(RuntimeError, match="PassManager::run failed"):
         _logical_pointer_copy.warmup(torch.float16, rows, copy_rows, grid=(1, ))
-    assert message in capfd.readouterr().err
+    assert "logical pointer copy shape must match the logical stage shape" in capfd.readouterr().err
 
 
 @pytest.mark.skipif(FLAGTREE_BACKEND != "", reason="logical shared allocations require NVIDIA")

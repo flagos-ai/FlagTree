@@ -1725,8 +1725,6 @@ def copy(
                         # domain after inlining and plans the actual storage tiles.
                         _semantic.builder.mark_logical_pointer_copy(
                             local_ptrs.handle, [int(tl._unwrap_if_constexpr(dim)) for dim in shape])
-                        if tle_semantic.COMMON_IR_ENABLED:
-                            local_ptrs.handle.set_attr("tle.require_logical_stage", _semantic.builder.get_unit_attr())
             else:
                 local_ptrs = local_ptr(src, _make_full_indices(src, _semantic), _semantic=_semantic)
                 load = tl.load(local_ptrs, _semantic=_semantic)
@@ -1945,8 +1943,8 @@ def copy(
                     and hasattr(_semantic.builder, "mark_logical_pointer_copy")):
                 requested = static_copy_shape(shape, "copy")
                 if requested != tuple(dst.type.shape):
-                    # Reuse the load/local_pointers/store pattern expected by
-                    # logical planning. It checks the root after inlining.
+                    # Use the native pointer copy path. After inlining, the
+                    # planner checks the copy extent for logical stages only.
                     tle_semantic.validate_common_ir_pointer_copy(src, dst, requested, allow_logical=True)
                     if mask is not None and _semantic.to_tensor(mask).dtype != tl.int1:
                         raise ValueError("copy mask must have boolean elements")
