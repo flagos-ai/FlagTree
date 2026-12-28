@@ -1184,14 +1184,13 @@ class CodeGenerator(ast.NodeVisitor):
         warp_specialize = False
         disable_licm = False
         try:
-            from triton.experimental.tle import language as tle
+            from ..experimental.tle import language as tle
             tle_range = tle.range
         except (ImportError, AttributeError):
             tle_range = None
+        # flagtree tle: check supported
         if tle_range is not None and IteratorClass is tle_range:
-            from triton.experimental.tle import _require_tle_for_backend
-
-            _require_tle_for_backend("mthreads", tle_range)
+            self._require_tle_primitive(IteratorClass)
         if IteratorClass in (language.range, tle_range):
             iterator = IteratorClass(*iter_args, **iter_kwargs)
             # visit iterator arguments
@@ -1274,6 +1273,8 @@ class CodeGenerator(ast.NodeVisitor):
                 for_op.set_attr("tt.warp_specialize", self.builder.get_unit_attr())
             if disable_licm:
                 for_op.set_attr("llvm.loop_annotation", self.builder.get_disable_loop_licm_attr())
+            # flagtree reorder-loop-loads: True moves every unrolled iteration's loads first, an int k >= 1 keeps
+            # them at most k iterations ahead
             if reorder and knobs.language.reorder_loop_loads and _unwrap_if_constexpr(loop_unroll_factor) is not None:
                 for_op.set_attr(
                     "tt.reorder",
@@ -1456,6 +1457,24 @@ class CodeGenerator(ast.NodeVisitor):
             self.lscope = prev_lscope
             self.local_defs = prev_defs
             self.caller_context = prev_caller_context
+
+    def _get_tle_backend_name(self):
+        from triton._flagtree_backend import FLAGTREE_BACKEND
+
+        # An empty marker means NVIDIA; TileIR overrides this in its generator.
+        return FLAGTREE_BACKEND or "nvidia"
+
+    # flagtree tle: check supported
+    def _require_tle_primitive(self, primitive):
+        from triton.experimental.tle import primitive_name
+
+        try:
+            name = primitive_name(primitive)
+        except ValueError:
+            return
+        from triton.experimental.tle import _require_tle_for_backend
+
+        _require_tle_for_backend(self._get_tle_backend_name(), name)
 
     def call_Function(self, node, fn, args, kws):
         if isinstance(fn, (BoundJITMethod, BoundConstexprFunction)):

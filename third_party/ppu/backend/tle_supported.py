@@ -4,10 +4,10 @@ TLE_SUPPORTED_PRIMITIVES = [
     "raw.call_smem",
 
     ## TLE-Lite
-    "range",
     "load",
     "extract_tile",
     "insert_tile",
+    "range",
     "distributed_barrier",  # listed, but rejected at compile time by reject_unsupported_tle
     "cumsum",
     "pipe",

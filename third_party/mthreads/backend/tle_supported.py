@@ -1,9 +1,9 @@
 TLE_SUPPORTED_PRIMITIVES = [
     ## TLE-Lite
-    "range",
     "load",
     "extract_tile",
     "insert_tile",
+    "range",
     "cumsum",
     "pipe",
     "pipe.reader",

@@ -3,7 +3,7 @@ mlir_tablegen(TritonCombine.inc -gen-rewriters)
 add_public_tablegen_target(TritonCombineIncGen)
 
 set(TritonTransformsTleSources)
-if(FLAGTREE_TLE)
+if(FLAGTREE_REORDER_LOOP_LOADS_ENABLED)
   list(APPEND TritonTransformsTleSources
     ${CMAKE_SOURCE_DIR}/third_party/tle/dialect/lib/Transforms/ReorderLoopLoads.cpp
   )
