@@ -23,6 +23,8 @@
   </a>
 </div>
 
+遇到 FlagTree 使用问题，或想参与开发？[加入 FlagOS 社区 Slack](https://github.com/flagos-ai/community/blob/main/README_CN.md#slack)，在 **#community** 用中文或英文交流。
+
 <img width="90" height="514" alt="FlagTree" src=".github/assets/FlagTree.png" />
 
 FlagTree 是 [FlagOS](https://flagos.io/) 的一部分。
