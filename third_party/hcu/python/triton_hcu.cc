@@ -391,6 +391,12 @@ static std::optional<std::string> lldInvoke(const char *inPath,
 // successor block. Reuse the empty memory-clobber fence from Triton's AMD
 // workaround (PRs 9624 and 11096; LLVM issue 181708). This emits no ISA.
 void init_triton_hcu(py::module &&m) {
+  m.def("adapt_buffer_resources_for_clang18", [](const std::string &source) {
+    auto adapted = mlir::triton::HCU::adaptBufferResourcesForClang18(source);
+    if (!adapted)
+      throw std::invalid_argument(llvm::toString(adapted.takeError()));
+    return std::move(*adapted);
+  });
   m.def("preserve_buffer_load_byte_offsets", &preserveBufferLoadByteOffsets);
   m.def("preserve_lds_barrier_order", &preserveLdsBarrierOrder);
   m.doc() = "Python bindings to the HCU Triton backend";

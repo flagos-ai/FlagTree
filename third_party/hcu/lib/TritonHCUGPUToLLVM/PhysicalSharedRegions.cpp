@@ -1,11 +1,10 @@
-#ifndef TRITON_HCU_PHYSICAL_SHARED_REGIONS_H
-#define TRITON_HCU_PHYSICAL_SHARED_REGIONS_H
-
 #include "Dialect/TritonHCUGPU/IR/Dialect.h"
 #include "MemDescProvenance.h"
+#include "TritonHCUGPUToLLVM/MembarUtility.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Interfaces/ControlFlowInterfaces.h"
 #include "triton/Analysis/Allocation.h"
+#include "triton/Analysis/Membar.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
 #include "llvm/ADT/BitVector.h"
@@ -15,6 +14,7 @@
 #include <optional>
 
 namespace mlir::triton::HCU {
+namespace {
 
 // Read-only, invocation-local physical byte footprints for ordinary shared
 // descriptors. No frontend witness, packet role, model shape, or pipeline
@@ -422,5 +422,22 @@ public:
     return lhs.root == rhs.root && !lhs.bytes.anyCommon(rhs.bytes);
   }
 };
+
+bool isLDSBarrierOp(Operation *op) {
+  return isa<hcugpu::InitBarrierOp, hcugpu::ArriveBarrierOp,
+             hcugpu::AsyncCopyMbarrierArriveOp, hcugpu::WaitBarrierOp>(op);
+}
+} // namespace
+
+void runMembarAnalysis(ModuleAllocation &allocation) {
+  PhysicalSharedRegions sharedRegions(allocation.getModuleOp(), allocation);
+  auto filter = [&](Operation *before, Operation *after) {
+    // Waits publish their copies via barriers in the IR. A token alone cannot
+    // prove that this particular copy has completed or that its slot is free.
+    return (isLDSBarrierOp(before) && isLDSBarrierOp(after)) ||
+           sharedRegions.disjoint(before, after);
+  };
+  ModuleMembarAnalysis analysis(&allocation, filter);
+  analysis.run();
+}
 } // namespace mlir::triton::HCU
-#endif

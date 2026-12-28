@@ -5,7 +5,7 @@ from triton import knobs
 from triton.runtime.errors import HSACOError
 from triton.runtime._distributed import DistributedRtContext
 from dataclasses import dataclass
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Tuple
 from types import ModuleType
 import hashlib
 import inspect
@@ -293,7 +293,7 @@ class HIPBackend(BaseBackend):
         # for other integers/types and keep compiler hashes stable on reload.
         for name, field in HIPOptions.__dataclass_fields__.items():
             value = args.get(name)
-            if (field.type in (bool, Optional[bool]) and type(value) is int and value in (0, 1)):
+            if field.type is bool and type(value) is int and value in (0, 1):
                 args[name] = bool(value)
 
         # Consume the legacy `instruction_sched_variant` option and map it to
@@ -938,7 +938,7 @@ class HIPBackend(BaseBackend):
         metadata["hcu_raw_dcc"] = use_dcc
         asm_compiler = str(dcc) if use_dcc else HIPBackend.path_to_rocm_clang()
         llvm_link = HIPBackend.path_to_rocm_llvm() / "bin" / "llvm-link" if metadata.get("use_dushmem") else None
-        kernel_ir = adapt_buffer_resources(kernel_ir, asm_compiler, options.arch, llvm, llvm_link)
+        kernel_ir = adapt_buffer_resources(kernel_ir, asm_compiler, options.arch, llvm_link)
         llir_file = asm_file = linked_file = None
         try:
             with tempfile.NamedTemporaryFile(mode='w', suffix=".ll", delete=False) as f:
@@ -1032,7 +1032,7 @@ class HIPBackend(BaseBackend):
                         raise HSACOError(f"Assembly targets {target_id}, but the kernel targets {options.arch}")
                     clang_args = [f"-mcpu={target_id}" if arg.startswith("-mcpu=") else arg for arg in clang_args]
 
-                hsaco_command = [clang_path] + clang_args + [str(asm_file), "-x", "assembler", "-o", str(hsaco_file)]
+                hsaco_command = [clang_path] + clang_args + ["-x", "assembler", str(asm_file), "-o", str(hsaco_file)]
                 subprocess.run(hsaco_command, check=True, capture_output=True, text=True)
                 return hsaco_file.read_bytes()
         except subprocess.CalledProcessError as e:

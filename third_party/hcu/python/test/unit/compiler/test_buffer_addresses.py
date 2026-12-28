@@ -3,7 +3,6 @@
 import pytest
 
 from triton._C import libtriton
-from triton._C.libtriton import llvm
 from triton.backends.compiler import GPUTarget
 from triton.runtime.errors import HSACOError
 
@@ -30,7 +29,7 @@ define ptr addrspace(8) @resource(ptr addrspace(1) %base, i32 %count) {{
 @pytest.mark.parametrize("count", ["%wide", "4294967295"])
 def test_clang18_buffer_resource_count_is_narrowed_when_proved(count):
     source = _buffer_resource_module(count)
-    converted = llvm.adapt_hcu_buffer_resources_for_clang18(source)
+    converted = libtriton.hcu.adapt_buffer_resources_for_clang18(source)
     declaration = next(line for line in converted.splitlines()
                        if line.startswith("declare") and BUFFER_RESOURCE_INTRINSIC in line)
     assert ", i16, i32, i32)" in declaration
@@ -40,7 +39,28 @@ def test_clang18_buffer_resource_count_is_narrowed_when_proved(count):
 
 def test_clang18_buffer_resource_count_cannot_drop_nonzero_bits():
     with pytest.raises(ValueError, match="32-bit buffer resource count"):
-        llvm.adapt_hcu_buffer_resources_for_clang18(_buffer_resource_module("4294967296"))
+        libtriton.hcu.adapt_buffer_resources_for_clang18(_buffer_resource_module("4294967296"))
+
+
+@pytest.mark.parametrize("source", [
+    f"; mentions {BUFFER_RESOURCE_INTRINSIC} without a declaration",
+    _buffer_resource_module("0").replace(", i64", ", i32"),
+])
+def test_buffer_resource_abi_skips_modules_without_wide_declarations(source, tmp_path):
+    # A missing executable would cause the ABI probe to fail.
+    assert buffer_resource_abi.adapt_buffer_resources(source, tmp_path / "missing-clang", "gfx936") == source
+
+
+def test_buffer_resource_abi_accepts_multiline_declarations(monkeypatch, tmp_path):
+    clang = tmp_path / "clang"
+    clang.touch()
+    monkeypatch.setattr(buffer_resource_abi, "_count_width", lambda *args: 32)
+    source = _buffer_resource_module("%wide").replace(
+        f"declare ptr addrspace(8) {BUFFER_RESOURCE_INTRINSIC}(ptr addrspace(1), i16, i64, i32)",
+        f'declare ptr addrspace(8) ; comment before the name\n {BUFFER_RESOURCE_INTRINSIC}(\n'
+        ' ptr addrspace(1), i16,\n i64, i32)')
+    converted = buffer_resource_abi.adapt_buffer_resources(source, clang, "gfx936")
+    assert ", i16, i32, i32)" in converted
 
 
 def test_clang18_buffer_resource_rejection_is_backend_compile_failure(monkeypatch, tmp_path):

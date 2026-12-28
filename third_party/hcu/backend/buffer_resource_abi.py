@@ -3,11 +3,18 @@
 from functools import lru_cache
 from os import devnull
 from pathlib import Path
+import re
 import subprocess
 
+from triton._C.libtriton import hcu
 from triton.runtime.errors import HSACOError
 
-_RESOURCE_INTRINSIC = "llvm.amdgcn.make.buffer.rsrc.p8.p1"
+_RESOURCE_PREFIX = "llvm.amdgcn.make.buffer.rsrc."
+_RESOURCE_INTRINSIC = _RESOURCE_PREFIX + "p8.p1"
+# Match up to the parameter list, skipping comments and quoted tokens.
+_RESOURCE_DECLARATION = re.compile(r'declare\b(?:[^@;"]|;[^\n]*\n|"(?:[^"\\]|\\.)*")*@"?' +
+                                   re.escape(_RESOURCE_PREFIX) + r'(?:[-\w.$]|\\[0-9a-fA-F]{2})+"?\s*\(')
+_LEGACY_RESOURCE_PARAMS = re.compile(r"\s*ptr(?:\s+addrspace\(\d+\))?[^,();\n]*,\s*i16\b[^,();\n]*,\s*i32\b")
 _PROBE = """
 target triple = "amdgcn-amd-amdhsa"
 declare ptr addrspace(8) @{intrinsic}(ptr addrspace(1), i16, {count}, i32)
@@ -22,6 +29,9 @@ define amdgpu_kernel void @probe(ptr addrspace(1) inreg %base, ptr addrspace(1) 
 """
 
 
+# Tool paths are stable within a compiler process. Resolve and stat each path
+# only on its first use, then reuse its identity for native ABI probes.
+@lru_cache(maxsize=32)
 def _tool_identity(path):
     path = Path(path).resolve(strict=True)
     stat = path.stat()
@@ -51,11 +61,15 @@ def _count_width(clang, arch, linker):
     raise HSACOError(f"No compatible HCU buffer-resource count width for {arch}: " + "; ".join(failures))
 
 
-def adapt_buffer_resources(source, clang, arch, llvm, linker=None):
-    if "llvm.amdgcn.make.buffer.rsrc." not in source:
+def adapt_buffer_resources(source, clang, arch, linker=None):
+    if _RESOURCE_PREFIX not in source:
+        return source
+    # Skip native probing and LLVM parsing when there are no declarations or
+    # all of them already use i32. Let LLVM handle unfamiliar parameter syntax.
+    if all(_LEGACY_RESOURCE_PARAMS.match(source, decl.end()) for decl in _RESOURCE_DECLARATION.finditer(source)):
         return source
     try:
-        width = _count_width(_tool_identity(clang), arch, _tool_identity(linker) if linker else None)
-        return llvm.adapt_hcu_buffer_resources_for_clang18(source) if width == 32 else source
+        width = _count_width(_tool_identity(str(clang)), arch, _tool_identity(str(linker)) if linker else None)
+        return hcu.adapt_buffer_resources_for_clang18(source) if width == 32 else source
     except (OSError, ValueError) as error:
         raise HSACOError(str(error)) from error

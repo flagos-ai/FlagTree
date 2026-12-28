@@ -1,10 +1,14 @@
 #include "TritonHCUGPUToLLVM/LLVMModuleTransforms.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IRReader/IRReader.h"
+#include "llvm/Support/KnownBits.h"
+#include "llvm/Support/SourceMgr.h"
 
 namespace mlir::triton::HCU {
 // Run after LLVM optimization and only for the affected native compiler.
@@ -78,6 +82,68 @@ unsigned preserveBufferLoadByteOffsets(llvm::Module *module,
         0, builder.CreateFreeze(shift->getOperand(0), "buffer.element.offset"));
   }
   return shifts.size();
+}
+
+// LLVM 22 models NUM_RECORDS as i64. DTK clang 18 still declares the same
+// intrinsic with i32. Keep LLVM 22 IR valid through scheduling and adapt the
+// final input to clang only when the upper bits are proved zero.
+llvm::Expected<std::string>
+adaptBufferResourcesForClang18(const std::string &source) {
+  llvm::LLVMContext context;
+  llvm::SMDiagnostic diagnostic;
+  auto module = llvm::parseIR(llvm::MemoryBufferRef(source, "hcu-native-abi"),
+                              diagnostic, context);
+  if (!module)
+    return llvm::createStringError("Invalid LLVM IR for HCU clang 18");
+
+  llvm::SmallVector<llvm::Function *> descriptors;
+  for (auto &fn : *module)
+    if (fn.isDeclaration() &&
+        fn.getName().starts_with("llvm.amdgcn.make.buffer.rsrc.") &&
+        fn.arg_size() == 4 && fn.getArg(2)->getType()->isIntegerTy(64))
+      descriptors.push_back(&fn);
+
+  for (llvm::Function *descriptor : descriptors) {
+    llvm::SmallVector<llvm::CallBase *> calls;
+    for (llvm::User *user : descriptor->users()) {
+      auto *call = llvm::dyn_cast<llvm::CallBase>(user);
+      if (!call || call->getCalledFunction() != descriptor)
+        return llvm::createStringError(
+            "Unexpected use of HCU buffer resource intrinsic");
+      llvm::KnownBits records = llvm::computeKnownBits(call->getArgOperand(2),
+                                                       module->getDataLayout());
+      if (records.Zero.countLeadingOnes() < 32)
+        return llvm::createStringError(
+            "HCU clang 18 requires a 32-bit buffer resource count");
+      calls.push_back(call);
+    }
+
+    auto *originalType = descriptor->getFunctionType();
+    llvm::SmallVector<llvm::Type *> args(originalType->params());
+    args[2] = llvm::Type::getInt32Ty(context);
+    auto *legacyType =
+        llvm::FunctionType::get(originalType->getReturnType(), args, false);
+    std::string name = descriptor->getName().str();
+    descriptor->setName(name + ".llvm22");
+    auto *legacy = llvm::Function::Create(legacyType, descriptor->getLinkage(),
+                                          descriptor->getAddressSpace(), name,
+                                          module.get());
+    legacy->setAttributes(descriptor->getAttributes());
+    legacy->setCallingConv(descriptor->getCallingConv());
+    for (llvm::CallBase *call : calls) {
+      llvm::IRBuilder<> builder(call);
+      call->setArgOperand(2,
+                          builder.CreateTrunc(call->getArgOperand(2), args[2]));
+      call->setCalledFunction(legacy);
+    }
+    descriptor->eraseFromParent();
+  }
+  if (descriptors.empty())
+    return source;
+  std::string result;
+  llvm::raw_string_ostream stream(result);
+  module->print(stream, nullptr);
+  return result;
 }
 
 } // namespace mlir::triton::HCU
