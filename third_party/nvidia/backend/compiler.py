@@ -833,10 +833,14 @@ please share the reproducer above with Triton project.
         probe_cubin = self.make_cubin(ptx, probe_metadata, probe_options, self.target.arch)
         probe_spills = self._ptxas_spill_bytes(probe_metadata)
         if probe_spills < spills:
-            # FlagPrism: a profiled retry already recorded the settings it actually used.
-            if "metadata_before_ttgir" not in source_ir:
-                probe_metadata.update(probe_options.__dict__)
             products = {"ttgir": parse_module(ttgir, ".ttgir"), "llir": llir, "ptx": ptx, "cubin": probe_cubin}
+            if "metadata_before_ttgir" in source_ir:
+                # FlagPrism: the compiler merges retry metadata. Drop fields from the
+                # discarded compilation so its probe locations do not survive the merge.
+                for key in metadata.keys() - probe_metadata.keys():
+                    del metadata[key]
+            else:
+                probe_metadata.update(probe_options.__dict__)
             raise ReplaceLowering(products, probe_metadata,
                                   f"wgmma carry spills {spills} bytes (stores and loads), {probe_spills} without it")
         return cubin

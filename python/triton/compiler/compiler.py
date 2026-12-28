@@ -399,8 +399,7 @@ def compile(src, target=None, options=None, _env_vars=None):
     try:
         run_stages(module)
     except ReplaceLowering as e:
-        # FlagPrism: keep the probe locations from the kernel that will run after the retry.
-        metadata = e.metadata
+        metadata.update(e.metadata)
 
         def replay(product):
             return lambda src, metadata: product
