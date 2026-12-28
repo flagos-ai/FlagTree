@@ -83,7 +83,7 @@ if FLAGTREE_BACKEND == "ascend" and not communication.enabled:
     # (e.g. USE_FLAGCX=OFF), keep the legacy 3.5 Ascend SHMEM/HCCL tutorials
     # working via the dsa.ascend.* bypass. When FlagCX is enabled, Ascend uses
     # the unified FlagCX distributed primitives and communication runtime above.
-    from .dsa.ascend.distributed import (MeshConfig, device_mesh, remote, shard_id, distributed_barrier)
+    from .dsa.ascend.distributed import MeshConfig, device_mesh, remote, shard_id, distributed_barrier
 
     def _ascend_communication():
         from .dsa.ascend import communication
@@ -203,7 +203,7 @@ if hasattr(_language, "tensor_view_type"):
 
 from . import distributed, dsa, gpu, raw
 
-# TLE-specific loop iterator: tl.range plus the `reorder` extension hint.
+# TLE-specific loop iterator: tl.range plus the `loop_vectorize_factor` and `reorder` extension hint.
 from .gpu import range
 
 if TYPE_CHECKING:
