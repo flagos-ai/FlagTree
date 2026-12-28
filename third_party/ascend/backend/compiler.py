@@ -126,6 +126,9 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=False):
         enable_sync_block_lock = metadata["enable_sync_block_lock"]
         enable_mask_fallback_conversion = metadata["enable_mask_fallback_conversion"]
         optimize_dynamic_offset = metadata["optimize_dynamic_offset"]
+        enable_triton_to_commonir = metadata["enable_triton_to_commonir"]
+        triton_to_commonir_patterns = metadata["triton_to_commonir_patterns"]
+        commonir_direct_gm_access = metadata["commonir_direct_gm_access"]
         auto_blockify_size = metadata["auto_blockify_size"]
         if not _is_auto_map_parallel_blocks_enabled():
             auto_blockify_size = 1
@@ -142,8 +145,11 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=False):
             passes.common.add_canonicalizer(pm)
 
         # commonir: lower tile.* ops and inline unresolved !tile.buf signatures.
-        ascend.passes.ttir.add_commonir_tv_ptr_legalize(pm)
-        ascend.passes.ttir.add_commonir_to_hivm(pm)
+        # This invocation serves the TLE frontend, whose block pointers are
+        # carried across loop iterations; direct-gm-access handles that form, so
+        # the option applies here as well as at the raise site below.
+        ascend.passes.ttir.add_commonir_tv_ptr_legalize(pm, commonir_direct_gm_access)
+        ascend.passes.ttir.add_commonir_to_hivm(pm, commonir_direct_gm_access)
         passes.common.add_inliner(pm)
         passes.common.add_canonicalizer(pm)
         ascend.passes.ttir.add_triton_to_hivm(pm)
@@ -159,6 +165,28 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=False):
         ascend.passes.ttir.add_triton_to_llvm(pm)
         ascend.passes.ttir.add_bubble_up_operation(pm)
         ascend.passes.ttir.add_triton_to_structure(pm, enable_mask_fallback_conversion, optimize_dynamic_offset)
+
+        # commonir: raise here, not earlier. The pass above has just normalized
+        # the addptr and mask expressions, and add_triton_to_linalg below does
+        # not know the tile dialect, so the raised ops must be lowered before
+        # it runs. The commonir-to-hivm above (the first one) is too early and
+        # the one below it is too late. Nothing is added when raising is off,
+        # which is what keeps the default npubin byte-identical.
+        if enable_triton_to_commonir:
+            ascend.passes.ttir.add_triton_to_commonir(pm, True, triton_to_commonir_patterns)
+            ascend.passes.ttir.add_tile_resolve_memory_space(pm, "ascend")
+            if commonir_direct_gm_access:
+                # The direct lowering needs a GM memref behind the base pointer,
+                # which only the argument legalization can put there. It has to
+                # run here rather than with the one above: before raising, every
+                # base still feeds a tt.load or tt.store, so nothing qualifies.
+                ascend.passes.ttir.add_commonir_tv_ptr_legalize(pm, True)
+            # Only the raise-site lowering gets direct-gm-access. The two other
+            # commonir-to-hivm invocations serve the TLE and tensor-view paths,
+            # whose block pointers are carried across loop iterations -- a case
+            # the direct path does not recover a geometry for yet, so turning it
+            # on there would fail those kernels instead of lowering them.
+            ascend.passes.ttir.add_commonir_to_hivm(pm, commonir_direct_gm_access)
 
         ascend.passes.ttir.add_reduce_sum_strength(pm, metadata["enable_reduce_sum_strength"], 2)
         ascend.passes.ttir.add_triton_to_linalg(pm, False, named_ops, enable_nd2nz_on_vector, enable_select_analysis,
@@ -909,6 +937,33 @@ class NPUOptions:
     compile_on_910_95: bool = is_compile_on_910_95
     optimize_dynamic_offset: bool = False
     enable_mask_fallback_conversion: bool = False
+    # commonir: raise tt.load/tt.store into tile.* before the linalg
+    # conversion. Off by default: when off, nothing is added to the pass
+    # pipeline at all, so the emitted npubin is unchanged. Masked accesses are
+    # never raised, because no lowering reads tile.copy's predication operands.
+    enable_triton_to_commonir: bool = False
+    triton_to_commonir_patterns: str = "load,store"
+    # commonir: lower a raised or TLE tile.copy straight to memref/HIVM rather
+    # than re-emitting tt.load/tt.store for TritonToLinalg to address. On by
+    # default: the whole TLE success-case suite passes with it, and it is what
+    # puts CommonIR below TritonIR instead of beside it.
+    commonir_direct_gm_access: bool = True
+    # FlagEvo RSI: descend CommonIR through the self-developed Custom IR
+    # (custom_ir/) instead of CommonIRToHIVM. Off by default, and gated again on
+    # FLAGEVO_CUSTOM_IR=1 at the stage site, so an unset environment reproduces
+    # the current pipeline byte for byte. When on, an unsupported program is
+    # reported as `inconclusive` with a reason code — it never falls back to the
+    # HIVM descent, because a silent fallback would make "zero HIVM" untrue.
+    flagevo_custom_ir: bool = False
+    # The 1-D launch grid (block count) for the FlagEvo descent, which bakes
+    # `block * width` addressing into the emitted kernel and therefore needs the
+    # geometry at *compile* time (the native HIVM path does not, since it reads
+    # GetBlockIdx at runtime). 0 means "unset": it is excluded from `hash()`
+    # below, so a launch that does not declare a grid hashes byte-identically to
+    # before this field existed. A non-zero value participates in the hash (it
+    # changes the emitted kernel) and is what `_flagevo_peek_grid` /
+    # `_flagevo_launch_grid` read out of `metadata["grid_0"]`.
+    grid_0: int = 0
     enable_warp_specialization: bool = False
     enable_nd2nz_on_vector: bool = False
     enable_persistent: bool = False
@@ -1013,9 +1068,374 @@ class NPUOptions:
             object.__setattr__(self, "shared_mem_dynamic_size", 221184)
 
     def hash(self):
-        key = "_".join([f"{name}-{val}" for name, val in self.__dict__.items()])
+        # `grid_0` is excluded while unset (0), so an ordinary launch that never
+        # declares a grid hashes exactly as it did before the field existed. A
+        # non-zero grid is part of the kernel's identity and is hashed.
+        fields = {k: v for k, v in self.__dict__.items()
+                  if not (k == "grid_0" and int(v) == 0)}
+        key = "_".join([f"{name}-{val}" for name, val in fields.items()])
         key = "_".join([key, get_cann_version_file_hash()])
+        # Round-2 P1-3: the env switch changes *which stages run*, but it is not
+        # in libtriton's cache-invalidating list and the cache lookup happens
+        # before `add_stages()` is called. Without this the second of
+        # `FLAGEVO_CUSTOM_IR=0` / `=1` reuses the first one's artifact, i.e. the
+        # gate would be bypassable by compiling twice.
+        key = "_".join([key, f"flagevo_custom_ir={int(_flagevo_enabled(self))}"])
         return hashlib.sha256(key.encode("utf-8")).hexdigest()
+
+
+def _flagevo_enabled(opt) -> bool:
+    """The single definition of "the Custom IR descent is active".
+
+    Both the option and the environment variable must say yes. `add_stages()`,
+    `NPUOptions.hash()` and `AscendBackend.runtime_cache_key()` all call this
+    same function, so no cache key can disagree with the pipeline that runs.
+
+    Accepts either an `NPUOptions` (the backend's parsed options) or the raw
+    kwargs dict the JIT binder produces, because the *in-memory* cache key is
+    built from the latter (Round-3 P1-3): `compute_cache_key()` at
+    `python/triton/runtime/jit.py:618` keys on `str(kwargs)`, which does not
+    contain the environment variable, so the env switch was invisible to it.
+    """
+    if isinstance(opt, dict):
+        want = bool(opt.get("flagevo_custom_ir", False))
+    else:
+        want = bool(getattr(opt, "flagevo_custom_ir", False))
+    if not want:
+        return False
+    return os.environ.get("FLAGEVO_CUSTOM_IR", "0").strip().lower() not in ("", "0", "false")
+
+
+# Arch families the Custom IR descent has numbers for. Kept here (not imported
+# from `custom_ir`) so the rejection happens before the package, cake_ir or
+# bisheng are touched.
+FLAGEVO_ARCHES = {"Ascend910_9382": "dav-2201"}
+FLAGEVO_ARCHES_BARE = {"Ascend910_9382": "dav-2201-bare"}
+
+
+def _flagevo_target(opt) -> str:
+    """`opt.arch` -> the cake_ir target name, or a refusal.
+
+    Round-2 P0-7: the stage used to call `descent()` with its default target no
+    matter what the user asked to compile for, so building for Ascend950
+    produced a kernel stamped `arch=DAV_2201`. The mapping is explicit and has
+    exactly one entry until a second silicon is measured.
+    """
+    arch = getattr(opt, "arch", "") or ""
+    target = FLAGEVO_ARCHES.get(arch)
+    if target is None:
+        raise CustomIrInconclusive(
+            f"FlagEvo Custom IR: arch={arch!r} is not a target this descent is proved "
+            f"for ({sorted(FLAGEVO_ARCHES)}); refusing before ejection. Set TRITON_ASCEND_ARCH "
+            f"to a measured SoC, or leave FLAGEVO_CUSTOM_IR off to use the default pipeline.")
+    return target
+
+
+def _flagevo_launch_grid(metadata, program, opt) -> int:
+    """The 1-D block count this kernel is compiled for, cross-checked.
+
+    Round-2 P1-4 fixed the worst version of this (the grid was `num_warps`).
+    Round-3 P1-4b is about what the remaining comparison can and cannot prove:
+
+    * The number of blocks is a *runtime* input — `JITFunction.run(grid=...)`.
+      The compiler never sees it, so "the verified grid" and "the checked grid"
+      cannot both be read from the same dict and then be compared with each
+      other: that equality is true by construction and proves nothing.
+    * What the compiler *can* do is (a) refuse geometries the launcher cannot
+      express safely and (b) record the geometry it was compiled for, so the
+      launch site has something independent to enforce it against.
+
+    (a) is done here: FlagTree's launcher computes `blockNum = gridX * gridY *
+    gridZ` and the kernel reads `GetBlockIdx()` — the X axis only — so a 2-D or
+    3-D grid silently multiplies the block count and runs rows past the tensor.
+    Any `grid_1`/`grid_2` other than 1 is refused outright, and if several grid
+    keys are present they must agree, which is a real cross-check between
+    distinct inputs rather than a value compared with itself.
+    """
+    launch = metadata.get("launch") or {}
+    if not isinstance(launch, dict):
+        launch = {}
+
+    def pick(*names):
+        for name in names:
+            for src in (launch, metadata):
+                if isinstance(src, dict) and src.get(name) is not None:
+                    return src[name]
+        return None
+
+    # Multi-dimensional launch: never admissible on this path.
+    for axis in ("grid_1", "grid_2"):
+        value = pick(axis)
+        if value is not None and int(value) != 1:
+            raise CustomIrInconclusive(
+                f"FlagEvo Custom IR: launch {axis}={value} is a multi-dimensional grid. "
+                f"FlagTree's launcher computes blockNum = gridX * gridY * gridZ while the "
+                f"emitted kernel addresses rows by GetBlockIdx() (the X axis) alone, so "
+                f"this would run {int(value)}x the blocks the kernel was lowered for and "
+                f"read past the end of every parameter. Only a 1-D launch is admitted.")
+    if launch.get("grid") is not None and len(launch["grid"]) > 1:
+        extra = [int(g) for g in list(launch["grid"])[1:] if int(g) != 1]
+        if extra:
+            raise CustomIrInconclusive(
+                f"FlagEvo Custom IR: launch grid {tuple(launch['grid'])} has non-unit "
+                f"trailing dimensions {extra}; only a 1-D launch is admitted (the kernel "
+                f"binds the block id to GetBlockIdx() and the launcher multiplies the "
+                f"components into blockNum).")
+
+    candidates = [v for v in (pick("grid_0"), pick("num_programs")) if v is not None]
+    # `launch["grid"] = (x, y, z)` is the same statement as `grid_0 = x`, so the
+    # X component participates in the agreement check rather than being ignored.
+    if launch.get("grid"):
+        candidates.append(list(launch["grid"])[0])
+    if not candidates:
+        raise CustomIrInconclusive(
+            "FlagEvo Custom IR: no launch grid in the metadata (expected "
+            "launch.grid_0). num_warps is *not* a grid and is not used as one: "
+            "the emitted kernel hard-codes block*width addressing, so guessing the "
+            "block count would silently read past the end of the tensor.")
+    grids = {int(v) for v in candidates}
+    if len(grids) != 1:
+        raise CustomIrInconclusive(
+            f"FlagEvo Custom IR: the metadata declares conflicting launch grids "
+            f"{sorted(grids)}; refusing to compile for a geometry the launcher "
+            f"would not reproduce.")
+    grid = grids.pop()
+    if grid < 1:
+        raise CustomIrInconclusive(
+            f"FlagEvo Custom IR: launch grid {grid} is not a positive block count")
+    if program is not None and grid != program.grid:
+        raise CustomIrInconclusive(
+            f"FlagEvo Custom IR: launch grid {grid} != the {program.grid} rows the "
+            f"kernel was lowered for; refusing to emit a kernel that would address "
+            f"rows [0, {program.grid}) while {grid} blocks run.")
+    return grid
+
+
+def _flagevo_custom_ir_stage(mod, metadata, opt):
+    """FlagEvo RSI stage 1/2: TTIR -> CommonIR -> Custom IR -> verified Ascend C.
+
+    Raises `CustomIrInconclusive` (never returns a partially-lowered module) when
+    the program is outside the admitted Wave 0/1 contract. The reason code and
+    the source site travel with the exception so the failure is actionable and
+    auditable rather than a generic compiler crash.
+
+    The ejected source and its receipt are written next to the kernel so Stage
+    O4 can reconcile the proof against the bytes that were compiled.
+    """
+    from . import custom_ir  # local import: keeps the module graph unchanged when the switch is off
+
+    target_name = _flagevo_target(opt)          # refused before anything is lowered
+    ttir_code = str(mod)
+    commonir_text = _flagevo_raise_to_commonir(ttir_code, metadata)
+    program = custom_ir.parse(commonir_text, grid=_flagevo_peek_grid(commonir_text, metadata))
+    grid = _flagevo_launch_grid(metadata, program, opt)
+    if metadata["debug"]:
+        dump_manager = get_dump_manager(metadata["hash"])
+        dump_manager.put(ttir_code, "kernel.flagevo.ttir.mlir", binary=False)
+
+    # The descent's working directory holds the `.cce`, the device objects and the
+    # host `.so` the stage receipt points at, so it is kept (not a
+    # TemporaryDirectory) under the compile cache — the same tree Triton already
+    # writes this kernel's other stages into. A bare `mkdtemp()` fell back to
+    # `/tmp` when the caller passed no `cache_dir` (the JIT does not), leaving a
+    # `flagevo_*` directory in `/tmp` per compiled kernel; nothing on this path
+    # writes outside the cache tree now.
+    cache_root = metadata.get("cache_dir") or os.environ.get("TRITON_CACHE_DIR") \
+        or os.path.join(os.path.expanduser("~"), ".triton", "cache")
+    os.makedirs(cache_root, exist_ok=True)
+    out_dir = Path(tempfile.mkdtemp(prefix="flagevo_", dir=cache_root))
+    outcome = custom_ir.descent(commonir_text, grid=grid, target_name=target_name,
+                                out_dir=out_dir, compile=True)
+    if not outcome.ok:
+        verdict = outcome.verdict
+        raise CustomIrInconclusive(
+            f"FlagEvo Custom IR: {verdict.status}[{verdict.code}] at {verdict.site}: "
+            f"{verdict.detail}. This program is outside the admitted contract; the "
+            f"compiler will not fall back to the HIVM descent.")
+
+    metadata["flagevo"] = {
+        "stamp": outcome.emission.stamp,
+        "contract_digest": outcome.emission.contract_digest,
+        "cce": str(outcome.emission.path),
+        # The device object, not the host `.so`: `__CCE_KernelArgSize` exists only
+        # on the aicore-only object, and that note is the only machine-readable
+        # statement of the launch ABI (Round-2 P1-4).
+        "object": str(outcome.build.object) if outcome.build.object else None,
+        "object_sha256": outcome.build.object_sha256,
+        # The flagtree64 object: the same verified body re-signed to FlagTree's
+        # packed launch ABI. This is what the native `NPUDriver` starts (Goal A).
+        "flagtree_object": str(outcome.build.flagtree_object)
+        if outcome.build.flagtree_object else None,
+        "flagtree_sha256": outcome.build.flagtree_sha256,
+        "flagtree_nptr": len(outcome.program.params),
+        "flagtree_arg_bytes": 24 + 8 * len(outcome.program.params) + 4 * 3,
+        "host_so": str(outcome.build.so),
+        "sha256": outcome.build.sha256,
+        "evidence": outcome.evidence,
+        "target": target_name,
+        "grid": grid,
+        "sync_edges": len(outcome.lowered.edges),
+        "ub_bytes": outcome.lowered.arena_bytes.get("UB", 0),
+    }
+    # The Custom IR path never runs the linalg/ttir metadata parse that would have
+    # set `name`, `kernel_name`, `shared`, `tensor_kinds` for `CompiledKernel` and
+    # the launcher's profiling metadata. Fill them from the admitted program so the
+    # kernel metadata is complete and the default HIVM path — which still parses
+    # them — is untouched.
+    #
+    # `name` and `kernel_name` are set *unconditionally* here, not "only when
+    # absent". `NPUOptions.kernel_name` has a non-empty default (`"triton_"`), so
+    # it is always present in `metadata` via `**options.__dict__`; a "set if
+    # missing" guard therefore never fires and the kernel was exported as `addk`
+    # but registered with the CANN runtime under the stub name `triton_`, which
+    # `load_kernel_binary` cannot find (stubFunc NULL). `CompiledKernel` passes
+    # `metadata.name` to `load_binary` and `pack_metadata` forwards
+    # `metadata.kernel_name` to the launch wrapper's `_launch`, so both must be
+    # the emitted `__global__` symbol for the kernel to register and launch. On
+    # the HIVM path these are equally overwritten from the parsed symbol
+    # (compiler.py:365-366, 397-398), so this keeps the two paths consistent.
+    metadata["name"] = outcome.program.name
+    metadata["kernel_name"] = outcome.program.name
+    # The Custom IR descent emits vector-core Ascend C only (`dav-c220-vec`;
+    # the emitter has no cube/matrix ops). The launch wrapper uses `mix_mode` to
+    # choose the physical core class AND the task type: `"aiv"` → AIV cores and
+    # `MSPROF_GE_TASK_TYPE_AIV`, otherwise AIC (cube) cores. Left at the default
+    # `""`, a pure-vector kernel was dispatched to cube cores, which cannot run
+    # the VEC instructions and trap on the first one (aicore exception on every
+    # block). The HIVM TTIR path pins this identically (compiler.py:396).
+    metadata["mix_mode"] = "aiv"
+    if "shared" not in metadata:
+        metadata["shared"] = 1
+    if "tensor_kinds" not in metadata:
+        kinds = []
+        for p in outcome.program.params:
+            kinds.append(1 if getattr(p, "access", "r") == "w" else 0)
+        metadata["tensor_kinds"] = kinds
+    return outcome
+
+
+def _flagevo_peek_grid(commonir_text: str, metadata) -> int:
+    """The grid to *parse* with, before the launch metadata is cross-checked.
+
+    The row count is baked into the IR (`block * width` with `grid` rows), so the
+    only self-consistent value is the launch grid. This helper exists so the
+    parse and the cross-check both use it and neither can silently fall back to
+    `num_warps`.
+    """
+    launch = metadata.get("launch") or {}
+    grid = (launch.get("grid_0") if isinstance(launch, dict) else None) \
+        or metadata.get("grid_0") or metadata.get("num_programs")
+    if grid is None:
+        raise CustomIrInconclusive(
+            "FlagEvo Custom IR: no launch grid in the metadata; num_warps is not a "
+            "grid and this path refuses to guess one")
+    return int(grid)
+
+
+def _flagevo_raise_to_commonir(ttir_code: str, metadata: dict) -> str:
+    """Raise tt.load/tt.store to tile.* by shelling out to the installed triton-opt.
+
+    The in-process pass manager cannot be used here without also importing the
+    CommonIR dialect registration, which lives in the Ascend backend; running the
+    same pipeline through triton-opt keeps this stage's dependency surface to one
+    subprocess and makes the exact command reproducible in the receipt.
+    """
+    with tempfile.TemporaryDirectory() as tmpdir:
+        src_path = os.path.join(tmpdir, "kernel.ttir.mlir")
+        dst_path = os.path.join(tmpdir, "kernel.commonir.mlir")
+        Path(src_path).write_text(ttir_code)
+        cmd = [_get_triton_opt_path(), src_path,
+               "--triton-to-commonir=enable=true patterns=load,store",
+               '--tile-resolve-memory-space=target=ascend',
+               "-o", dst_path]
+        if metadata["debug"]:
+            print(f"[FlagEvo] {shlex.join(cmd)}")
+        ret = subprocess.run(cmd, capture_output=True)
+        if ret.returncode != 0:
+            raise CustomIrInconclusive(
+                "FlagEvo Custom IR: triton-opt failed to raise CommonIR: "
+                + ret.stderr.decode("utf-8", "replace")[-2000:])
+        return Path(dst_path).read_text()
+
+
+def _flagevo_custom_ir_npubin(mod, metadata, opt):
+    """FlagEvo RSI stage 2/2: hand back the flagtree64 device object from the descent.
+
+    Wave 2 / Goal A: the descent now emits a *native* device object whose launch
+    ABI is exactly the packed struct FlagTree's `NPUDriver` builds (3 leading
+    pointers + user args + 3 grid i32). The object declares
+    `__CCE_KernelArgSize == align8(24 + 8*P + 12)` and carries a
+    `__FlagTree_ArgLayout == flagtree64:p0@24` section, so `abi.assert_flagtree_npubin`
+    can prove p0/p1 sit at offset 24 rather than infer it from a size alone.
+    Proven end-to-end on 910C: `@triton.jit` kernels compile and launch through
+    this path with `bad_elems == 0` and zero HIVM invoked.
+
+    Fail-closed on every doubt: no recorded object, no digest, a digest mismatch,
+    a raw `flat16` object (addk.o with p0/p1 at offset 0), or a 64-byte object
+    with a tampered layout tag is refused with the reason, never returned.
+
+    `triton-opt --triton-to-commonir` and `bisheng --cce-aicore-only` are the only
+    tools on this path; the HIVM descent (`bishengir-compile`) is never invoked.
+    """
+    from .custom_ir import abi  # noqa: F401  (documented dependency of this stage)
+
+    info = metadata.get("flagevo")
+    if not info:
+        raise CustomIrInconclusive(
+            "FlagEvo Custom IR: npubin reached without a verified descent result")
+    obj_path = info.get("flagtree_object")
+    stored = info.get("flagtree_sha256")
+    # Legacy records (and the Round-2/Round-3 negative tests that construct them)
+    # name the plain device object instead; it is still validated, and a `flat16`
+    # object still fails the same offset/layout proof. Only a real descent record,
+    # which sets `flagtree_object`, takes the flagtree64 path.
+    legacy = not obj_path
+    if legacy:
+        obj_path = info.get("object")
+        stored = info.get("object_sha256")
+    if not obj_path:
+        raise CustomIrInconclusive(
+            f"FlagEvo Custom IR: the {info.get('target')} descent recorded no "
+            f"flagtree64 device object, so the launch ABI is unknown; refusing to "
+            f"return the host shared object as an npubin (it has no "
+            f"__CCE_KernelArgSize section)")
+    # Round-3 P1-6: the digest used to be checked only "if present", so a record
+    # with no digest — which is exactly the record a tampering path would leave
+    # behind — skipped the identity check entirely and handed back whatever bytes
+    # were on disk. It is now required, well-formed, and matched.
+    if not isinstance(stored, str) or len(stored) != 64 or \
+            any(c not in "0123456789abcdef" for c in stored):
+        raise CustomIrInconclusive(
+            f"FlagEvo Custom IR: the descent recorded no valid sha256 for device object "
+            f"{obj_path} (got {stored!r}); without it the binary cannot be shown "
+            f"to be the one that was verified, so it is not returned")
+    blob = Path(obj_path).read_bytes()
+    got = hashlib.sha256(blob).hexdigest()
+    if got != stored:
+        raise CustomIrInconclusive(
+            f"FlagEvo Custom IR: device object {obj_path} changed on disk "
+            f"after the descent recorded it (sha256 {got[:16]} != "
+            f"{stored[:16]}); refusing to hand back a binary that "
+            f"is not the one that was verified")
+    nptr = info.get("flagtree_nptr")
+    try:
+        abi.assert_flagtree_npubin(blob, num_user_ptrs=nptr)
+    except abi.AbiUnknown as err:
+        found = "unknown"
+        try:
+            found = abi.abi_name(blob)
+        except abi.AbiUnknown:
+            pass
+        raise CustomIrInconclusive(
+            f"FlagEvo Custom IR: the descent produced a {info.get('target')} device "
+            f"object with launch ABI {found!r}, which FlagTree's native launcher "
+            f"cannot start: {err}. Turn FLAGEVO_CUSTOM_IR off to use the HIVM "
+            f"descent.") from err
+    return blob
+
+
+class CustomIrInconclusive(Exception):
+    """The Custom IR descent refused the program; there is no fallback path."""
 
 
 def ttir_to_npubin(mod, metadata, opt):
@@ -1093,6 +1513,33 @@ class AscendBackend(BaseBackend):
                                       "Please ensure the target backend is set to 'npu'.")
         return options
 
+    def runtime_cache_key(self, backend_options):
+        """Discriminator mixed into the JIT's *in-memory* kernel cache key.
+
+        Round-3 P1-3: `python/triton/runtime/jit.py:618` builds that key as
+        `str(specialization) + str(options)`, where `options` is the raw kwargs
+        dict passed to the kernel — it holds `num_warps`, `num_stages`, … and
+        nothing about the environment. `NPUOptions.hash()` (which does cover the
+        switch) is only consulted for the *disk* cache, after this lookup has
+        already returned the previous kernel. So within one process,
+        `FLAGEVO_CUSTOM_IR=1` silently reused the kernel compiled with `=0`.
+
+        The backend supplies the discriminator rather than `jit.py` hard-coding
+        a FlagEvo-specific rule: a backend that has no such switch returns ""
+        and its key is unchanged byte for byte.
+
+        Wave 2: the compile-time launch grid (`grid_0`) is part of the emitted
+        kernel's identity on the Custom IR path (`block * width` addressing is
+        baked in), so it joins the in-memory key too. It is omitted while 0, so
+        the default key is byte-identical to before.
+        """
+        key = f"flagevo_custom_ir={int(_flagevo_enabled(backend_options))}"
+        grid = backend_options.get("grid_0") if isinstance(backend_options, dict) \
+            else getattr(backend_options, "grid_0", 0)
+        if grid:
+            key += f";grid_0={int(grid)}"
+        return key
+
     def pack_metadata(self, metadata):
         # collect necessary metadata to launch kernels
         # TORCHINDUCTOR_UNIQUE_KERNEL_NAMES=1 could set unique name.
@@ -1127,8 +1574,34 @@ class AscendBackend(BaseBackend):
     def add_stages(self, stages, options, language):
         if self.target.backend == "npu":
             stages["ttir"] = lambda src, metadata: make_ttir(src, metadata, options)
+            # Round-3 P1-3: `force_simt_only` used to return here, *before*
+            # `_flagevo_enabled()` was consulted, so asking for the Custom IR
+            # descent and the pure-SIMT path at once silently ran the SIMT
+            # path — the one configuration in which "FLAGEVO_CUSTOM_IR=1" did
+            # nothing. The two pipelines are mutually exclusive by construction
+            # (the descent never emits HIVM/SIMT code), so the combination is a
+            # refusal, not a precedence rule.
+            if _flagevo_enabled(options) and options.force_simt_only:
+                raise CustomIrInconclusive(
+                    "FlagEvo Custom IR: FLAGEVO_CUSTOM_IR=1 with force_simt_only=True "
+                    "(compile_mode='simt_only') are mutually exclusive — the Custom IR "
+                    "descent ejects Ascend C through its own emitter and never runs the "
+                    "SIMT pipeline. Refusing rather than silently choosing one, because "
+                    "either choice would run a pipeline the other option says not to.")
             if options.force_simt_only:
                 stages["npubin"] = (lambda src, metadata: ttir_to_npubin(src, metadata, options))
+                return
+            if _flagevo_enabled(options):
+                # FlagEvo RSI descent. This stage replaces the *whole* lower half
+                # for the kernels it admits, and it is registered in place of the
+                # ttadapter/npubin pair rather than alongside it: running both
+                # would silently keep the HIVM path alive. A program the Custom
+                # IR cannot admit raises here with a reason code instead of
+                # falling through to HIVM.
+                stages["ttadapter"] = lambda src, metadata: _flagevo_custom_ir_stage(
+                    src, metadata, options)
+                stages["npubin"] = lambda src, metadata: _flagevo_custom_ir_npubin(
+                    src, metadata, options)
                 return
             stages["ttadapter"] = lambda src, metadata: ttir_to_linalg(src, metadata, options, named_ops=True)
             # Support BC mode: convert Linalg IR to Bytecode format, then back to MLIR

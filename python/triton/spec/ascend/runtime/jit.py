@@ -600,13 +600,28 @@ class JitFunctionInfo:
     jit_function: JITFunction
 
 
-def compute_cache_key(kernel_key_cache, specialization, options):
-    key = (tuple(specialization), str(options))
+def compute_cache_key(kernel_key_cache, specialization, options, backend=None):
+    """Key for the in-memory kernel cache of one JIT function on one device.
+
+    `options` here is the raw kwargs dict the binder produced, so it holds only
+    what the *caller* passed — nothing derived from the environment. A backend
+    whose pipeline selection depends on the environment (the Ascend backend's
+    `FLAGEVO_CUSTOM_IR` switch) would therefore reuse a kernel compiled under a
+    different pipeline. `BaseBackend.runtime_cache_key()` lets the backend state
+    that part of its identity; backends that do not define it keep this key
+    byte for byte as it was.
+    """
+    discriminator = ""
+    if backend is not None:
+        runtime_cache_key = getattr(backend, "runtime_cache_key", None)
+        if runtime_cache_key is not None:
+            discriminator = runtime_cache_key(options) or ""
+    key = (tuple(specialization), str(options), discriminator)
     cache_key = kernel_key_cache.get(key, None)
     if cache_key is not None:
         return cache_key
 
-    cache_key = str(specialization) + str(options)
+    cache_key = str(specialization) + str(options) + discriminator
     kernel_key_cache[key] = cache_key
     return cache_key
 
@@ -725,7 +740,9 @@ class JITFunction(JITCallable, KernelInterface[T]):
         # the type and the second parameter is the 'specialization' value.
         bound_args, specialization, options = binder(*args, **kwargs)
 
-        key = compute_cache_key(kernel_key_cache, specialization, options)
+        # The backend supplies the environment-dependent part of its identity:
+        # the parse happens after this lookup, so `options` cannot carry it.
+        key = compute_cache_key(kernel_key_cache, specialization, options, backend)
         kernel = kernel_cache.get(key, None)
 
         # Kernel is not cached; we have to compile.

@@ -152,6 +152,64 @@ class _DebuggerHiddenArgABI:
         )
 
 
+def _flagevo_compiled_grid(metadata):
+    """The 1-D grid a Custom IR kernel was compiled for, or None for non-Custom-IR kernels.
+
+    Round-4 P1-4b: if `metadata.flagevo` is present (even as `{}`), this kernel
+    carries the Custom IR marker and MUST supply a positive integer verified grid.
+    Missing or malformed geometry fails closed rather than silently disabling the
+    launch check.
+    """
+    info = getattr(metadata, "flagevo", None)
+    if info is None:
+        return None
+    if not isinstance(info, dict):
+        raise RuntimeError(
+            f"FlagEvo Custom IR: malformed metadata.flagevo ({type(info).__name__}); "
+            f"refusing to launch without verified geometry")
+    grid = info.get("grid")
+    if isinstance(grid, bool) or not isinstance(grid, int) or grid <= 0:
+        raise RuntimeError(
+            f"FlagEvo Custom IR: metadata.flagevo is missing a valid positive integer "
+            f"verified grid (got {grid!r}); refusing to launch")
+    return grid
+
+
+def _flagevo_check_launch_grid(verified_grid, launch_args, metadata):
+    """Refuse a launch whose geometry is not the one the descent verified.
+
+    Non-Custom-IR kernels (`metadata.flagevo is None` and `verified_grid is None`)
+    are untouched. Any kernel carrying `metadata.flagevo` with missing verified
+    geometry fails closed.
+    """
+    if verified_grid is None:
+        if getattr(metadata, "flagevo", None) is not None:
+            raise RuntimeError(
+                "FlagEvo Custom IR: missing verified compiled grid on a flagevo kernel; "
+                "refusing to launch")
+        return
+    try:
+        grid_x, grid_y, grid_z = (int(v) for v in launch_args)
+    except (TypeError, ValueError) as err:
+        raise RuntimeError(
+            f"FlagEvo Custom IR: cannot read the launch geometry {launch_args!r} for a "
+            f"kernel verified for {verified_grid} block(s); refusing to launch") from err
+    if grid_y != 1 or grid_z != 1:
+        raise RuntimeError(
+            f"FlagEvo Custom IR: kernel was verified for a 1-D launch of "
+            f"{verified_grid} block(s) but is being launched with grid=({grid_x}, "
+            f"{grid_y}, {grid_z}). The emitted kernel binds the block id to "
+            f"GetBlockIdx() (X only) while the launcher runs gridX*gridY*gridZ = "
+            f"{grid_x * grid_y * grid_z} blocks, which would read past the end of "
+            f"every parameter. Refusing to launch.")
+    if grid_x != verified_grid:
+        raise RuntimeError(
+            f"FlagEvo Custom IR: kernel was verified for {verified_grid} block(s) but "
+            f"is being launched with {grid_x}. The emitter bakes block*width addresses "
+            f"from the verified grid, so this would address rows "
+            f"[0, {verified_grid}) while {grid_x} blocks run. Refusing to launch.")
+
+
 class NPULauncher(object):
 
     def __init__(self, src, metadata):
@@ -159,6 +217,16 @@ class NPULauncher(object):
         self.enable_msprof_register_tensor = os.getenv("TRITON_REGISTER_TENSOR_MSPROF",
                                                        'false').lower() in ('true', '1')
         debug_mode = metadata.debug
+        # FlagEvo Custom IR: the geometry the kernel was *compiled* for.
+        #
+        # Round-3 P1-4b: `Program.grid` and the grid checked at compile time both
+        # came from the same metadata, so comparing them proved nothing, and the
+        # launch grid itself is only resolved in `JITFunction.run()` — after the
+        # compile and the cache lookup. The compiled geometry is therefore
+        # recorded in the kernel's metadata here and enforced against the actual
+        # launch arguments below, which is the first point where an independent
+        # value exists.
+        self.flagevo_grid = _flagevo_compiled_grid(metadata)
         header_src = generate_npu_header_src()
         constants = src.constants if hasattr(src, "constants") else dict()
         cst_key = lambda i: src.fn.arg_names.index(i) if isinstance(i, str) else i
@@ -179,6 +247,12 @@ class NPULauncher(object):
         self.launch = getattr(mod, "launch")
 
     def __call__(self, *args, **kwargs):
+        # args[0..2] are gridX, gridY, gridZ — the geometry `JITFunction.run()`
+        # resolved for this launch. For a Custom IR kernel it must be the
+        # geometry the descent verified, or the kernel addresses rows the
+        # parameters do not have (and the launcher multiplies the components
+        # into blockNum, so a 2-D grid silently runs more blocks).
+        _flagevo_check_launch_grid(self.flagevo_grid, args[:3], self.metadata)
         if self.compile_only:
             cache_manager = get_cache_manager(args[5]['hash'])
             print("[INFO]: skip running kernel")

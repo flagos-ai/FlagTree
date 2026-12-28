@@ -1,6 +1,9 @@
 #pragma once
 #include "ascend/include/AutoBlockify/Passes.h"
 #include "ascend/include/CommonIRToHIVM/Passes.h"
+#include "mlir-ext/Conversion/TritonToCommonIR/Passes.h"
+#include "mlir-ext/Dialect/CommonIR/IR/CommonIRDialect.h"
+#include "mlir-ext/Dialect/CommonIR/Transforms/Passes.h"
 #include "ascend/include/DynamicCVPipeline/AddControlFlowCondition.h"
 #include "ascend/include/TritonToAnnotation/Passes.h"
 #include "ascend/include/TritonToHFusion/Passes.h"
@@ -115,6 +118,8 @@ inline void registerTritonDialects(mlir::DialectRegistry &registry) {
   mlir::triton::registerTritonToLLVMPasses();
   mlir::triton::registerAutoBlockifyPasses();
   mlir::triton::registerCommonIRToHIVMPasses();
+  mlir::triton::tile::registerTritonToCommonIRPasses();
+  mlir::triton::tile::registerCommonIRTransformsPasses();
   mlir::triton::cfg::registerTritonToGraphPasses();
   mlir::triton::registerBubbleUpOperationPass();
 
@@ -183,6 +188,7 @@ inline void registerTritonDialects(mlir::DialectRegistry &registry) {
 #endif
       mlir::ROCDL::ROCDLDialect, mlir::triton::gluon::GluonDialect,
       mlir::triton::tv::TensorViewDialect,
+      mlir::triton::tile::CommonIRDialect,
       mlir::triton::ascend::TritonAscendDialect, mlir::hivm::HIVMDialect,
       mlir::scope::ScopeDialect, mlir::hacc::HACCDialect,
       mlir::annotation::AnnotationDialect, mlir::hfusion::HFusionDialect,

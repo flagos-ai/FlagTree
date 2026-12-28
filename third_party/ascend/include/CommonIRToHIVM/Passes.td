@@ -32,17 +32,40 @@ def CommonIRTvPtrLegalize
     : Pass<"commonir-tv-ptr-legalize", "mlir::ModuleOp"> {
   let summary = "Legalize view base pointer kernel arguments to memref<?xT, GM>";
   let constructor = "triton::createCommonIRTvPtrLegalizePass()";
+  let options = [
+      Option<"raisedAccesses", "raised-accesses", "bool", /*default*/"false",
+             "Also legalize a base pointer whose whole address expression is "
+             "consumed by tile.copy, whether that copy was raised from tt.* or "
+             "emitted by the TLE frontend">
+  ];
   let dependentDialects = [
     "hivm::HIVMDialect",
     "mlir::memref::MemRefDialect",
     "mlir::triton::tv::TensorViewDialect",
     "mlir::triton::TritonDialect",
+    "triton::tile::CommonIRDialect",
   ];
 }
 
 def CommonIRToHIVM : Pass<"commonir-to-hivm", "mlir::ModuleOp"> {
   let summary = "Convert CommonIR dialect to HIVM dialect";
+  let description = [{
+      Lowers the tile dialect onto Ascend hardware IR.
+
+      With `direct-gm-access`, a pointer-backed tile.copy is lowered by reading
+      its address expression and mask here and emitting a
+      memref.reinterpret_cast plus a clipped memref.copy. Without it, the copy
+      is lowered by re-emitting tt.load/tt.store and leaving the addressing to
+      TritonToLinalg, which puts this lowering's correctness in the hands of a
+      pass above it. The option is off by default because the direct path does
+      not yet cover a block pointer carried across loop iterations.
+  }];
   let constructor = "triton::createCommonIRToHIVMPass()";
+  let options = [
+      Option<"directGmAccess", "direct-gm-access", "bool", /*default*/"false",
+             "Lower pointer-backed tile accesses straight to memref/HIVM ops "
+             "instead of re-emitting tt.load/tt.store">
+  ];
   let dependentDialects = [
     "hivm::HIVMDialect",
     "triton::tile::CommonIRDialect",

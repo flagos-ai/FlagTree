@@ -23,6 +23,7 @@
 #include "incubated/Conversion/TritonToLinalgIncubated/Passes.h"
 #include "incubated/Conversion/TritonToStructuredIncubated/Passes.h"
 #include "incubated/Conversion/TritonToUnstructureIncubated/Passes.h"
+#include "mlir-ext/Conversion/TritonToCommonIR/Passes.h"
 #include "mlir-ext/Dialect/CommonIR/Transforms/Passes.h"
 // Only the dialect registration below needs TensorView here; the construction
 // API moved to third_party/tle/dsa/tle_ir.cc.
@@ -413,13 +414,35 @@ void init_triton_ascend_passes_ttir(py::module &&m) {
   });
 
 #ifdef __TLE_DSA__
-  m.def("add_commonir_tv_ptr_legalize", [](mlir::PassManager &pm) {
-    pm.addPass(mlir::triton::createCommonIRTvPtrLegalizePass());
-  });
+  m.def(
+      "add_commonir_tv_ptr_legalize",
+      [](mlir::PassManager &pm, bool raisedAccesses) {
+        pm.addPass(
+            mlir::triton::createCommonIRTvPtrLegalizePass(raisedAccesses));
+      },
+      py::arg("pm"), py::arg("raised_accesses") = false);
 
-  m.def("add_commonir_to_hivm", [](mlir::PassManager &pm) {
-    pm.addPass(mlir::triton::createCommonIRToHIVMPass());
-  });
+  m.def(
+      "add_commonir_to_hivm",
+      [](mlir::PassManager &pm, bool directGmAccess) {
+        pm.addPass(mlir::triton::createCommonIRToHIVMPass(directGmAccess));
+      },
+      py::arg("pm"), py::arg("direct_gm_access") = false);
+
+  m.def("add_tile_resolve_memory_space",
+        [](mlir::PassManager &pm, const std::string &target) {
+          mlir::triton::tile::CommonIRResolveMemorySpaceOptions opts;
+          opts.target = target;
+          pm.addPass(mlir::triton::tile::createCommonIRResolveMemorySpace(opts));
+        });
+
+  m.def("add_triton_to_commonir",
+        [](mlir::PassManager &pm, bool enable, const std::string &patterns) {
+          mlir::triton::tile::TritonToCommonIROptions opts;
+          opts.enable = enable;
+          opts.patterns = patterns;
+          pm.addPass(mlir::triton::tile::createTritonToCommonIR(opts));
+        });
 #endif
 
   m.def("add_triton_to_llvm", [](mlir::PassManager &pm) {

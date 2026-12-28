@@ -1,5 +1,7 @@
 add_triton_library(CommonIRToHIVM
   CommonIRToHIVM.cpp
+  GmAccessGeometry.cpp
+  LoopGeometry.cpp
   ReduceSumStrengthPass.cpp
   TensorViewAccessAnalysis.cpp
   TensorViewStrategy.cpp
@@ -10,6 +12,7 @@ add_triton_library(CommonIRToHIVM
 
   LINK_LIBS
   CommonIRIR
+  TritonToStructuredIncubated
   TensorViewIR
   BiShengIRHIVMDialect
   MLIRIR

@@ -36,6 +36,18 @@ class BaseBackend(metaclass=ABCMeta):
         """Returns a unique identifier for this backend"""
         raise NotImplementedError
 
+    def runtime_cache_key(self, options) -> str:
+        """Environment-dependent part of this backend's kernel identity.
+
+        The JIT's in-memory kernel cache is keyed on the specialization and the
+        raw option kwargs, *before* `parse_options()` runs, so an option that a
+        backend derives from the environment (rather than from the call) is
+        invisible to it. A backend that has such an option overrides this and
+        returns a short discriminator; backends that do not are unaffected (the
+        base returns "", which appends nothing to the key).
+        """
+        return ""
+
     @abstractmethod
     def parse_options(self, options: dict) -> object:
         """

@@ -3,6 +3,9 @@ include_directories(${CMAKE_CURRENT_BINARY_DIR}/include)
 add_subdirectory(include)
 add_subdirectory(lib)
 if(TRITON_BUILD_PYTHON_MODULE)
+  # The pinned LLVM package's LLDTargets.cmake lists ZLIB::ZLIB in lldELF's link
+  # interface, so that imported target must exist before LLDConfig is included.
+  find_package(ZLIB REQUIRED)
   find_package(LLD REQUIRED CONFIG PATHS "${LLD_DIR}" NO_DEFAULT_PATH)
   include_directories(${LLD_INCLUDE_DIRS})
   message(STATUS "Found LLD distro-package @ ${LLD_DIR} and LLD include dirs @ ${LLD_INCLUDE_DIRS}")
