@@ -873,6 +873,9 @@ Operation *LayoutPropagation::rewriteOp(Operation *op) {
 }
 
 bool canBeRemat(Operation *op) {
+  // flagtree: backport from Triton main: triton/pull/11001, triton/pull/12268
+  if (hasEffect<MemoryEffects::Write>(op))
+    return false;
 #ifdef __TLE__
   if (hasPinnedTleResultEncoding(op))
     return false;

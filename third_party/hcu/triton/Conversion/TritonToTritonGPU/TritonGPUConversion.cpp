@@ -192,6 +192,20 @@ TritonGPUConversionTarget::TritonGPUConversionTarget(
     }
     return true;
   });
+  addDynamicallyLegalOp<triton::ScanOp>([&](triton::ScanOp op) {
+    if (!isDynamicallyLegal(op, typeConverter))
+      return false;
+    for (auto [operand, result] :
+         llvm::zip(op.getOperands(), op.getResults())) {
+      auto sourceType = dyn_cast<RankedTensorType>(operand.getType());
+      auto resultType = dyn_cast<RankedTensorType>(result.getType());
+      if (!sourceType || !resultType)
+        continue;
+      if (sourceType.getEncoding() != resultType.getEncoding())
+        return false;
+    }
+    return true;
+  });
   addDynamicallyLegalDialect<triton::tle::TleDialect>([&](Operation *op) {
     bool hasLegalRegions = true;
     for (auto &region : op->getRegions()) {

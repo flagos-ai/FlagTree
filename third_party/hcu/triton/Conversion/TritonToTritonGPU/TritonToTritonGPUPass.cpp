@@ -470,11 +470,8 @@ template <class Op> struct GenericOpPattern : public OpConversionPattern<Op> {
           continue;
         // Preserve each SSA producer's layout and convert this use to the
         // elementwise result layout; shared index domains remain independent.
-        auto converted = triton::gpu::ConvertLayoutOp::create(
+        operand = triton::gpu::ConvertLayoutOp::create(
             rewriter, op.getLoc(), tensor.cloneWithEncoding(encoding), operand);
-        setTleExplicitResultEncoding(cast<OpResult>(converted.getResult()),
-                                     encoding);
-        operand = converted;
       }
       rewriter.replaceOpWithNewOp<Op>(op, retTypes, operands, op->getAttrs());
       return success();
@@ -763,6 +760,14 @@ struct TritonDotPattern : public OpConversionPattern<triton::DotOp> {
     Attribute dEncoding = triton::gpu::BlockedEncodingAttr::get(
         getContext(), origShape, retSizePerThread, retOrder, numWarps,
         threadsPerWarp, numCTAs);
+#ifdef __TLE__
+    // Layout propagation fixes the C/D contract independently of A and B.
+    // Replacing that encoding with a default leaves live explicit consumers
+    // with a result type that the conversion cannot materialize.
+    if (origType.getEncoding())
+      dEncoding = cast<RankedTensorType>(typeConverter->convertType(origType))
+                      .getEncoding();
+#endif
     RankedTensorType retType = origType.cloneWithEncoding(dEncoding);
     // a & b must be of smem layout
     auto aType = cast<RankedTensorType>(adaptor.getA().getType());
@@ -1045,6 +1050,32 @@ struct TritonScanPattern : public OpConversionPattern<triton::ScanOp> {
     auto &newCombineOp = newScan.getCombineOp();
     rewriter.cloneRegionBefore(op.getCombineOp(), newCombineOp,
                                newCombineOp.end());
+#ifdef __TLE__
+    // A scan preserves its input encoding. A consumer's explicit result
+    // encoding requires a conversion after the scan, independently per result.
+    SmallVector<Value> results;
+    for (auto [original, scanned] :
+         llvm::zip(op.getResults(), newScan.getResults())) {
+      Value result = scanned;
+      if (getTleExplicitValueEncoding(original)) {
+        auto targetType = getTypeConverter()->convertType(original.getType());
+        auto scannedType = cast<RankedTensorType>(scanned.getType());
+        setTleExplicitResultEncoding(cast<OpResult>(scanned),
+                                     scannedType.getEncoding());
+        if (scannedType != targetType) {
+          auto conversion = triton::gpu::ConvertLayoutOp::create(
+              rewriter, op.getLoc(), targetType, scanned);
+          setTleExplicitResultEncoding(
+              cast<OpResult>(conversion.getResult()),
+              cast<RankedTensorType>(targetType).getEncoding());
+          result = conversion;
+        }
+      }
+      results.push_back(result);
+    }
+    rewriter.replaceOp(op, results);
+    return success();
+#endif
     rewriter.replaceOp(op, newScan.getResult());
     return success();
   }

@@ -144,3 +144,70 @@ def test_set_layout_memory_operands_rematerialize_without_lds():
     assert "sizePerThread = [16]" in compiled.asm["ttgir"]
     assert "ttg.convert_layout" not in compiled.asm["ttgir"]
     assert compiled.metadata.shared == 0
+
+
+@triton.jit
+def _set_layout_impure_asm_kernel(src, dst_a, dst_b, BLOCK: tl.constexpr, LAYOUT: tl.constexpr):
+    offs = tl.arange(0, BLOCK)
+    impure = tl.inline_asm_elementwise(
+        "v_mov_b32 $0, $1",
+        "=v,v",
+        args=[offs],
+        dtype=tl.int32,
+        is_pure=False,
+        pack=1,
+    )
+    tl.store(dst_a + offs, impure)
+    x = tl.load(src + offs, mask=impure >= 0, other=0.0)
+    y = tle.gpu.set_layout(x, LAYOUT)
+    tl.store(dst_b + offs, y, mask=impure >= 0)
+
+
+def test_set_layout_does_not_rematerialize_write_effect_op():
+    target = triton.runtime.driver.active.get_current_target()
+    block = target.warp_size * 4 * 16
+    layout = tle.gpu.BlockEncoding([16], [target.warp_size], [4], [0])
+    source = triton.compiler.ASTSource(
+        fn=_set_layout_impure_asm_kernel,
+        signature={
+            "src": "*fp16",
+            "dst_a": "*i32",
+            "dst_b": "*fp16",
+            "BLOCK": "constexpr",
+            "LAYOUT": "constexpr",
+        },
+        constexprs={"BLOCK": block, "LAYOUT": layout},
+    )
+    compiled = triton.compile(source, target=target, options={"num_warps": 4})
+    assert compiled.asm["ttgir"].count("tt.elementwise_inline_asm") == 1
+
+
+@triton.jit
+def _dot_and_scan_explicit_result_kernel(a_ptr, b_ptr, dot_out_ptr, scan_in_ptr, scan_out_ptr, DOT_OUT: tl.constexpr,
+                                         SCAN_OUT: tl.constexpr):
+    offs_m = tl.arange(0, 64)
+    offs_n = tl.arange(0, 16)
+    offs_k = tl.arange(0, 64)
+    a = tl.load(a_ptr + offs_m[:, None] * 64 + offs_k[None, :])
+    b = tl.load(b_ptr + offs_k[:, None] * 16 + offs_n[None, :])
+    d = tle.gpu.set_layout(tl.dot(a, b), DOT_OUT)
+    tl.store(dot_out_ptr + offs_m[:, None] * 16 + offs_n[None, :], d)
+
+    vals = tl.load(scan_in_ptr + offs_m[:, None] * 16 + offs_n[None, :])
+    prefix = tle.gpu.set_layout(tl.cumsum(vals, axis=0), SCAN_OUT)
+    tl.store(scan_out_ptr + offs_m[:, None] * 16 + offs_n[None, :], prefix)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires an HCU GPU")
+def test_hcu_set_layout_dot_result_and_scan():
+    a = torch.randn((64, 64), device="cuda", dtype=torch.float16)
+    b = torch.randn((64, 16), device="cuda", dtype=torch.float16)
+    dot_out = torch.empty((64, 16), device="cuda", dtype=torch.float32)
+    scan_in = torch.arange(64 * 16, device="cuda", dtype=torch.float32).reshape(64, 16)
+    scan_out = torch.empty_like(scan_in)
+    warp_size = triton.runtime.driver.active.get_current_target().warp_size
+    dot_layout = tle.gpu.BlockEncoding([1, 4], [warp_size // 4, 4], [4, 1], [0, 1])
+    scan_layout = tle.gpu.BlockEncoding([1, 2], [warp_size // 8, 8], [4, 1], [0, 1])
+    _dot_and_scan_explicit_result_kernel[(1, )](a, b, dot_out, scan_in, scan_out, dot_layout, scan_layout, num_warps=4)
+    torch.testing.assert_close(dot_out, a.float() @ b.float(), rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(scan_out, torch.cumsum(scan_in, dim=0))

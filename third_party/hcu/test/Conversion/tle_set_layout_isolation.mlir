@@ -265,3 +265,74 @@ module {
     tt.return
   }
 }
+
+// -----
+
+#dot_cd = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [16, 4], warpsPerCTA = [4, 1], order = [0, 1]}>
+// CHECK: #[[$DOT_CD:.*]] = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [16, 4], warpsPerCTA = [4, 1], order = [0, 1]}>
+
+module {
+  // Dot conversion must preserve a propagated non-default C/D encoding instead
+  // of replacing it with the default blocked layout.
+  // CHECK-LABEL: tt.func public @dot_explicit_cd_layout
+  // CHECK-NOT: tle.gpu.set_layout
+  // CHECK: %[[DOT:.*]] = tt.dot {{.*}} -> tensor<64x16xf32, #[[$DOT_CD]]>
+  // CHECK-NOT: unrealized_conversion_cast
+  // CHECK: tt.store {{.*}}, %[[DOT]]
+  // CHECK: tt.return
+  tt.func public @dot_explicit_cd_layout(%a: !tt.ptr<f16>, %b: !tt.ptr<f16>, %out: !tt.ptr<f32>) {
+    %ap = tt.splat %a : !tt.ptr<f16> -> tensor<64x64x!tt.ptr<f16>>
+    %av = tt.load %ap : tensor<64x64x!tt.ptr<f16>>
+    %bp = tt.splat %b : !tt.ptr<f16> -> tensor<64x16x!tt.ptr<f16>>
+    %bv = tt.load %bp : tensor<64x16x!tt.ptr<f16>>
+    %zero = arith.constant dense<0.0> : tensor<64x16xf32>
+    %dot = tt.dot %av, %bv, %zero : tensor<64x64xf16> * tensor<64x16xf16> -> tensor<64x16xf32>
+    %res = tle.gpu.set_layout %dot {target_encoding = #dot_cd} : tensor<64x16xf32> -> tensor<64x16xf32>
+    %op = tt.splat %out : !tt.ptr<f32> -> tensor<64x16x!tt.ptr<f32>>
+    tt.store %op, %res : tensor<64x16x!tt.ptr<f32>>
+    tt.return
+  }
+}
+
+// -----
+
+#scan_src = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [16, 4], warpsPerCTA = [4, 1], order = [1, 0]}>
+#scan_dst = #ttg.blocked<{sizePerThread = [1, 2], threadsPerWarp = [8, 8], warpsPerCTA = [4, 1], order = [0, 1]}>
+// CHECK: #[[$SCAN_SRC:.*]] = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [16, 4], warpsPerCTA = [4, 1], order = [1, 0]}>
+// CHECK: #[[$SCAN_DST:.*]] = #ttg.blocked<{sizePerThread = [1, 2], threadsPerWarp = [8, 8], warpsPerCTA = [4, 1], order = [0, 1]}>
+
+module {
+  // Variadic scan with distinct explicit input/output layouts must preserve
+  // its input layout and convert each explicitly constrained result independently.
+  // CHECK-LABEL: tt.func public @variadic_scan_to_explicit_layout
+  // CHECK-NOT: tle.gpu.set_layout
+  // CHECK: %[[PAIR:.*]]:2 = "tt.scan"({{.*}})
+  // CHECK: }) {{.*}} -> (tensor<64x16xf32, #[[$SCAN_SRC]]>, tensor<64x16xi32, #[[$SCAN_SRC]]>)
+  // CHECK: %[[C0:.*]] = ttg.convert_layout %[[PAIR]]#0 {{.*}} -> tensor<64x16xf32, #[[$SCAN_DST]]>
+  // CHECK: %[[C1:.*]] = ttg.convert_layout %[[PAIR]]#1 {{.*}} -> tensor<64x16xi32, #[[$SCAN_DST]]>
+  // CHECK-NOT: unrealized_conversion_cast
+  // CHECK: tt.store {{.*}}, %[[C0]]
+  // CHECK: tt.store {{.*}}, %[[C1]]
+  // CHECK: tt.return
+  tt.func public @variadic_scan_to_explicit_layout(%in_f: !tt.ptr<f32>, %in_i: !tt.ptr<i32>, %out_f: !tt.ptr<f32>, %out_i: !tt.ptr<i32>) {
+    %fp = tt.splat %in_f : !tt.ptr<f32> -> tensor<64x16x!tt.ptr<f32>>
+    %fv_raw = tt.load %fp : tensor<64x16x!tt.ptr<f32>>
+    %fv = tle.gpu.set_layout %fv_raw {target_encoding = #scan_src} : tensor<64x16xf32> -> tensor<64x16xf32>
+    %ip = tt.splat %in_i : !tt.ptr<i32> -> tensor<64x16x!tt.ptr<i32>>
+    %iv_raw = tt.load %ip : tensor<64x16x!tt.ptr<i32>>
+    %iv = tle.gpu.set_layout %iv_raw {target_encoding = #scan_src} : tensor<64x16xi32> -> tensor<64x16xi32>
+    %pair:2 = "tt.scan"(%fv, %iv) ({
+    ^bb0(%lf: f32, %li: i32, %rf: f32, %ri: i32):
+      %mf = arith.addf %lf, %rf : f32
+      %mi = arith.addi %li, %ri : i32
+      "tt.scan.return"(%mf, %mi) : (f32, i32) -> ()
+    }) {axis = 0 : i32, reverse = false} : (tensor<64x16xf32>, tensor<64x16xi32>) -> (tensor<64x16xf32>, tensor<64x16xi32>)
+    %ef = tle.gpu.set_layout %pair#0 {target_encoding = #scan_dst} : tensor<64x16xf32> -> tensor<64x16xf32>
+    %ei = tle.gpu.set_layout %pair#1 {target_encoding = #scan_dst} : tensor<64x16xi32> -> tensor<64x16xi32>
+    %ofp = tt.splat %out_f : !tt.ptr<f32> -> tensor<64x16x!tt.ptr<f32>>
+    %oip = tt.splat %out_i : !tt.ptr<i32> -> tensor<64x16x!tt.ptr<i32>>
+    tt.store %ofp, %ef : tensor<64x16x!tt.ptr<f32>>
+    tt.store %oip, %ei : tensor<64x16x!tt.ptr<i32>>
+    tt.return
+  }
+}
