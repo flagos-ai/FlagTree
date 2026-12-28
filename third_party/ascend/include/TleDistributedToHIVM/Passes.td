@@ -8,6 +8,7 @@ def TleDistributedToHIVM
   let summary = "Lower TLE FlagCX distributed ops to HIVM custom ops";
   let constructor = "triton::createTleDistributedToHIVMPass()";
   let dependentDialects = [
+    "mlir::arith::ArithDialect",
     "mlir::triton::TritonDialect",
     "mlir::triton::tle::TleDialect",
     "mlir::hivm::HIVMDialect"
@@ -15,6 +16,21 @@ def TleDistributedToHIVM
   let options = [
     Option<"bitcodePath", "bitcode-path", "std::string", "\"\"",
            "Path to the TLE FlagCX device wrapper bitcode">
+  ];
+}
+
+def TleDistributedFfts
+    : Pass<"tle-distributed-ffts", "mlir::ModuleOp"> {
+  let summary = "Install the FFTS base address in TLE FlagCX distributed kernels";
+  let constructor = "triton::createTleDistributedFftsPass()";
+  let dependentDialects = [
+    "mlir::func::FuncDialect",
+    "mlir::hivm::HIVMDialect",
+    "mlir::hacc::HACCDialect"
+  ];
+  let options = [
+    Option<"enable", "enable", "bool", "false",
+           "Install the FFTS base address for kernels using FlagCX device calls">
   ];
 }
 

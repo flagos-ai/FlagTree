@@ -6,8 +6,11 @@ add_triton_library(TleDistributedToHIVM
 
   LINK_LIBS PUBLIC
   BiShengIRHIVMDialect
+  BiShengIRHACCDialect
   TleIR
   TritonIR
+  MLIRArithDialect
+  MLIRFuncDialect
   MLIRIR
   MLIRPass
   MLIRTransforms

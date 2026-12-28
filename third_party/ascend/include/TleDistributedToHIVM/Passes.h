@@ -35,7 +35,12 @@ std::unique_ptr<OperationPass<ModuleOp>> createTleDistributedToHIVMPass();
 std::unique_ptr<OperationPass<ModuleOp>>
 createTleDistributedToHIVMPass(const std::string &bitcodePath);
 
+std::unique_ptr<OperationPass<ModuleOp>> createTleDistributedFftsPass();
+std::unique_ptr<OperationPass<ModuleOp>>
+createTleDistributedFftsPass(bool enable);
+
 #define GEN_PASS_DECL_TLEDISTRIBUTEDTOHIVM
+#define GEN_PASS_DECL_TLEDISTRIBUTEDFFTS
 #include "ascend/include/TleDistributedToHIVM/Passes.h.inc"
 
 #define GEN_PASS_REGISTRATION

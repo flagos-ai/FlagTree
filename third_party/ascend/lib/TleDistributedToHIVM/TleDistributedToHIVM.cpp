@@ -21,7 +21,10 @@
 
 #include "ascend/include/TleDistributedToHIVM/Passes.h"
 
+#include "bishengir/Dialect/HACC/IR/HACC.h"
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Pass/Pass.h"
@@ -31,6 +34,7 @@
 namespace mlir {
 namespace triton {
 #define GEN_PASS_DEF_TLEDISTRIBUTEDTOHIVM
+#define GEN_PASS_DEF_TLEDISTRIBUTEDFFTS
 #include "ascend/include/TleDistributedToHIVM/Passes.h.inc"
 } // namespace triton
 } // namespace mlir
@@ -40,6 +44,7 @@ using namespace mlir::triton;
 namespace tt = mlir::triton;
 namespace tle = mlir::triton::tle;
 namespace hivm = mlir::hivm;
+namespace hacc = mlir::hacc;
 
 namespace {
 
@@ -101,11 +106,87 @@ struct TleDistributedToHIVMPass
     return success();
   }
 
+  Value createI32Const(IRRewriter &rewriter, Location loc, int64_t value) {
+    return rewriter.create<arith::ConstantIntOp>(loc, value, 32).getResult();
+  }
+
+  LogicalResult lowerBarrier(IRRewriter &rewriter,
+                             tle::DistributedBarrierOp op) {
+    auto space = op.getSpace();
+    if (!space)
+      return op.emitError()
+             << "TLE distributed_barrier on Ascend requires an explicit space "
+                "(device, inter, or world)";
+    int32_t teamKind;
+    if (*space == "device") {
+      teamKind = static_cast<int32_t>(tle::FlagCXTeamKind::INTRA);
+    } else if (*space == "inter") {
+      teamKind = static_cast<int32_t>(tle::FlagCXTeamKind::INTER);
+    } else if (*space == "world") {
+      teamKind = static_cast<int32_t>(tle::FlagCXTeamKind::WORLD);
+    } else {
+      return op.emitError() << "unsupported TLE distributed_barrier space '"
+                            << *space << "' on Ascend";
+    }
+
+    StringRef barrierType = op.getBarrierType().value_or("sync");
+    StringRef symbol;
+    if (barrierType == "sync") {
+      symbol = "flagcxDevBarrierSync";
+    } else if (barrierType == "arrive") {
+      symbol = "flagcxDevBarrierArrive";
+    } else if (barrierType == "wait") {
+      symbol = "flagcxDevBarrierWait";
+    } else {
+      return op.emitError() << "unsupported TLE distributed_barrier kind '"
+                            << barrierType << "'";
+    }
+
+    Value comm = op.getSrc();
+    if (!comm)
+      return op.emitError()
+             << "TLE distributed_barrier requires a communicator handle "
+                "(pass a DistributedRtContext as device_dptr)";
+
+    StringRef groupKind = op.getGroupKind().value_or("block");
+    int32_t coopKind;
+    if (groupKind == "thread") {
+      coopKind = static_cast<int32_t>(tle::FlagCXCoopKind::THREAD);
+    } else if (groupKind == "warp") {
+      coopKind = static_cast<int32_t>(tle::FlagCXCoopKind::WARP);
+    } else if (groupKind == "block") {
+      coopKind = static_cast<int32_t>(tle::FlagCXCoopKind::BLOCK);
+    } else {
+      return op.emitError() << "unsupported TLE distributed_barrier group_kind '"
+                            << groupKind << "'";
+    }
+
+    int32_t barrierIndex = static_cast<int32_t>(op.getBarrierIndex().value_or(0));
+    int32_t contextId = static_cast<int32_t>(op.getContextId().value_or(0));
+    int32_t order = static_cast<int32_t>(
+        op.getOrder().value_or(tle::MemoryOrder::ACQ_REL));
+    int32_t scope = static_cast<int32_t>(
+        op.getMemoryScope().value_or(tle::SyncScope::SYSTEM));
+
+    Location loc = op.getLoc();
+    SmallVector<Value> operands{comm, createI32Const(rewriter, loc, teamKind),
+                                createI32Const(rewriter, loc, barrierIndex),
+                                createI32Const(rewriter, loc, contextId),
+                                createI32Const(rewriter, loc, coopKind),
+                                createI32Const(rewriter, loc, order),
+                                createI32Const(rewriter, loc, scope)};
+    createFlagcxOp(rewriter, op, symbol, operands, TypeRange{},
+                   /*isPure=*/false);
+    rewriter.eraseOp(op);
+    return success();
+  }
+
   void runOnOperation() override {
     ModuleOp module = getOperation();
     SmallVector<Operation *> ops;
     module.walk([&](Operation *op) {
-      if (isa<tle::GetDeviceIdOp, tle::GetWorldRankOp, tle::GetNumPesOp>(op))
+      if (isa<tle::GetDeviceIdOp, tle::GetWorldRankOp, tle::GetNumPesOp,
+              tle::DistributedBarrierOp>(op))
         ops.push_back(op);
     });
 
@@ -123,6 +204,8 @@ struct TleDistributedToHIVMPass
       } else if (auto getNumPes = dyn_cast<tle::GetNumPesOp>(op)) {
         res = lowerRankQuery(rewriter, op, "flagcxDevCommGetIntraSize",
                              getNumPes.getSrc());
+      } else if (auto barrier = dyn_cast<tle::DistributedBarrierOp>(op)) {
+        res = lowerBarrier(rewriter, barrier);
       }
       if (failed(res)) {
         hadFailure = true;
@@ -131,6 +214,66 @@ struct TleDistributedToHIVMPass
     }
     if (hadFailure)
       signalPassFailure();
+  }
+};
+
+struct TleDistributedFftsPass
+    : public mlir::triton::impl::TleDistributedFftsBase<
+          TleDistributedFftsPass> {
+  TleDistributedFftsPass() = default;
+  explicit TleDistributedFftsPass(bool enable)
+      : mlir::triton::impl::TleDistributedFftsBase<TleDistributedFftsPass>(
+            TleDistributedFftsOptions{enable}) {}
+
+  void runOnOperation() override {
+    if (!enable)
+      return;
+    ModuleOp module = getOperation();
+    MLIRContext *ctx = &getContext();
+    ctx->getOrLoadDialect<hacc::HACCDialect>();
+    module.walk([&](func::FuncOp func) {
+      bool usesFlagcx = false;
+      func.walk([&](hivm::CustomOp custom) {
+        if (custom->hasAttr("hivm.is_distributed") &&
+            StringRef(custom.getSymbol()).starts_with("flagcxDev"))
+          usesFlagcx = true;
+      });
+      if (!usesFlagcx)
+        return;
+
+      for (unsigned i = 0, e = func.getNumArguments(); i < e; ++i) {
+        if (auto attr = func.getArgAttrOfType<hacc::KernelArgTypeAttr>(
+                i, hacc::KernelArgTypeAttr::name)) {
+          if (attr.getArgType() == hacc::KernelArgType::kFFTSBaseAddr)
+            return;
+        }
+      }
+
+      DictionaryAttr fftsArgAttrs = DictionaryAttr::get(
+          ctx,
+          {NamedAttribute(
+              StringAttr::get(ctx, hacc::KernelArgTypeAttr::name),
+              hacc::KernelArgTypeAttr::get(
+                  ctx, hacc::KernelArgType::kFFTSBaseAddr))});
+      if (failed(func.insertArgument(0, IntegerType::get(ctx, 64),
+                                     fftsArgAttrs, func.getLoc()))) {
+        signalPassFailure();
+        return;
+      }
+
+      for (StringRef key : {"SyncBlockLockArgIdx", "WorkspaceArgIdx"}) {
+        if (auto idxAttr = func->getAttrOfType<IntegerAttr>(key)) {
+          func->setAttr(key, IntegerAttr::get(idxAttr.getType(), idxAttr.getInt() + 1));
+        }
+      }
+
+      Block &entry = func.getBody().front();
+      OpBuilder builder(&entry, entry.begin());
+      builder.create<hivm::SetFFTSBaseAddrOp>(func.getLoc(), func.getArgument(0));
+      builder.create<hivm::PipeBarrierOp>(
+          func.getLoc(),
+          hivm::PipeAttr::get(ctx, hivm::PIPE::PIPE_ALL));
+    });
   }
 };
 
@@ -144,4 +287,14 @@ mlir::triton::createTleDistributedToHIVMPass() {
 std::unique_ptr<OperationPass<ModuleOp>>
 mlir::triton::createTleDistributedToHIVMPass(const std::string &bitcodePath) {
   return std::make_unique<TleDistributedToHIVMPass>(bitcodePath);
+}
+
+std::unique_ptr<OperationPass<ModuleOp>>
+mlir::triton::createTleDistributedFftsPass() {
+  return std::make_unique<TleDistributedFftsPass>();
+}
+
+std::unique_ptr<OperationPass<ModuleOp>>
+mlir::triton::createTleDistributedFftsPass(bool enable) {
+  return std::make_unique<TleDistributedFftsPass>(enable);
 }

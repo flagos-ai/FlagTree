@@ -149,6 +149,13 @@ void init_triton_ascend_passes_ttir(py::module &&m) {
       },
       py::arg("pm"), py::arg("bitcode_path") = "");
 
+  m.def(
+      "add_tle_distributed_ffts",
+      [](mlir::PassManager &pm, bool enable) {
+        pm.addPass(mlir::triton::createTleDistributedFftsPass(enable));
+      },
+      py::arg("pm"), py::arg("enable") = true);
+
   m.def("add_triton_to_llvm", [](mlir::PassManager &pm) {
     pm.addPass(mlir::triton::createTritonToLLVMPass());
   });

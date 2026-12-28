@@ -36,6 +36,15 @@ extern "C" {
     __asm__("flagcxDevCommGetRank.vector");
 [aicore] int flagcxDevCommGetIntraSize(const void *)
     __asm__("flagcxDevCommGetIntraSize.vector");
+[aicore] void flagcxDevBarrierSync(const void *, int32_t, uint32_t, int32_t,
+                                    int32_t, int32_t, int32_t)
+    __asm__("flagcxDevBarrierSync.vector");
+[aicore] void flagcxDevBarrierArrive(const void *, int32_t, uint32_t, int32_t,
+                                      int32_t, int32_t, int32_t)
+    __asm__("flagcxDevBarrierArrive.vector");
+[aicore] void flagcxDevBarrierWait(const void *, int32_t, uint32_t, int32_t,
+                                    int32_t, int32_t, int32_t)
+    __asm__("flagcxDevBarrierWait.vector");
 }
 
 extern "C" [aicore] __attribute__((always_inline)) int
@@ -51,4 +60,33 @@ _mlir_ciface_flagcxDevCommGetRank(int64_t comm) {
 extern "C" [aicore] __attribute__((always_inline)) int
 _mlir_ciface_flagcxDevCommGetIntraSize(int64_t comm) {
   return flagcxDevCommGetIntraSize(reinterpret_cast<const void *>(comm));
+}
+
+extern "C" [aicore] __attribute__((always_inline)) void
+_mlir_ciface_flagcxDevBarrierSync(int64_t comm, int32_t teamKind,
+                                  int32_t index, int32_t contextId,
+                                  int32_t coopKind, int32_t order,
+                                  int32_t scope) {
+  flagcxDevBarrierSync(reinterpret_cast<const void *>(comm), teamKind,
+                       static_cast<uint32_t>(index), contextId, coopKind, order,
+                       scope);
+}
+
+extern "C" [aicore] __attribute__((always_inline)) void
+_mlir_ciface_flagcxDevBarrierArrive(int64_t comm, int32_t teamKind,
+                                    int32_t index, int32_t contextId,
+                                    int32_t coopKind, int32_t order,
+                                    int32_t scope) {
+  flagcxDevBarrierArrive(reinterpret_cast<const void *>(comm), teamKind,
+                         static_cast<uint32_t>(index), contextId, coopKind,
+                         order, scope);
+}
+
+extern "C" [aicore] __attribute__((always_inline)) void
+_mlir_ciface_flagcxDevBarrierWait(int64_t comm, int32_t teamKind, int32_t index,
+                                  int32_t contextId, int32_t coopKind,
+                                  int32_t order, int32_t scope) {
+  flagcxDevBarrierWait(reinterpret_cast<const void *>(comm), teamKind,
+                       static_cast<uint32_t>(index), contextId, coopKind, order,
+                       scope);
 }

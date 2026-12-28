@@ -76,6 +76,7 @@ from triton.backends.ascend.utils import (
     _warn_deprecated_ascend_env_vars,
     downgrade_llir,
     force_disable_ffts,
+    is_ffts_supported,
     graph_ub_budget_bytes_for_arch,
     ub_size_in_kbytes_for_arch,
     get_cann_version_file_hash,
@@ -572,6 +573,12 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
         if _load_val is not None:
             ascend.passes.ttir.set_buffer_count(mod, "LOAD", _load_val)
 
+        if tle is not None:
+            install_ffts = is_ffts_supported(opt.target_arch) and not force_disable_ffts(opt.target_arch)
+            descend = getattr(ascend.passes.ttir, "add_tle_distributed_ffts", None)
+            if descend is not None:
+                descend(pm, install_ffts)
+
         if opt.debug:
             # Print a command for replaying the pass pipeline outside Python.
             # Module attributes set above are not carried by --pass-pipeline.
@@ -610,7 +617,6 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
             if not get_tle_flagcx_wrapper_path(opt.target_arch):
                 raise RuntimeError("Ascend TLE distributed operations require the TLE FlagCX wrapper bitcode "
                                    "(tle_flagcx_wrapper.<arch>.bc). Rebuild FlagTree with ccec available.")
-        return adapter_ir
         return adapter_ir
 
 
