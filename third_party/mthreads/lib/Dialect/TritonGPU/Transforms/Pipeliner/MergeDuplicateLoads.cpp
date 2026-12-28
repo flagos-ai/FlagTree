@@ -250,6 +250,64 @@ static bool sameLoadModuloLayout(tt::LoadOp a, tt::LoadOp b,
   return true;
 }
 
+static bool isGlobalPointerLoad(tt::LoadOp load) {
+  Type ty = load.getPtr().getType();
+  if (auto tensorTy = dyn_cast<RankedTensorType>(ty))
+    ty = tensorTy.getElementType();
+  auto ptrTy = dyn_cast<tt::PointerType>(ty);
+  return ptrTy && ptrTy.getAddressSpace() == 1;
+}
+
+// Compute the longest downstream latency path (matching ScheduleLoops) from
+// each op inside `forOp`'s body to the end of the loop body. Returns the
+// maximum distance across all latency-annotated ops in the loop.
+static int computeLoopLatencyDistances(scf::ForOp forOp,
+                                       tt::TritonDialect *dialect,
+                                       DenseMap<Operation *, int> &distance) {
+  Block *body = forOp.getBody();
+  Operation *terminator = body->getTerminator();
+  auto latHelper = dialect->getLatencyAttrHelper();
+  std::function<int(Operation *)> compute = [&](Operation *op) -> int {
+    auto it = distance.find(op);
+    if (it != distance.end())
+      return it->second;
+    int maxDist = -1;
+    for (Operation *user : op->getUsers()) {
+      Operation *inBlockUser = body->findAncestorOpInBlock(*user);
+      if (!inBlockUser || inBlockUser == terminator)
+        continue;
+      maxDist = std::max(maxDist, compute(inBlockUser));
+    }
+    int lat = 0;
+    if (auto attr = latHelper.getAttr(op))
+      lat = attr.getInt();
+    int d = (lat > 0 || maxDist >= 0) ? (lat + std::max(0, maxDist)) : -1;
+    distance[op] = d;
+    return d;
+  };
+  int maxLoopDist = 0;
+  for (Operation &op : body->without_terminator())
+    if (latHelper.getAttr(&op) != nullptr)
+      maxLoopDist = std::max(maxLoopDist, compute(&op));
+  return maxLoopDist;
+}
+
+static int getMaxDownstreamLatency(tt::LoadOp load, scf::ForOp forOp,
+                                   const DenseMap<Operation *, int> &distance) {
+  Block *body = forOp.getBody();
+  Operation *terminator = body->getTerminator();
+  int maxDown = 0;
+  for (Operation *user : load->getUsers()) {
+    Operation *inBlockUser = body->findAncestorOpInBlock(*user);
+    if (!inBlockUser || inBlockUser == terminator)
+      continue;
+    auto it = distance.find(inBlockUser);
+    if (it != distance.end() && it->second > 0)
+      maxDown = std::max(maxDown, it->second);
+  }
+  return maxDown;
+}
+
 static bool
 mergeGroup(ArrayRef<tt::LoadOp> group, bool mergeAny,
            llvm::function_ref<bool(tt::LoadOp)> isPipelined,
@@ -262,8 +320,8 @@ mergeGroup(ArrayRef<tt::LoadOp> group, bool mergeAny,
     return false;
   }
   for (tt::LoadOp load : group) {
-    if (load.getIsVolatile() || feedsDotOperandLayout(load) ||
-        (shouldSkip && shouldSkip(load)))
+    if (!isGlobalPointerLoad(load) || load.getIsVolatile() ||
+        feedsDotOperandLayout(load) || (shouldSkip && shouldSkip(load)))
       return false;
   }
   for (Operation *op = group.front()->getNextNode(); op != group.back();
@@ -318,6 +376,8 @@ bool mergeDuplicateLoadsInLoop(
     for (Operation &op : forOp.getBody()->without_terminator())
       if (auto load = dyn_cast<tt::LoadOp>(op))
         loads.push_back(load);
+    if (loads.size() < 2 || llvm::none_of(loads, isPipelined))
+      break;
     LayoutEquivalence eq;
     SmallVector<bool> grouped(loads.size(), false);
     for (size_t i = 0; i < loads.size(); ++i) {
@@ -369,6 +429,30 @@ struct MergeDuplicateLoads
             for (tt::LoadOp load : group)
               if (auto attr = dialect->getLatencyAttrHelper().getAttr(load))
                 maxLatency = std::max<int>(maxLatency, attr.getInt());
+            // Check whether giving `kept` `maxLatency` would push any
+            // previously synchronous member's downstream latency chain past the
+            // loop's existing stage budget (e.g., when
+            // pipeline_index_prefetch=False left an index load unannotated and
+            // gave its consumer K/V loads full num_stages - 1 depth). When the
+            // merged chain still fits within the loop's stage budget, keep
+            // `maxLatency` so valid index prefetching is preserved.
+            DenseMap<Operation *, int> distance;
+            int loopMaxDist =
+                computeLoopLatencyDistances(forOp, dialect, distance);
+            bool overflowsBudget = false;
+            for (tt::LoadOp load : group) {
+              if (hasLatency(load, dialect))
+                continue;
+              int down = getMaxDownstreamLatency(load, forOp, distance);
+              if (down > 0 && maxLatency + down > loopMaxDist) {
+                overflowsBudget = true;
+                break;
+              }
+            }
+            if (overflowsBudget) {
+              kept->removeAttr(latencyName);
+              return;
+            }
             dialect->getLatencyAttrHelper().setAttr(
                 kept, Builder(kept).getI32IntegerAttr(maxLatency));
           },

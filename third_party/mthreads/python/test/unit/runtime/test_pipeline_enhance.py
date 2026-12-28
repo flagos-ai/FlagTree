@@ -29,6 +29,11 @@ def _require_musa(device):
     triton.set_allocator(lambda size, align, stream: torch.empty(size, device="musa", dtype=torch.int8))
 
 
+def _require_pipeline_enhance_compiled():
+    if not hasattr(libtriton.passes.ttgpuir, "add_merge_duplicate_loads"):
+        pytest.skip("built with FLAGTREE_PIPELINE_ENHANCE=OFF")
+
+
 def _extract_for_body(ttgir: str) -> str:
     m = re.search(r"scf\.for\b.*?\{(.*)\n\s*scf\.yield", ttgir, re.S)
     assert m is not None, f"expected scf.for in TTGIR:\n{ttgir}"
@@ -83,13 +88,23 @@ def test_musa_pipeline_enhance_options_defaults_and_validation():
         with pytest.raises(ValueError, match="pipeline_merge_loads"):
             MUSAOptions(pipeline_merge_loads=None)
 
-    # Hash changes when toggling knobs.musa.pipeline_enhance.
+    # Hash changes when toggling knobs.musa.pipeline_enhance and stays
+    # snapshotted on MUSAOptions after the scope exits (deferred compile).
     with triton.knobs.musa.scope():
         triton.knobs.musa.pipeline_enhance = True
-        h_on = backend.parse_options({}).hash()
+        opt_on = backend.parse_options({})
+        h_on = opt_on.hash()
         triton.knobs.musa.pipeline_enhance = False
-        h_off = backend.parse_options({}).hash()
+        opt_off = backend.parse_options({})
+        h_off = opt_off.hash()
         assert h_on != h_off
+        assert opt_on.pipeline_enhance is True
+        assert opt_off.pipeline_enhance is False
+        # Direct parse_options respects global rollback even for None or True.
+        assert backend.parse_options({"pipeline_enhance": None}).pipeline_enhance is False
+        assert backend.parse_options({"pipeline_enhance": True}).pipeline_enhance is False
+        # Serialized MUSAOptions.__dict__ snapshot (AsyncCompileMode) preserves True.
+        assert backend.parse_options(dict(opt_on.__dict__)).pipeline_enhance is True
 
         # set_env_option_defaults rolls back all per-kernel flags when disabled.
         opts = {
@@ -104,6 +119,12 @@ def test_musa_pipeline_enhance_options_defaults_and_validation():
         assert opts["pipeline_index_prefetch"] is True
         assert opts["pipeline_merge_loads"] == "off"
         assert opts["pipeline_wgmma_carry"] is True
+
+    # Snapshotted option keeps disabled state even after knob turns back on.
+    with triton.knobs.musa.scope():
+        triton.knobs.musa.pipeline_enhance = True
+        assert opt_off.pipeline_enhance is False
+        assert opt_off.hash() == h_off
 
 
 # ---------------------------------------------------------------------------
@@ -272,20 +293,66 @@ def _sparse_attn_kernel(
 
 
 @triton.jit
-def _store_between_loads_kernel(
-    buf_ptr,
+def _no_store_dup_loads_kernel(
+    idx_ptr,
+    k_ptr,
+    b_ptr,
     out_ptr,
+    side_ptr,
     N_ITERS,
-    BLOCK: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
 ):
-    offs = tl.arange(0, BLOCK)
-    acc = tl.zeros((BLOCK, ), dtype=tl.float32)
-    for i in range(0, N_ITERS):
-        v1 = tl.load(buf_ptr + offs)
-        tl.store(buf_ptr + offs, v1 + 1.0)
-        v2 = tl.load(buf_ptr + offs)
-        acc += v1 + v2
-    tl.store(out_ptr + offs, acc)
+    rm = tl.arange(0, BM)
+    rn = tl.arange(0, BN)
+    rk = tl.arange(0, BK)
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    side = tl.zeros((BM, ), dtype=tl.int32)
+    for ki in range(0, N_ITERS):
+        idx_ptrs = idx_ptr + ki * BM + rm
+        # tok1 feeds an indirect gather load (not tl.dot directly), so it is
+        # pipelined AND eligible for MergeDuplicateLoads (feedsDotOperandLayout == False).
+        tok1 = tl.load(idx_ptrs)
+        k = tl.load(k_ptr + tok1[:, None] * BK + rk[None, :])
+        b = tl.load(b_ptr + ki * (BK * BN) + rk[:, None] * BN + rn[None, :])
+        acc += tl.dot(k, b)
+        tok2 = tl.load(idx_ptrs)
+        side += tok2
+    tl.store(out_ptr + rm[:, None] * BN + rn[None, :], acc)
+    tl.store(side_ptr + rm, side)
+
+
+@triton.jit
+def _store_between_loads_kernel(
+    idx_ptr,
+    k_ptr,
+    b_ptr,
+    out_ptr,
+    side_ptr,
+    N_ITERS,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+):
+    rm = tl.arange(0, BM)
+    rn = tl.arange(0, BN)
+    rk = tl.arange(0, BK)
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    side = tl.zeros((BM, ), dtype=tl.int32)
+    for ki in range(0, N_ITERS):
+        idx_ptrs = idx_ptr + ki * BM + rm
+        tok1 = tl.load(idx_ptrs)
+        k = tl.load(k_ptr + tok1[:, None] * BK + rk[None, :])
+        b = tl.load(b_ptr + ki * (BK * BN) + rk[:, None] * BN + rn[None, :])
+        acc += tl.dot(k, b)
+        # Disjoint slice per iteration: prefetching tok1 is valid, while tok2
+        # reads the updated slice after this global store and must not merge.
+        tl.store(idx_ptrs, tok1 + 1)
+        tok2 = tl.load(idx_ptrs)
+        side += tok2
+    tl.store(out_ptr + rm[:, None] * BN + rn[None, :], acc)
+    tl.store(side_ptr + rm, side)
 
 
 # ---------------------------------------------------------------------------
@@ -296,6 +363,7 @@ def _store_between_loads_kernel(
 @pytest.mark.parametrize("use_tme", [False, True])
 def test_pipeline_hoist_copy_g2s_and_tme(device, use_tme):
     _require_musa(device)
+    _require_pipeline_enhance_compiled()
     torch.manual_seed(0)
     M, N, K = 256, 256, 512
     BM, BN, BK = 128, 128, 64
@@ -387,6 +455,7 @@ def test_pipeline_hoist_copy_g2s_and_tme(device, use_tme):
 
 def test_pipeline_wgmma_carry_control_and_metadata(device):
     _require_musa(device)
+    _require_pipeline_enhance_compiled()
     torch.manual_seed(0)
     M, N, K = 256, 256, 512
     a = torch.randn((M, K), device="musa", dtype=torch.bfloat16) * 0.2
@@ -452,6 +521,7 @@ def test_pipeline_wgmma_carry_control_and_metadata(device):
 
 def test_pipeline_index_prefetch_and_merge_loads(device):
     _require_musa(device)
+    _require_pipeline_enhance_compiled()
     torch.manual_seed(0)
     BM, BN, D, N_KV, N_TOPK = 64, 64, 128, 1024, 512
     q = torch.randn((BM, D), device="musa", dtype=torch.bfloat16) * 0.3
@@ -552,30 +622,76 @@ def test_pipeline_index_prefetch_and_merge_loads(device):
 
 def test_pipeline_merge_loads_respects_intervening_store(device):
     _require_musa(device)
-    BLOCK = 64
-    N_ITERS = 5
+    _require_pipeline_enhance_compiled()
+    BM, BN, BK = 64, 64, 64
+    N_ITERS = 4
+    base_idx = torch.arange(N_ITERS * BM, device="musa", dtype=torch.int32)
+    k = torch.full((N_ITERS * BM, BK), 1.0, device="musa", dtype=torch.bfloat16)
+    b = torch.full((N_ITERS, BK, BN), 0.25, device="musa", dtype=torch.bfloat16)
+    expected_dot = torch.full((BM, BN), float(N_ITERS * BK) * 0.25, dtype=torch.float32)
+    base_idx_2d = base_idx.cpu().view(N_ITERS, BM)
+    expected_side_ctrl = base_idx_2d.sum(dim=0)
+    expected_side_store = (base_idx_2d + 1).sum(dim=0)
+
+    ctrl_ttgir_loads = {}
     for merge_mode in ("off", "all", "any"):
-        buf = torch.arange(BLOCK, device="musa", dtype=torch.float32)
-        out = torch.empty((BLOCK, ), device="musa", dtype=torch.float32)
-        _store_between_loads_kernel[(1, )](
-            buf,
-            out,
-            N_ITERS,
-            BLOCK=BLOCK,
-            num_warps=4,
-            num_stages=3,
-            pipeline_merge_loads=merge_mode,
-        )
-        torch.musa.synchronize()
-        # Each iteration reads v1 = x + i, writes x + i + 1, reads v2 = x + i + 1.
-        # Sum over i=0..4 of (2x + 2i + 1) = 10x + 25.
-        expected = torch.arange(BLOCK, dtype=torch.float32) * 10.0 + 25.0
-        assert torch.allclose(out.cpu(), expected,
-                              atol=1e-4), (f"store between loads was mis-merged under mode={merge_mode}")
+        idx = base_idx.clone()
+        out = torch.empty((BM, BN), device="musa", dtype=torch.float32)
+        side = torch.empty((BM, ), device="musa", dtype=torch.int32)
+        with triton.knobs.musa.scope():
+            triton.knobs.musa.pipeline_enhance = True
+            comp = _store_between_loads_kernel[(1, )](
+                idx,
+                k,
+                b,
+                out,
+                side,
+                N_ITERS,
+                BM=BM,
+                BN=BN,
+                BK=BK,
+                num_warps=4,
+                num_stages=3,
+                pipeline_merge_loads=merge_mode,
+            )
+            torch.musa.synchronize()
+            assert torch.allclose(out.cpu(), expected_dot, atol=1e-2)
+            assert torch.equal(side.cpu(),
+                               expected_side_store), (f"store between loads was mis-merged under mode={merge_mode}")
+            body = _extract_for_body(comp.asm["ttgir"])
+            assert "async_copy_global_to_local" in body
+            assert "tt.store" in body
+            assert body.count("tt.load") >= 1
+
+            # Control without intervening store: merge-eligible loads must actually
+            # merge under mode="any" (proving the store guard is non-vacuous).
+            out_ctrl = torch.empty((BM, BN), device="musa", dtype=torch.float32)
+            side_ctrl = torch.empty((BM, ), device="musa", dtype=torch.int32)
+            comp_ctrl = _no_store_dup_loads_kernel[(1, )](
+                base_idx,
+                k,
+                b,
+                out_ctrl,
+                side_ctrl,
+                N_ITERS,
+                BM=BM,
+                BN=BN,
+                BK=BK,
+                num_warps=4,
+                num_stages=3,
+                pipeline_merge_loads=merge_mode,
+            )
+            torch.musa.synchronize()
+            assert torch.allclose(out_ctrl.cpu(), expected_dot, atol=1e-2)
+            assert torch.equal(side_ctrl.cpu(), expected_side_ctrl)
+            ctrl_ttgir_loads[merge_mode] = _extract_for_body(comp_ctrl.asm["ttgir"]).count("tt.load")
+    assert ctrl_ttgir_loads["off"] >= 1
+    assert ctrl_ttgir_loads["any"] == 0
 
 
 def test_pipeline_enhance_rollback_and_live_scope_invalidation(device):
     _require_musa(device)
+    _require_pipeline_enhance_compiled()
     torch.manual_seed(0)
     M, N, K = 256, 256, 512
     BM, BN, BK = 128, 128, 64
@@ -678,6 +794,7 @@ def test_mubin_private_memory_bytes_parser():
 def test_carry_guard_reverts_on_spills_and_ra_failure(device, monkeypatch):
     """Carry guard retries once with pipeline_wgmma_carry=False on spills or PTXASError."""
     _require_musa(device)
+    _require_pipeline_enhance_compiled()
     from triton.backends.mthreads.compiler import MUSABackend
     from triton.runtime.errors import PTXASError
 
@@ -783,4 +900,102 @@ def test_carry_guard_reverts_on_spills_and_ra_failure(device, monkeypatch):
     assert comp2.metadata.pipeline_wgmma_carry_applied is False
     assert isinstance(comp2.metadata.mubin_private_memory_bytes, int)
     assert torch.allclose(c2.cpu().float(), ref, atol=5e-2, rtol=2e-2)
+
+    # Case 3: Optional spill probe failure (e.g. OutOfResources / RuntimeError)
+    # must retain the working initial binary instead of aborting compilation.
+    fail_probe_calls = []
+
+    def _fail_probe_make_mubin(src, metadata, opt, arch):
+        fail_probe_calls.append(opt.pipeline_wgmma_carry)
+        if not opt.pipeline_wgmma_carry:
+            raise RuntimeError("simulated optional spill probe failure")
+        res = real_make_mubin(src, metadata, opt, arch)
+        metadata["mubin_private_memory_bytes"] = 256
+        return res
+
+    monkeypatch.setattr(MUSABackend, "make_mubin", staticmethod(_fail_probe_make_mubin))
     _clear_jit_cache()
+    with triton.knobs.musa.scope(), triton.knobs.cache.scope():
+        import tempfile
+        with tempfile.TemporaryDirectory() as cdir:
+            triton.knobs.cache.dir = cdir
+            triton.knobs.musa.pipeline_enhance = True
+            c3 = torch.empty((M, N), device="musa", dtype=torch.bfloat16)
+            comp3 = _plain_sqmma_gemm[(4, )](
+                a,
+                b,
+                c3,
+                M,
+                N,
+                K,
+                a.stride(0),
+                a.stride(1),
+                b.stride(0),
+                b.stride(1),
+                c3.stride(0),
+                c3.stride(1),
+                BM=128,
+                BN=128,
+                BK=32,
+                num_warps=4,
+                num_stages=3,
+                pipeline_wgmma_carry=True,
+            )
+            torch.musa.synchronize()
+    assert fail_probe_calls == [True, False]
+    assert comp3.metadata.pipeline_wgmma_carry is True
+    assert torch.allclose(c3.cpu().float(), ref, atol=5e-2, rtol=2e-2)
+    _clear_jit_cache()
+
+
+def test_carry_guard_preserves_ws_num_warps_and_respects_stage_hook(monkeypatch):
+    """Carry fallback must preserve lowering-derived num_warps and skip when stage hook is set."""
+    from triton.backends.compiler import ReplaceLowering
+
+    backend = _get_mthreads_backend()
+    with triton.knobs.musa.scope():
+        triton.knobs.musa.pipeline_enhance = True
+        opt = backend.parse_options({"num_warps": 4, "pipeline_wgmma_carry": True})
+
+    # Stub lowering: make_llir updates metadata["num_warps"] from 4 to 8 (WS total warps).
+    monkeypatch.setattr(backend, "make_ttgir", lambda mod, meta, o, arch, cap: mod)
+
+    def _fake_make_llir(mod, meta, o, arch):
+        meta["num_warps"] = 8
+        return "define void @k() { ret void }"
+
+    def _fake_make_mubin(src, meta, o, arch):
+        meta["mubin_private_memory_bytes"] = 256 if o.pipeline_wgmma_carry else 0
+        return b"mubin"
+
+    monkeypatch.setattr(backend, "make_llir", _fake_make_llir)
+    monkeypatch.setattr(backend, "make_mubin", _fake_make_mubin)
+
+    fake_ttir = "module { tt.func public @k() { tt.return } }"
+    meta = {"pipeline_wgmma_carry_applied": True, "num_warps": 8}
+
+    with triton.knobs.runtime.scope():
+        triton.knobs.runtime.add_stages_inspection_hook = None
+        with pytest.raises(ReplaceLowering) as exc_info:
+            backend._make_mubin_with_carry_guard(
+                "llir",
+                meta,
+                opt,
+                opt.arch,
+                31,
+                {"ttir": fake_ttir},
+            )
+        assert exc_info.value.metadata["pipeline_wgmma_carry"] is False
+        assert exc_info.value.metadata["num_warps"] == 8
+
+        # With a custom add_stages_inspection_hook installed, carry retry is skipped.
+        triton.knobs.runtime.add_stages_inspection_hook = lambda *a, **kw: ("k", "h")
+        res = backend._make_mubin_with_carry_guard(
+            "llir",
+            meta,
+            opt,
+            opt.arch,
+            31,
+            {"ttir": fake_ttir},
+        )
+        assert res == b"mubin"

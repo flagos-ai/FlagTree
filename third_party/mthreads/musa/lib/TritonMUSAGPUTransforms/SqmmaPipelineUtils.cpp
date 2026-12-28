@@ -448,11 +448,20 @@ collectPipelineSqmmaDots(scf::ForOp loop) {
 #ifdef __FLAGTREE_PIPELINE_ENHANCE__
 struct SmemRef {
   Value root;
+  Value indexedSrc;
   Value index;
   bool unknown = true;
   int ringInsertSlack = -1;
   int ringExtractSlack = -1;
 };
+
+bool isGlobalPointerLoad(tt::LoadOp load) {
+  Type ty = load.getPtr().getType();
+  if (auto tensorTy = dyn_cast<RankedTensorType>(ty))
+    ty = tensorTy.getElementType();
+  auto ptrTy = dyn_cast<tt::PointerType>(ty);
+  return ptrTy && ptrTy.getAddressSpace() == 1;
+}
 
 SmemRef getSmemRef(Value v) {
   SmemRef ref;
@@ -462,6 +471,7 @@ SmemRef getSmemRef(Value v) {
       if (indexed)
         return ref;
       indexed = true;
+      ref.indexedSrc = index.getSrc();
       ref.index = index.getIndex();
       if (auto attr =
               index->getAttrOfType<IntegerAttr>(tt::kFlagTreeRingInsertAttr))
@@ -508,6 +518,8 @@ bool mayAliasSameIteration(const SmemRef &dst, const SmemRef &read) {
   if (dst.root != read.root)
     return false;
   if (dst.index && read.index) {
+    if (dst.indexedSrc != read.indexedSrc)
+      return true;
     if (dst.index == read.index)
       return true;
     // With at least one extra ring slot beyond the stage distance, the slot
@@ -616,6 +628,21 @@ void hoistAsyncCopiesBeforeSqmmaWaitInLoop(scf::ForOp loop) {
 #endif // __TLE__
   Block *body = loop.getBody();
   if (body->getOps<triton::musa::SquadDotOp>().empty())
+    return;
+
+  // Conservatively skip hoisting if any SquadDotOp or SquadDotWaitOp lives
+  // inside a nested region (e.g. scf.if), since top-level in-flight scans
+  // cannot establish whether a conditional async SQMMA is still reading SMEM.
+  bool hasNestedSqmma = false;
+  loop.walk([&](Operation *nested) {
+    if (nested->getBlock() != body &&
+        isa<triton::musa::SquadDotOp, triton::musa::SquadDotWaitOp>(nested)) {
+      hasNestedSqmma = true;
+      return WalkResult::interrupt();
+    }
+    return WalkResult::advance();
+  });
+  if (hasNestedSqmma)
     return;
 
   // Determine whether any SquadDotOp stays in flight across the back-edge.
@@ -749,6 +776,12 @@ void hoistAsyncCopiesBeforeSqmmaWaitInLoop(scf::ForOp loop) {
               trialReady.insert(cur);
             }
           } else if (auto loadOp = dyn_cast<tt::LoadOp>(cur)) {
+            if (!isGlobalPointerLoad(loadOp)) {
+              // Non-global tt.load (e.g. MUSA addrspace-3 local_ptr load)
+              // reads shared memory; never hoist copies past it.
+              groupValid = false;
+              break;
+            }
             if (groupValid && !loadOp.getIsVolatile() &&
                 operandsReadyWith(loadOp, trialReady)) {
               trialOps.push_back(loadOp);
@@ -796,7 +829,14 @@ void hoistAsyncCopiesBeforeSqmmaWaitInLoop(scf::ForOp loop) {
         if (!movable)
           stayedSmemReads.push_back(ref);
       } else if (auto loadOp = dyn_cast<tt::LoadOp>(op)) {
-        movable = !loadOp.getIsVolatile() && operandsReadyWith(op, movedSet);
+        if (!isGlobalPointerLoad(loadOp)) {
+          // Non-global tt.load (e.g. MUSA addrspace-3 local_ptr load) may
+          // alias shared-memory copy destinations; record an unknown SMEM read.
+          stayedSmemReads.push_back(SmemRef());
+          movable = false;
+        } else {
+          movable = !loadOp.getIsVolatile() && operandsReadyWith(op, movedSet);
+        }
       } else if (isMemoryEffectFree(op) || isa<ttg::AsyncCommitGroupOp>(op)) {
         movable = operandsReadyWith(op, movedSet);
       } else {

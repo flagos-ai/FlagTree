@@ -1026,12 +1026,15 @@ class MUSAOptions:
     inplace_alias_pairs: str = ""
     # flagtree pipeline enhance: per-kernel switches of the MUSA pipelining
     # fixes (all gated at runtime by FLAGTREE_PIPELINE_ENHANCE).
+    pipeline_enhance: bool = True
     pipeline_hoist_copy: bool = True
     pipeline_index_prefetch: bool = True
     pipeline_merge_loads: str = "all"
     pipeline_wgmma_carry: bool = True
 
     def __post_init__(self):
+        if type(self.pipeline_enhance) is not bool:
+            raise ValueError(f"pipeline_enhance must be a bool, got {self.pipeline_enhance!r}")
         if type(self.pipeline_hoist_copy) is not bool:
             raise ValueError(f"pipeline_hoist_copy must be a bool, got {self.pipeline_hoist_copy!r}")
         if type(self.pipeline_index_prefetch) is not bool:
@@ -1066,7 +1069,7 @@ class MUSAOptions:
         hash_dict["lld_tool_signature"] = _tool_version_signature(lld_path)
         hash_dict["llc_asm_tool_signature"] = _tool_version_signature(llc_asm_path or "")
         hash_dict["musa_k128_sqmma_opt_in_live"] = os.getenv("TRITON_MUSA_ENABLE_K128_SQMMA", "") == "1"
-        hash_dict["musa_pipeline_enhance_live"] = bool(knobs.musa.pipeline_enhance)
+        hash_dict["musa_pipeline_enhance_live"] = bool(self.pipeline_enhance)
         if hash_dict["extern_libs"]:
             if extern_libs_hash is not None:
                 hash_dict["extern_libs"] = extern_libs_hash(hash_dict["extern_libs"])
@@ -1311,6 +1314,19 @@ class MUSABackend(BaseBackend):
             args["enable_fp8_burst2"] = knobs.musa.enable_fp8_burst2
         if "enable_llvm_compat" not in opts:
             args["enable_llvm_compat"] = knobs.musa.enable_llvm_compat
+        is_snapshot = "backend_name" in opts and isinstance(opts.get("pipeline_enhance"), bool)
+        raw_pe = opts.get("pipeline_enhance", None)
+        if raw_pe is not None and not isinstance(raw_pe, bool):
+            raise ValueError(f"pipeline_enhance must be a bool, got {raw_pe!r}")
+        if is_snapshot:
+            args["pipeline_enhance"] = raw_pe
+        elif not knobs.musa.pipeline_enhance:
+            # FLAGTREE_PIPELINE_ENHANCE=0 is a global rollback whatever a kernel passes.
+            args["pipeline_enhance"] = False
+        elif raw_pe is None:
+            args["pipeline_enhance"] = True
+        else:
+            args["pipeline_enhance"] = raw_pe
         maxnreg = opts.get("maxnreg", None)
         if maxnreg is not None and (not isinstance(maxnreg, int) or maxnreg <= 0):
             raise ValueError(f"maxnreg must be a positive integer, got {maxnreg!r}")
@@ -1320,7 +1336,7 @@ class MUSABackend(BaseBackend):
         args.update({
             k: opts[k]
             for k in MUSAOptions.__dataclass_fields__.keys()
-            if k != "arch" and k in opts and opts[k] is not None
+            if k not in ("arch", "pipeline_enhance") and k in opts and opts[k] is not None
         })
         if "warp_size" not in args:
             args["warp_size"] = _warp_size_from_capability(capability)
@@ -1389,7 +1405,7 @@ class MUSABackend(BaseBackend):
     @staticmethod
     def _add_assign_latencies(pm, opt):
         """Run assign_latencies and optional duplicate-load merging."""
-        if knobs.musa.pipeline_enhance and hasattr(passes.ttgpuir, "add_merge_duplicate_loads"):
+        if opt.pipeline_enhance and hasattr(passes.ttgpuir, "add_merge_duplicate_loads"):
             passes.ttgpuir.add_assign_latencies(pm, opt.num_stages, opt.pipeline_index_prefetch)
             if opt.pipeline_merge_loads != "off":
                 passes.ttgpuir.add_merge_duplicate_loads(pm, opt.pipeline_merge_loads)
@@ -1399,7 +1415,7 @@ class MUSABackend(BaseBackend):
     @staticmethod
     def _add_pipeline(pm, opt, dump_enabled):
         """Run MUSA loop lowering, expansion, SQMMA scheduling, and copy hoisting."""
-        if knobs.musa.pipeline_enhance and hasattr(passes.ttgpuir, "add_merge_duplicate_loads"):
+        if opt.pipeline_enhance and hasattr(passes.ttgpuir, "add_merge_duplicate_loads"):
             mthreads.passes.ttgpuir.add_pipeline(
                 pm,
                 opt.num_stages,
@@ -1774,10 +1790,10 @@ class MUSABackend(BaseBackend):
         `pipeline_wgmma_carry=False` and replace the lowering via
         `ReplaceLowering` if the retry recovers from RA failure or spills less.
         """
-        can_retry = (bool(knobs.musa.pipeline_enhance) and bool(metadata.get("pipeline_wgmma_carry_applied"))
+        can_retry = (bool(options.pipeline_enhance) and bool(metadata.get("pipeline_wgmma_carry_applied"))
                      and "ttir" in source_ir and not metadata.get("ir_override") and not knobs.compilation.override
-                     and not knobs.compilation.use_ir_loc and not knobs.musa.replace_llir
-                     and not knobs.musa.replace_mubin)
+                     and not knobs.compilation.use_ir_loc and knobs.runtime.add_stages_inspection_hook is None
+                     and not knobs.musa.replace_llir and not knobs.musa.replace_mubin)
 
         def _probe_without_carry():
             probe_options = dataclass_replace(options, pipeline_wgmma_carry=False)
@@ -1785,6 +1801,12 @@ class MUSABackend(BaseBackend):
             context = ir.context()
             ir.load_dialects(context)
             self.load_dialects(context)
+            try:
+                from flagtree import _flagprism
+
+                _flagprism.load_dialects(context)
+            except Exception:
+                pass
 
             def parse_module(text, suffix):
                 with tempfile.NamedTemporaryFile(mode="w", suffix=suffix, delete=False) as f:
@@ -1807,7 +1829,9 @@ class MUSABackend(BaseBackend):
             ttgir = str(mod)
             llir = self.make_llir(mod, probe_metadata, probe_options, arch)
             probe_mubin = self.make_mubin(llir, probe_metadata, probe_options, arch)
-            probe_metadata.update(probe_options.__dict__)
+            # Only update the changed carry option; preserve lowering-derived
+            # metadata (such as ttg.total-num-warps -> metadata["num_warps"]).
+            probe_metadata["pipeline_wgmma_carry"] = False
             products = {
                 "ttgir": parse_module(ttgir, ".ttgir"),
                 "llir": llir,
@@ -1836,7 +1860,7 @@ class MUSABackend(BaseBackend):
 
         try:
             products, probe_metadata = _probe_without_carry()
-        except PTXASError:
+        except Exception:
             return mubin
         probe_spills = int(probe_metadata.get("mubin_private_memory_bytes", 0) or 0)
         if probe_spills < spills:
@@ -1867,7 +1891,7 @@ class MUSABackend(BaseBackend):
             make_ttgir = stages["ttgir"]
 
             def make_ttgir_keeping_ttir(src, metadata):
-                if knobs.musa.pipeline_enhance and options.pipeline_wgmma_carry:
+                if options.pipeline_enhance and options.pipeline_wgmma_carry:
                     source_ir["ttir"] = str(src)
                 return make_ttgir(src, metadata)
 

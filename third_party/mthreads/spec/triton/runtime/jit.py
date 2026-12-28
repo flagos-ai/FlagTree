@@ -714,7 +714,8 @@ class JITFunction(JITCallable, KernelInterface[T]):
         return {}, {}, target, backend, binder
 
     def _pack_args(self, backend, kwargs, bound_args, specialization, options):
-        # options
+        # Backends can normalize env defaults into options before parsing.
+        kwargs = {**kwargs, **options}
         options = backend.parse_options(kwargs)
         # signature
         sigkeys = [x.name for x in self.params]
