@@ -418,7 +418,7 @@ def make_ttir(mod, metadata, opt):
     passes.ttir.add_reorder_broadcast(pm)
     # commonir: lane-vectorize merges per-lane tensor computations into a single
     # tensor with a synthesized leading lane dimension.
-    explicit_simd = ascend.passes.ttir.has_tile_simd_scope(mod)
+    explicit_simd = ascend.passes.ttir.has_simd_scope(mod)
     if explicit_simd:
         if not opt.compile_on_910_95 or opt.compile_mode == "simt_only":
             raise ValueError("explicit SIMD regions require an Ascend 950 SIMD target")

@@ -68,6 +68,109 @@ def _extract_scope_attributes(context_expr):
     return scope_attrs
 
 
+_SCOPE_MODE_NAMES = ("cube", "vector", "simd")
+
+
+def _resolve_scope_mode(context_expr):
+    """Return the requested scope mode: ``"cube"``, ``"vector"``, ``"simd"`` or None.
+
+    Accepts both spellings:
+
+    * attribute form — ``tle.scope.cube()`` / ``.vector()`` / ``.simd()``;
+    * call form — ``tle.scope("simd")`` (positional, compatibility) and
+      ``tle.scope(core_mode="vector")``.
+
+    Declaring the mode twice with different values (``tle.scope("vector",
+    core_mode="cube")``) is a contradiction, not a precedence question.
+    """
+    func = context_expr.func
+    attribute_mode = None
+    if isinstance(func, ast.Attribute) and func.attr in _SCOPE_MODE_NAMES:
+        attribute_mode = func.attr
+
+    args = context_expr.args
+    if len(args) > 1:
+        raise ValueError("scope() takes at most one positional mode argument")
+    if args and attribute_mode is not None:
+        raise ValueError(f"tle.scope.{attribute_mode}() takes no positional arguments")
+    if args:
+        arg = args[0]
+        if not (isinstance(arg, ast.Constant) and isinstance(arg.value, str)
+                and arg.value in _SCOPE_MODE_NAMES):
+            raise ValueError("scope() positional argument must be one of "
+                             "'cube', 'vector', 'simd'")
+
+    declared = []
+    if attribute_mode is not None:
+        declared.append(attribute_mode)
+    if args:
+        declared.append(args[0].value)
+    for keyword in context_expr.keywords:
+        if keyword.arg is None:
+            raise ValueError("scope() does not accept **kwargs")
+        if keyword.arg == "vf_mode":
+            raise ValueError("vf_mode is internal to tle.scope.simd() and is "
+                             "not accepted as a scope argument")
+        if keyword.arg == "core_mode":
+            if not (isinstance(keyword.value, ast.Constant)
+                    and isinstance(keyword.value.value, str)):
+                raise ValueError("core_mode must be one of 'cube' or 'vector'")
+            if keyword.value.value == "simd":
+                raise ValueError("'simd' is a scope kind, not a core mode; use "
+                                 "tle.scope.simd() or tle.scope('simd')")
+            if keyword.value.value not in ("cube", "vector"):
+                raise ValueError("core_mode must be one of 'cube' or 'vector'")
+            declared.append(keyword.value.value)
+    if len(set(declared)) > 1:
+        raise ValueError(f"conflicting scope modes: {' vs '.join(declared)}")
+    return declared[0] if declared else None
+
+
+def _scope_attrs_for_mode(context_expr, scope_attrs, mode):
+    """Fold the resolved core ``mode`` into the scope attributes.
+
+    ``_resolve_scope_mode`` has already validated arity, types and
+    contradictions, so ``mode`` is unambiguous and any positional argument on
+    the attribute form has been rejected.
+
+    * ``tle.scope.cube()`` / ``.vector()`` — mode comes from the attribute;
+    * ``tle.scope("cube" | "vector")`` — positional compatibility alias (which
+      used to be silently dropped, yielding a scope with no core type at all).
+    """
+    if mode in ("cube", "vector"):
+        scope_attrs["core_mode"] = mode
+    return scope_attrs
+
+
+def _simd_scope_attrs(generator, node):
+    """Validate a SIMD scope and return the attributes that mark it.
+
+    A SIMD scope is a plain ``scope.scope`` like the cube/vector ones; what makes
+    it SIMD is ``hivm.tcore_type = VECTOR`` plus ``hivm.vf_mode = SIMD``. The
+    downstream pass finds it by that pair, so there is one scope op and one code
+    path instead of a dedicated ``tile.simd_scope`` op.
+    """
+    context_expr = node.items[0].context_expr
+    args = context_expr.args
+    attribute_mode = (context_expr.func.attr
+                      if isinstance(context_expr.func, ast.Attribute) else None)
+    # Compatibility alias: `tle.scope("simd")` only (not `tle.scope.simd("simd")`).
+    # Anything else (including `core_mode=`, which would contradict the implied
+    # vector core) is an error.
+    legacy = (attribute_mode not in _SCOPE_MODE_NAMES and len(args) == 1
+              and isinstance(args[0], ast.Constant) and args[0].value == "simd")
+    if (args and not legacy) or context_expr.keywords or node.items[0].optional_vars:
+        raise ValueError("tle.scope.simd() takes no arguments and has no result")
+    options = generator.builder.options
+    if not options.compile_on_910_95 or options.compile_mode == "simt_only":
+        raise ValueError("tle.scope.simd() requires the Ascend 950 SIMD pipeline")
+    if getattr(generator, "_tle_simd_scope", False):
+        raise ValueError("cannot nest SIMD scopes")
+    if any(isinstance(stmt, ast.Return) for stmt in ast.walk(node)):
+        raise ValueError("return inside SIMD scope is unsupported")
+    return {"core_mode": "vector", "vf_mode": "simd"}
+
+
 def _py_value_to_mlir_attr(builder, value):
     """Convert Python value to MLIR attribute."""
     attr_creators = {
@@ -107,6 +210,12 @@ def _build_mlir_attrs_from_scope_attrs(builder, scope_attrs):
         elif k == "vec_mode":
             if v is not None:
                 mlir_attrs["vec_mode"] = builder.get_string_attr(v)
+        elif k == "vf_mode":
+            # Typed hivm.vf_mode attribute; `simd` marks a SIMD scope, which the
+            # lowering finds by (tcore_type=VECTOR, vf_mode=SIMD).
+            if v is not None:
+                from .core import MODE
+                mlir_attrs["hivm.vf_mode"] = builder.get_vf_mode_attr(MODE[v.upper()].value)
         elif k == "noinline":
             if not v:
                 mlir_attrs.pop("noinline")
@@ -138,48 +247,67 @@ def handle_scope_with(generator, node):
     """
     Handle 'with scope(...)' statements by creating a scope.scope operation.
 
-    This creates a scope.scope operation with a region for the scope block.
-    Uses SSA threading to properly handle variables modified inside the scope.
+    All three modes (cube / vector / simd) produce the same `scope.scope` op and
+    differ only in attributes; see `_simd_scope_attrs`.
 
     Args:
         generator: The CodeGenerator instance
         node: AST node for the with statement
     """
-    # Lazy imports to avoid circular dependency
+    context_expr = node.items[0].context_expr
+    mode = _resolve_scope_mode(context_expr)
+    if mode is None:
+        raise ValueError("scope() requires a core mode: 'cube', 'vector', or 'simd'")
+    simd = mode == "simd"
+    if getattr(generator, "_tle_simd_scope", False) and not simd:
+        raise ValueError("cannot nest a non-SIMD scope inside a SIMD scope")
+    if simd:
+        scope_attrs = _simd_scope_attrs(generator, node)
+    else:
+        scope_attrs = _scope_attrs_for_mode(context_expr, _extract_scope_attributes(context_expr), mode)
+
+    # `tle.vload`/`tle.vstore` only accept a SIMD scope, and the body is visited
+    # twice (once into a throw-away block to discover the region's definitions),
+    # so the marker has to cover both visits.
+    previous_simd_scope = getattr(generator, "_tle_simd_scope", False)
+    if simd:
+        generator._tle_simd_scope = True
+    try:
+        _build_scope(generator, node, scope_attrs, simd=simd)
+    finally:
+        generator._tle_simd_scope = previous_simd_scope
+    return None
+
+
+def _build_scope(generator, node, scope_attrs, simd=False):
+    """Emit the ``scope.scope`` region for an already-validated scope."""
     from triton import language
     from triton.compiler.code_generator import enter_sub_region, _is_triton_value, _is_triton_tensor
-
-    context_expr = node.items[0].context_expr
-    if (len(context_expr.args) == 1 and isinstance(context_expr.args[0], ast.Constant)
-            and context_expr.args[0].value == "simd"):
-        if context_expr.keywords or node.items[0].optional_vars:
-            raise ValueError("tle.scope('simd') takes one mode and has no result")
-        options = generator.builder.options
-        if not options.compile_on_910_95 or options.compile_mode == "simt_only":
-            raise ValueError("tle.scope('simd') requires the Ascend 950 SIMD pipeline")
-        if getattr(generator, "_tle_simd_scope", False):
-            raise ValueError("cannot nest SIMD scopes")
-        if any(isinstance(stmt, ast.Return) for stmt in ast.walk(node)):
-            raise ValueError("return inside SIMD scope is unsupported")
-        scope_op = generator.builder.create_tile_simd_scope()
-        with enter_sub_region(generator) as (liveins, _):
-            generator.lscope = liveins.copy()
-            block = generator.builder.create_block_with_parent(scope_op.get_region(0), [])
-            generator.builder.set_insertion_point_to_start(block)
-            generator._tle_simd_scope = True
-            try:
-                generator.visit_compound_statement(node.body)
-                generator.builder.create_tile_simd_yield()
-                if liveins.keys() & generator.local_defs.keys():
-                    raise ValueError("SIMD local values cannot rebind outer names; use vstore")
-            finally:
-                generator._tle_simd_scope = False
-        return None
-    scope_attrs = _extract_scope_attributes(context_expr)
 
     with enter_sub_region(generator) as sr:
         liveins, _ = sr
         ip, last_loc = generator._get_insertion_point_and_loc()
+
+        if simd:
+            # Nothing escapes a SIMD scope (values live in registers), so there is
+            # nothing for the generic path's throw-away pass over the body to
+            # discover: build the region and visit once. Besides being cheaper,
+            # this keeps the region's ops from being created and destroyed in a
+            # scratch block, which leaves no dangling values behind.
+            scope_op = generator.builder.create_scope_op(
+                _build_mlir_attrs_from_scope_attrs(generator.builder, scope_attrs), [])
+            entry_block = generator.builder.create_block_with_parent(scope_op.get_region(0), [])
+            generator._set_insertion_point_and_loc(ip, last_loc)
+            generator.builder.set_insertion_point_to_start(entry_block)
+            generator.lscope = liveins.copy()
+            generator.visit_compound_statement(node.body)
+            rebound = liveins.keys() & generator.local_defs.keys()
+            if rebound:
+                raise ValueError(f"SIMD local value '{sorted(rebound)[0]}' would rebind an "
+                                 "outer name; write results out with tle.vstore")
+            generator.builder.set_insertion_point_to_end(entry_block)
+            generator.builder.scope_return([])
+            return None
 
         # This implementation is similar to visit_while
         dummy = generator.builder.create_block()

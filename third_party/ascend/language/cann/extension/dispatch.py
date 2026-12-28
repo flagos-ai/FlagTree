@@ -26,8 +26,17 @@ from .code_generator import handle_scope_with, mangle_ty
 
 __all__ = ["ASCEND_WITH_DISPATCH"]
 
-# Registry of 'with' statement handlers for Ascend extension
+# Registry of 'with' statement handlers for Ascend extension.
+#
+# Dispatch is keyed by the object obtained from visiting the context
+# expression's callee, so the attribute spellings (``tle.scope.cube()`` and
+# friends) need their own entries: each is a distinct marker object on the
+# ``scope`` class. All four forms share one handler, which recovers the mode
+# from the AST (``_resolve_scope_mode``).
 ASCEND_WITH_DISPATCH = {
     scope: handle_scope_with,
+    scope.cube: handle_scope_with,
+    scope.vector: handle_scope_with,
+    scope.simd: handle_scope_with,
     "mangle_ty": mangle_ty,
 }

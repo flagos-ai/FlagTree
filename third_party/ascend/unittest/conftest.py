@@ -19,11 +19,18 @@
 # THE SOFTWARE.
 
 import pytest
-import torch
+
+try:
+    import torch
+except ImportError:
+    torch = None
 
 
 @pytest.fixture(scope="session", autouse=True)
 def assign_npu(worker_id):
+    if torch is None:
+        yield
+        return
     npu_count = torch.npu.device_count()
     if worker_id == "master":
         npu_id = 0

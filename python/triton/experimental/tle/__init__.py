@@ -218,9 +218,11 @@ if raw is not None:
 
 
 def __getattr__(name):
-    # 3.5 compatibility: ``with tle.scope(core_mode="cube"|"vector")`` is the
-    # Ascend core-mode scope. The backend registers this exact class as a
-    # ``with_handlers`` entry, so re-exporting it is enough.
+    # Ascend core-mode / SIMD scope. ``tle.scope.cube()``, ``.vector()`` and
+    # ``.simd()`` are the documented spellings; ``tle.scope(core_mode=...)`` and
+    # the positional ``tle.scope("vector")`` remain as compatibility aliases.
+    # The backend registers this exact class (and its ``cube``/``vector``/
+    # ``simd`` markers) as ``with_handlers`` entries, so re-exporting it is enough.
     if name == "scope":
         try:
             from triton.language.extra.cann.extension.scope import scope

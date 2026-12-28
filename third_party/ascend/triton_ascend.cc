@@ -30,7 +30,10 @@
 #include "ascend/include/DynamicCVPipeline/Passes.h"
 
 #include "ascend/include/CommonIRToHIVM/Passes.h"
+#include "ascend/include/CommonIRToHIVM/SimdScopeUtils.h"
 #include "ascend/include/CommonIRToHIVM/ReduceSumStrengthPass.h"
+#include "bishengir/Dialect/HIVM/IR/HIVM.h"
+#include "bishengir/Dialect/Scope/IR/Scope.h"
 #include "mlir-ext/Dialect/CommonIR/IR/CommonIRDialect.h"
 #include "mlir-ext/Dialect/CommonIR/Transforms/Passes.h"
 #include "mlir/Dialect/Func/Extensions/InlinerExtension.h"
@@ -66,9 +69,12 @@ namespace py = pybind11;
 using namespace mlir;
 
 void init_triton_ascend_passes_ttir(py::module &&m) {
-  m.def("has_tile_simd_scope", [](ModuleOp mod) {
-    return mod.walk([](triton::tile::SimdScopeOp op) {
-      return WalkResult::interrupt();
+  m.def("has_simd_scope", [](ModuleOp mod) {
+    // Share the exact marker matcher with the CommonIRToHIVM lowering.
+    return mod.walk([](scope::ScopeOp op) {
+      if (mlir::triton::simd_scope::isSimdScope(op))
+        return WalkResult::interrupt();
+      return WalkResult::advance();
     }).wasInterrupted();
   });
   m.def("add_lane_vectorize", [](mlir::PassManager &pm) {

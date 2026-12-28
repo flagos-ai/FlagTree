@@ -288,13 +288,24 @@ struct TileSubviewToMemrefSubview : public OpRewritePattern<tile::SubViewOp> {
 
   LogicalResult matchAndRewrite(tile::SubViewOp op,
                                 PatternRewriter &rewriter) const override {
+    // A nested tile.subview must be lowered before its user: materializing it
+    // through getAsMemRef would insert an unrealized_conversion_cast that drops
+    // the inner subview's strides/offset (and is not an address op the SIMD
+    // lowering can keep). Defer this pattern until the source is a memref.
+    if (op.getOperand(0).getDefiningOp<tile::SubViewOp>())
+      return failure();
     // 1. Convert the source buffer and deduce the result type
     Value sourceMemRef = getAsMemRef(op.getOperand(0), rewriter);
     auto sourceMemRefType = mlir::cast<MemRefType>(sourceMemRef.getType());
 
-    // 2. Map dynamic offsets directly to OpFoldResult
-    SmallVector<OpFoldResult> mixedOffsets = llvm::to_vector<4>(llvm::map_range(
-        op.getOffsets(), [](Value v) { return OpFoldResult(v); }));
+    // 2. Keep offsets as Values even when constant: a static-offset result
+    // layout makes loop-carried subviews at different offsets have different
+    // memref types. Alignment/readable-extent checks resolve constant operands
+    // through the subview trace instead.
+    SmallVector<OpFoldResult> mixedOffsets;
+    mixedOffsets.reserve(op.getOffsets().size());
+    for (Value offset : op.getOffsets())
+      mixedOffsets.push_back(offset);
 
     // 3. Unpack static sizes and strides into OpFoldResult arrays
     SmallVector<OpFoldResult> mixedSizes = getAsOpFoldResult(op.getSizesAttr());

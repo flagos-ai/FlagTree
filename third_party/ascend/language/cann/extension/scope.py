@@ -25,15 +25,52 @@ __all__ = ["scope"]
 from triton.language.core import _unwrap_if_constexpr
 
 
+def _scope_mode_marker(mode):
+    """Build the ``scope.<mode>`` attribute-form marker.
+
+    ``with tle.scope.cube():`` / ``.vector()`` / ``.simd()`` are the documented
+    spellings. The code generator intercepts them by object identity (see
+    ``ASCEND_WITH_DISPATCH``), so the marker itself must never run; calling it
+    outside a kernel is a user error and says so.
+    """
+
+    def marker(*args, **kwargs):
+        raise RuntimeError(f"tle.scope.{mode}() is only valid as a with-statement "
+                           "inside a @triton.jit kernel")
+
+    marker.__name__ = mode
+    marker.__qualname__ = f"scope.{mode}"
+    marker.__doc__ = (f"Scope mode marker for ``{mode}``. Use as "
+                      f"``with tle.scope.{mode}():``.")
+    return marker
+
+
 class scope:
     """
     Context manager for entering and exiting a scope, where operations within a scope shares some common characteristics.
+
+    Preferred spellings::
+
+        with tle.scope.cube():      # run the region on the cube core
+        with tle.scope.vector():    # run the region on the vector core
+        with tle.scope.simd():      # vector-register (AVE) region, Ascend 950 only
+
+    The attribute forms are sugar for the keyword form
+    ``with tle.scope(core_mode="cube" | "vector"): ...``; the positional
+    ``tle.scope("cube" | "vector" | "simd")`` remains accepted as a
+    compatibility alias. ``simd`` is not a core mode: it implies
+    ``core_mode="vector"`` plus ``hivm.vf_mode = SIMD``, so combining it with an
+    explicit ``core_mode`` is rejected.
 
     :param core_mode: Allows explicitly specifying which core type should be used
         for operations within a code block, helping the compiler generate
         appropriate code for cube or vector cores. Either ``"cube"`` or
         ``"vector"``.
     """
+
+    cube = staticmethod(_scope_mode_marker("cube"))
+    vector = staticmethod(_scope_mode_marker("vector"))
+    simd = staticmethod(_scope_mode_marker("simd"))
 
     def __init__(self, core_mode: str, _builder=None, _semantic=None, **kwargs):
         """

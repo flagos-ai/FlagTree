@@ -60,23 +60,179 @@ def builtin(fn: T) -> T:
     return wrapper
 
 
+#: Total bits of one SIMD vector register (hivm::util::VL_BITS). A tile that
+#: crosses UB and a register must fit in one of these.
+VL_BITS = 2048
+
+
+def _check_vreg_tile(buf, op):
+    """Validate the tile side of ``tle.vload``/``tle.vstore``.
+
+    The tile must be a buffer whose logical extent fits one register. Sub-register
+    tiles are legal: the tensor type says how many lanes are meaningful and the
+    backend masks the rest. The UB check and the shape/dtype match with the value
+    are enforced by the ``tile.vload``/``tile.vstore`` verifiers.
+    """
+    if not isinstance(buf, buffer):
+        raise TypeError(f"{op} expects a tle buffer tile, got {type(buf).__name__}")
+    if any(dim <= 0 for dim in buf.shape):
+        raise ValueError(f"{op}: tile shape {list(buf.shape)} must have positive "
+                         f"dimensions")
+    numel = 1
+    for dim in buf.shape:
+        numel *= dim
+    bits = numel * buf.dtype.primitive_bitwidth
+    if bits > VL_BITS:
+        raise ValueError(f"{op}: tile is {numel} x {buf.dtype} = {bits} bits, but one SIMD "
+                         f"register holds {VL_BITS}; write a loop over smaller subviews")
+    if buf.dtype == tl.int1:
+        if len(buf.shape) != 1:
+            raise ValueError(f"{op}: predicate tile must be rank-1, got shape "
+                             f"{list(buf.shape)}")
+        if buf.shape[0] not in (64, 128, 256):
+            raise ValueError(f"{op}: predicate tile must have 64, 128, or 256 "
+                             f"lanes (pb32/pb16/pb8), got {buf.shape[0]}")
+
+
 @tl.builtin
-def vload(src, _semantic=None, _generator=None):
-    """Read one UB tile as a ranked tensor snapshot inside a SIMD scope."""
-    if not getattr(_generator, "_tle_simd_scope", False) or not isinstance(src, buffer):
-        raise ValueError("tle.vload requires a UB buffer inside tle.scope('simd')")
+def vload(src, index=None, *, dist=None, _semantic=None, _generator=None):
+    """Read one UB tile into a vector register inside ``tle.scope.simd()``.
+
+    The result is a ranked tensor with the tile's shape and dtype. A plain load
+    has no mask: the tensor type bounds the meaningful lanes, masking lanes is
+    ``tl.where``, and masking a tail belongs on the store.
+
+    ``dist`` is an optional hardware-distribution hint (``"NORM"``,
+    ``"UNPK_B16"``, ...). It exists to force a lowering when the intent is not
+    recoverable from the shapes, and to benchmark against the vendor frontend;
+    the target validates it.
+
+    ``index`` turns the read into a gather: lane *i* takes the tile element at
+    offset ``index[i]``, so one index per result lane, 16-bit for 16-bit data and
+    32-bit otherwise.
+    """
+    if not getattr(_generator, "_tle_simd_scope", False):
+        raise ValueError("tle.vload requires tle.scope.simd()")
+    _check_vreg_tile(src, "tle.vload")
+    index = _unwrap_if_constexpr(index)
+    dist = _unwrap_if_constexpr(dist)
+    is_predicate = src.dtype == tl.int1
+    if is_predicate:
+        if index is not None:
+            raise ValueError("tle.vload of a predicate tile takes no index; "
+                             "pld is not a gather")
+        if dist is not None and dist not in ("NORM", "US", "DS"):
+            raise ValueError(f"tle.vload of a predicate tile only supports "
+                             f"NORM, US, or DS dist hints, got {dist!r}")
+    if index is not None:
+        if dist is not None:
+            raise ValueError("tle.vload cannot combine index with dist")
+        if len(src.shape) != 1:
+            raise ValueError("tle.vload with index requires a rank-1 tile; "
+                             "flatten the view first")
+        if src.dtype.primitive_bitwidth not in (16, 32):
+            raise ValueError("tle.vload with index supports 16- and 32-bit "
+                             "element types only")
+        if not isinstance(index, tl.tensor):
+            raise TypeError(f"tle.vload index must be a tensor, got {type(index).__name__}")
+        lanes = 1
+        for dim in src.shape:
+            lanes *= dim
+        if lanes * src.dtype.primitive_bitwidth != VL_BITS:
+            raise ValueError("tle.vload with index requires a full-register tile; "
+                             "sub-register gathers are not supported yet")
+        wanted_bits = 16 if src.dtype.primitive_bitwidth == 16 else 32
+        wanted = tl.block_type(tl.int16 if wanted_bits == 16 else tl.int32, [lanes])
+        if index.type != wanted:
+            raise ValueError(f"tle.vload index type {index.type} does not match the "
+                             f"tile lanes {wanted}")
     ty = tl.block_type(src.dtype, list(src.shape))
-    return tl.tensor(_semantic.builder.create_tile_vload(src.handle), ty)
+    handle = _semantic.builder.create_tile_vload(
+        src.handle, None if index is None else index.handle, dist)
+    return tl.tensor(handle, ty)
 
 
 @tl.builtin
-def vstore(dst, value, _semantic=None, _generator=None):
-    """Write every logical lane to the destination UB tile in order."""
-    if not getattr(_generator, "_tle_simd_scope", False) or not isinstance(dst, buffer):
-        raise ValueError("tle.vstore requires a UB buffer inside tle.scope('simd')")
-    if not isinstance(value, tl.tensor) or value.type != tl.block_type(dst.dtype, list(dst.shape)):
-        raise ValueError("tle.vstore destination shape and dtype must match the tensor")
-    _semantic.builder.create_tile_vstore(dst.handle, value.handle)
+def vstore(dst, value, index=None, *, mask=None, dist=None, _semantic=None, _generator=None):
+    """Write a vector register into a UB tile inside ``tle.scope.simd()``.
+
+    The value must already have the tile's dtype: TLE never converts on store, so
+    a narrowing store is written as ``tle.vstore(dst, x.to(tl.bfloat16))``.
+
+    ``mask`` writes only the active lanes and is how a tail is stored: one
+    predicate lane per value lane, so an inactive lane leaves the buffer
+    untouched. Masking the store rather than the load is deliberate -- the
+    backend does not zero inactive lanes for a rank-1 masked read.
+    """
+    if not getattr(_generator, "_tle_simd_scope", False):
+        raise ValueError("tle.vstore requires tle.scope.simd()")
+    _check_vreg_tile(dst, "tle.vstore")
+    is_predicate = dst.dtype == tl.int1
+    if not isinstance(value, tl.tensor):
+        raise TypeError(f"tle.vstore expects a tensor value, got {type(value).__name__}")
+    expected = tl.block_type(dst.dtype, list(dst.shape))
+    if value.type != expected:
+        # The one shape exception: a scalar, i.e. the result of a whole-tile
+        # reduction, stored into a single-element tile. This is the ONEPT store
+        # and it is how a reduced value is written back.
+        lanes = 1
+        for dim in dst.shape:
+            lanes *= dim
+        scalar = not isinstance(value.type, tl.block_type) and value.type == dst.dtype
+        if not (lanes == 1 and scalar):
+            raise ValueError(f"tle.vstore value type {value.type} does not match the tile "
+                             f"{expected}; convert explicitly")
+    mask = _unwrap_if_constexpr(mask)
+    if is_predicate and mask is not None:
+        raise ValueError("tle.vstore of a predicate tile is unmasked and "
+                         "takes no mask")
+    if mask is not None:
+        if not isinstance(mask, tl.tensor):
+            raise TypeError(f"tle.vstore mask must be a tensor, got {type(mask).__name__}")
+        if not isinstance(value.type, tl.block_type):
+            raise ValueError("tle.vstore with mask requires a tensor value; "
+                             "a scalar store takes no mask")
+        wanted = tl.block_type(tl.int1, list(dst.shape))
+        if mask.type != wanted:
+            raise ValueError(f"tle.vstore mask type {mask.type} does not match the tile "
+                             f"lanes {wanted}")
+    index = _unwrap_if_constexpr(index)
+    dist = _unwrap_if_constexpr(dist)
+    if is_predicate:
+        if index is not None:
+            raise ValueError("tle.vstore of a predicate tile takes no index")
+        if dist is not None and dist != "NORM_B8":
+            raise ValueError(f"tle.vstore of a predicate tile only supports "
+                             f"dist='NORM_B8' or no dist hint, got {dist!r}")
+    if index is not None:
+        if dist is not None:
+            raise ValueError("tle.vstore cannot combine index with dist")
+        if len(dst.shape) != 1:
+            raise ValueError("tle.vstore with index requires a rank-1 tile; "
+                             "flatten the view first")
+        if not isinstance(value.type, tl.block_type):
+            raise ValueError("tle.vstore with index requires a tensor value; "
+                             "a scalar store takes no index")
+        if dst.dtype.primitive_bitwidth != 32:
+            raise ValueError("tle.vstore with index currently supports 32-bit "
+                             "element types only")
+        if not isinstance(index, tl.tensor):
+            raise TypeError(f"tle.vstore index must be a tensor, got {type(index).__name__}")
+        lanes = 1
+        for dim in dst.shape:
+            lanes *= dim
+        if lanes * dst.dtype.primitive_bitwidth != VL_BITS:
+            raise ValueError("tle.vstore with index requires a full-register tile; "
+                             "sub-register scatters are not supported yet")
+        wanted = tl.block_type(tl.int32, [lanes])
+        if index.type != wanted:
+            raise ValueError(f"tle.vstore index type {index.type} does not match the "
+                             f"tile lanes {wanted}")
+    _semantic.builder.create_tile_vstore(
+        dst.handle, value.handle,
+        None if index is None else index.handle,
+        None if mask is None else mask.handle,
+        dist)
 
 
 def is_builtin(fn) -> bool:

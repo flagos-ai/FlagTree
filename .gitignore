@@ -20,6 +20,9 @@ python/triton/_C/*.dylib
 python/triton/_C/*.pdb
 python/triton/_C/*.exe
 python/triton/_C/*.ilk
+# The Ascend build drops these two tools next to the extension module.
+python/triton/_C/triton-opt
+python/triton/_C/triton-mlir-opt
 python/triton/FileCheck
 
 third_party/mthreads/python/triton/_C/*.so
@@ -164,6 +167,8 @@ python/lib/
 third_party/tsingmicro/backend/bin/
 third_party/tsingmicro/backend/lib/
 third_party/flir
+# AscendNPU-IR is fetched by setup.py like flir; never commit the checkout.
+third_party/ascend/AscendNPU-IR
 tsingmicro_launch.log
 python/tsingmicro_launch.log
 

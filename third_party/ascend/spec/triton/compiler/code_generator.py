@@ -1532,7 +1532,10 @@ class CodeGenerator(ast.NodeVisitor):
         args_val = [get_iterable_path(args, path) for path in args_path]
         # mangle
         caller_context = caller_context or self.caller_context
+        simd_scope = getattr(self, "_tle_simd_scope", False)
         fn_name = mangle_fn(get_full_name(fn), [arg.type for arg in args_val], args_cst, caller_context)
+        if simd_scope:
+            fn_name += "__tle_simd_scope"
         # generate function def if necessary
         if not self.module.has_function(fn_name):
             # If the callee is not set, we use the same debug setting as the caller
@@ -1549,6 +1552,7 @@ class CodeGenerator(ast.NodeVisitor):
                                       options=self.builder.options, codegen_fns=self.builder.codegen_fns,
                                       module_map=self.builder.module_map, caller_context=caller_context,
                                       is_gluon=self.is_gluon)
+            generator._tle_simd_scope = simd_scope
             try:
                 tree = fn.parse()
                 generator.flagtree_line_hints = getattr(tree.body[0], 'line_flagtree_hints', {}) or {}
