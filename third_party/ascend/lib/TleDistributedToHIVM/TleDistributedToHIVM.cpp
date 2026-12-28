@@ -184,12 +184,106 @@ struct TleDistributedToHIVMPass
     return success();
   }
 
+  LogicalResult lowerSignal(IRRewriter &rewriter, tle::SignalOp op) {
+    Value comm = op.getComm();
+    if (!comm)
+      return op.emitError()
+             << "TLE signal requires a communicator handle "
+                "(pass a DistributedRtContext as device_dptr)";
+    int32_t teamKind = static_cast<int32_t>(op.getTeamKind());
+    int32_t coopKind = static_cast<int32_t>(op.getCoopKind());
+    int32_t contextId = static_cast<int32_t>(op.getContextId());
+    int32_t scope = static_cast<int32_t>(op.getScope());
+    Location loc = op.getLoc();
+    SmallVector<Value> operands{
+        comm,         createI32Const(rewriter, loc, teamKind), op.getPeer(),
+        op.getSlotId(), createI32Const(rewriter, loc, contextId),
+        createI32Const(rewriter, loc, coopKind),
+        createI32Const(rewriter, loc, scope)};
+
+    StringRef symbol;
+    switch (op.getSignalOp()) {
+    case tle::SignalOpKind::INC:
+      symbol = "flagcxDevSignalInc";
+      break;
+    case tle::SignalOpKind::ADD: {
+      Value value = op.getValue();
+      if (!value)
+        return op.emitError() << "TLE signal add requires a value operand";
+      symbol = "flagcxDevSignalAdd";
+      operands.insert(operands.begin() + 4, value);
+      break;
+    }
+    default:
+      return op.emitError() << "unsupported TLE signal operation";
+    }
+
+    createFlagcxOp(rewriter, op, symbol, operands, TypeRange{},
+                   /*isPure=*/false);
+    rewriter.eraseOp(op);
+    return success();
+  }
+
+  LogicalResult lowerSignalWait(IRRewriter &rewriter,
+                                tle::SignalWaitOp op) {
+    Value comm = op.getComm();
+    if (!comm)
+      return op.emitError()
+             << "TLE signal_wait requires a communicator handle "
+                "(pass a DistributedRtContext as device_dptr)";
+    Location loc = op.getLoc();
+    // FlagCX's Ascend aclshmem transport uses 32-bit completion words.
+    Value bits = createI32Const(rewriter, loc, 32);
+    Value contextId = createI32Const(
+        rewriter, loc, static_cast<int32_t>(op.getContextId()));
+    Value coopKind = createI32Const(
+        rewriter, loc, static_cast<int32_t>(op.getCoopKind()));
+    Value order = createI32Const(
+        rewriter, loc, static_cast<int32_t>(op.getOrder()));
+
+    StringRef symbol;
+    SmallVector<Value> operands;
+    switch (op.getWaitKind()) {
+    case tle::SignalWaitKind::SIGNAL: {
+      Value target = op.getTarget();
+      if (!target)
+        return op.emitError()
+               << "TLE signal_wait signal kind requires a target";
+      symbol = "flagcxDevWaitSignal";
+      operands = {comm, op.getSlotId(), target, bits, contextId, coopKind,
+                  order};
+      break;
+    }
+    case tle::SignalWaitKind::COUNTER: {
+      Value target = op.getTarget();
+      if (!target)
+        return op.emitError()
+               << "TLE signal_wait counter kind requires a target";
+      symbol = "flagcxDevWaitCounter";
+      operands = {comm, op.getSlotId(), target, bits, contextId, coopKind,
+                  order};
+      break;
+    }
+    case tle::SignalWaitKind::SHADOW:
+      symbol = "flagcxDevWaitSignalMeetShadow";
+      operands = {comm, contextId, op.getSlotId(), bits, coopKind, order};
+      break;
+    default:
+      return op.emitError() << "unsupported TLE signal_wait kind";
+    }
+
+    createFlagcxOp(rewriter, op, symbol, operands, TypeRange{},
+                   /*isPure=*/false);
+    rewriter.eraseOp(op);
+    return success();
+  }
+
   void runOnOperation() override {
     ModuleOp module = getOperation();
     SmallVector<Operation *> ops;
     module.walk([&](Operation *op) {
       if (isa<tle::GetDeviceIdOp, tle::GetWorldRankOp, tle::GetNumPesOp,
-              tle::DistributedBarrierOp>(op))
+              tle::DistributedBarrierOp, tle::SignalOp, tle::SignalWaitOp>(op))
         ops.push_back(op);
     });
 
@@ -209,6 +303,10 @@ struct TleDistributedToHIVMPass
                              getNumPes.getSrc());
       } else if (auto barrier = dyn_cast<tle::DistributedBarrierOp>(op)) {
         res = lowerBarrier(rewriter, barrier);
+      } else if (auto signal = dyn_cast<tle::SignalOp>(op)) {
+        res = lowerSignal(rewriter, signal);
+      } else if (auto signalWait = dyn_cast<tle::SignalWaitOp>(op)) {
+        res = lowerSignalWait(rewriter, signalWait);
       }
       if (failed(res)) {
         hadFailure = true;

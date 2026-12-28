@@ -46,6 +46,21 @@ flagcxDevBarrierArrive(const void *, int32_t, uint32_t, int32_t, int32_t,
 [aicore] void
 flagcxDevBarrierWait(const void *, int32_t, uint32_t, int32_t, int32_t, int32_t,
                      int32_t) __asm__("flagcxDevBarrierWait.vector");
+[aicore] void flagcxDevSignalInc(const void *, int32_t, int32_t, uint32_t,
+                                 int32_t, int32_t,
+                                 int32_t) __asm__("flagcxDevSignalInc.vector");
+[aicore] void flagcxDevSignalAdd(const void *, int32_t, int32_t, uint32_t,
+                                 uint64_t, int32_t, int32_t,
+                                 int32_t) __asm__("flagcxDevSignalAdd.vector");
+[aicore] void
+flagcxDevWaitSignal(const void *, uint32_t, uint64_t, int32_t, int32_t, int32_t,
+                    int32_t) __asm__("flagcxDevWaitSignal.vector");
+[aicore] void
+flagcxDevWaitCounter(const void *, uint32_t, uint64_t, int32_t, int32_t,
+                     int32_t, int32_t) __asm__("flagcxDevWaitCounter.vector");
+[aicore] void flagcxDevWaitSignalMeetShadow(
+    const void *, int32_t, uint32_t, int32_t, int32_t,
+    int32_t) __asm__("flagcxDevWaitSignalMeetShadow.vector");
 }
 
 extern "C" [aicore]
@@ -91,4 +106,50 @@ extern "C" [aicore]
       flagcxDevBarrierWait(reinterpret_cast<const void *>(comm), teamKind,
                            static_cast<uint32_t>(index), contextId, coopKind,
                            order, scope);
+    }
+
+extern "C" [aicore]
+    __attribute__((always_inline)) void _mlir_ciface_flagcxDevSignalInc(
+        int64_t comm, int32_t teamKind, int32_t peer, int32_t slotId,
+        int32_t contextId, int32_t coopKind, int32_t scope) {
+      flagcxDevSignalInc(reinterpret_cast<const void *>(comm), teamKind, peer,
+                         static_cast<uint32_t>(slotId), contextId, coopKind,
+                         scope);
+    }
+
+extern "C" [aicore]
+    __attribute__((always_inline)) void _mlir_ciface_flagcxDevSignalAdd(
+        int64_t comm, int32_t teamKind, int32_t peer, int32_t slotId,
+        int64_t value, int32_t contextId, int32_t coopKind, int32_t scope) {
+      flagcxDevSignalAdd(reinterpret_cast<const void *>(comm), teamKind, peer,
+                         static_cast<uint32_t>(slotId),
+                         static_cast<uint64_t>(value), contextId, coopKind,
+                         scope);
+    }
+
+extern "C" [aicore]
+    __attribute__((always_inline)) void _mlir_ciface_flagcxDevWaitSignal(
+        int64_t comm, int32_t slotId, int64_t target, int32_t bits,
+        int32_t contextId, int32_t coopKind, int32_t order) {
+      flagcxDevWaitSignal(
+          reinterpret_cast<const void *>(comm), static_cast<uint32_t>(slotId),
+          static_cast<uint64_t>(target), bits, contextId, coopKind, order);
+    }
+
+extern "C" [aicore]
+    __attribute__((always_inline)) void _mlir_ciface_flagcxDevWaitCounter(
+        int64_t comm, int32_t slotId, int64_t target, int32_t bits,
+        int32_t contextId, int32_t coopKind, int32_t order) {
+      flagcxDevWaitCounter(
+          reinterpret_cast<const void *>(comm), static_cast<uint32_t>(slotId),
+          static_cast<uint64_t>(target), bits, contextId, coopKind, order);
+    }
+
+extern "C" [aicore]
+    __attribute__((always_inline)) void _mlir_ciface_flagcxDevWaitSignalMeetShadow(
+        int64_t comm, int32_t contextId, int32_t slotId, int32_t bits,
+        int32_t coopKind, int32_t order) {
+      flagcxDevWaitSignalMeetShadow(reinterpret_cast<const void *>(comm),
+                                    contextId, static_cast<uint32_t>(slotId),
+                                    bits, coopKind, order);
     }

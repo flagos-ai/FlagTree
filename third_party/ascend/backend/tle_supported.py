@@ -9,6 +9,8 @@ TLE_SUPPORTED_PRIMITIVES = [
     "shard_id",
     "distributed_barrier",
     "remote",
+    "signal",
+    "signal_wait",
     "cumsum",
     "pipe",
     "pipe.reader",
