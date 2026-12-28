@@ -26,9 +26,7 @@ def _require_musa(device):
         pytest.skip("requires --device musa")
     if not hasattr(torch, "musa") or not torch.musa.is_available():
         pytest.skip("MUSA GPU not available")
-    triton.set_allocator(
-        lambda size, align, stream: torch.empty(size, device="musa", dtype=torch.int8)
-    )
+    triton.set_allocator(lambda size, align, stream: torch.empty(size, device="musa", dtype=torch.int8))
 
 
 def _extract_for_body(ttgir: str) -> str:
@@ -69,9 +67,9 @@ def test_musa_pipeline_enhance_options_defaults_and_validation():
         from triton.backends.mthreads.compiler import MUSAOptions
 
         for bool_opt in (
-            "pipeline_hoist_copy",
-            "pipeline_index_prefetch",
-            "pipeline_wgmma_carry",
+                "pipeline_hoist_copy",
+                "pipeline_index_prefetch",
+                "pipeline_wgmma_carry",
         ):
             for bad in (1, 0, "true"):
                 with pytest.raises(ValueError, match=bool_opt):
@@ -213,12 +211,8 @@ def _block_scale_tme_kernel(
     pid = tl.program_id(0)
     num_n = tl.cdiv(N, BN)
     pm, pn = pid // num_n, pid % num_n
-    a_desc = tl.make_tensor_descriptor(
-        a_ptr, shape=[M, K], strides=[stride_am, stride_ak], block_shape=[BM, BK]
-    )
-    b_desc = tl.make_tensor_descriptor(
-        b_ptr, shape=[K, N], strides=[stride_bk, stride_bn], block_shape=[BK, BN]
-    )
+    a_desc = tl.make_tensor_descriptor(a_ptr, shape=[M, K], strides=[stride_am, stride_ak], block_shape=[BM, BK])
+    b_desc = tl.make_tensor_descriptor(b_ptr, shape=[K, N], strides=[stride_bk, stride_bn], block_shape=[BK, BN])
     rm = pm * BM + tl.arange(0, BM)
     rn = pn * BN + tl.arange(0, BN)
     acc = tl.zeros((BM, BN), dtype=tl.float32)
@@ -255,8 +249,8 @@ def _sparse_attn_kernel(
     rm = tl.arange(0, BM)
     rd = tl.arange(0, D)
     q = tl.load(q_ptr + rm[:, None] * stride_qm + rd[None, :] * stride_qd)
-    m_i = tl.full((BM,), -1e9, dtype=tl.float32)
-    l_i = tl.zeros((BM,), dtype=tl.float32)
+    m_i = tl.full((BM, ), -1e9, dtype=tl.float32)
+    l_i = tl.zeros((BM, ), dtype=tl.float32)
     acc = tl.zeros((BM, D), dtype=tl.float32)
     for start in range(0, N_TOPK, BN):
         rn = start + tl.arange(0, BN)
@@ -285,7 +279,7 @@ def _store_between_loads_kernel(
     BLOCK: tl.constexpr,
 ):
     offs = tl.arange(0, BLOCK)
-    acc = tl.zeros((BLOCK,), dtype=tl.float32)
+    acc = tl.zeros((BLOCK, ), dtype=tl.float32)
     for i in range(0, N_ITERS):
         v1 = tl.load(buf_ptr + offs)
         tl.store(buf_ptr + offs, v1 + 1.0)
@@ -314,29 +308,44 @@ def test_pipeline_hoist_copy_g2s_and_tme(device, use_tme):
     a_cpu, b_cpu = a.cpu().double(), b.cpu().double()
     as_cpu, bs_cpu = as_t.cpu().double(), bs_t.cpu().double()
     for ki in range(K // BK):
-        p = a_cpu[:, ki * BK : (ki + 1) * BK] @ b_cpu[ki * BK : (ki + 1) * BK, :]
+        p = a_cpu[:, ki * BK:(ki + 1) * BK] @ b_cpu[ki * BK:(ki + 1) * BK, :]
         for pn in range(N // BN):
-            ref[:, pn * BN : (pn + 1) * BN] += (
-                p[:, pn * BN : (pn + 1) * BN] * as_cpu[:, ki : ki + 1] * bs_cpu[ki, pn]
-            )
+            ref[:, pn * BN:(pn + 1) * BN] += (p[:, pn * BN:(pn + 1) * BN] * as_cpu[:, ki:ki + 1] * bs_cpu[ki, pn])
     ref = ref.float()
 
     kern = _block_scale_tme_kernel if use_tme else _block_scale_g2s_kernel
-    copy_op = (
-        "async_tme_copy_global_to_local" if use_tme else "async_copy_global_to_local"
-    )
-    grid = ((M // BM) * (N // BN),)
+    copy_op = ("async_tme_copy_global_to_local" if use_tme else "async_copy_global_to_local")
+    grid = ((M // BM) * (N // BN), )
 
     def _run(enh, kw):
         with triton.knobs.musa.scope():
             triton.knobs.musa.pipeline_enhance = enh
             c = torch.empty((M, N), device="musa", dtype=torch.bfloat16)
             comp = kern[grid](
-                a, b, as_t, bs_t, c, M, N, K,
-                a.stride(0), a.stride(1), b.stride(0), b.stride(1),
-                as_t.stride(0), as_t.stride(1), bs_t.stride(0), bs_t.stride(1),
-                c.stride(0), c.stride(1),
-                BM=BM, BN=BN, BK=BK, num_warps=4, num_stages=3, **kw,
+                a,
+                b,
+                as_t,
+                bs_t,
+                c,
+                M,
+                N,
+                K,
+                a.stride(0),
+                a.stride(1),
+                b.stride(0),
+                b.stride(1),
+                as_t.stride(0),
+                as_t.stride(1),
+                bs_t.stride(0),
+                bs_t.stride(1),
+                c.stride(0),
+                c.stride(1),
+                BM=BM,
+                BN=BN,
+                BK=BK,
+                num_warps=4,
+                num_stages=3,
+                **kw,
             )
             torch.musa.synchronize()
             return c, comp
@@ -388,23 +397,33 @@ def test_pipeline_wgmma_carry_control_and_metadata(device):
         with triton.knobs.musa.scope():
             triton.knobs.musa.pipeline_enhance = enh
             c = torch.empty((M, N), device="musa", dtype=torch.bfloat16)
-            comp = _plain_sqmma_gemm[(4,)](
-                a, b, c, M, N, K,
-                a.stride(0), a.stride(1), b.stride(0), b.stride(1),
-                c.stride(0), c.stride(1),
-                BM=128, BN=128, BK=32, num_warps=4, num_stages=3, **kw,
+            comp = _plain_sqmma_gemm[(4, )](
+                a,
+                b,
+                c,
+                M,
+                N,
+                K,
+                a.stride(0),
+                a.stride(1),
+                b.stride(0),
+                b.stride(1),
+                c.stride(0),
+                c.stride(1),
+                BM=128,
+                BN=128,
+                BK=32,
+                num_warps=4,
+                num_stages=3,
+                **kw,
             )
             torch.musa.synchronize()
             return c, comp
 
     c_off, comp_off = _run(False, {})
     c_carry_on, comp_carry_on = _run(True, {"pipeline_wgmma_carry": True})
-    c_carry_off_nh, comp_carry_off_nh = _run(
-        True, {"pipeline_wgmma_carry": False, "pipeline_hoist_copy": False}
-    )
-    c_carry_off_h, comp_carry_off_h = _run(
-        True, {"pipeline_wgmma_carry": False, "pipeline_hoist_copy": True}
-    )
+    c_carry_off_nh, comp_carry_off_nh = _run(True, {"pipeline_wgmma_carry": False, "pipeline_hoist_copy": False})
+    c_carry_off_h, comp_carry_off_h = _run(True, {"pipeline_wgmma_carry": False, "pipeline_hoist_copy": True})
 
     for c in (c_off, c_carry_on, c_carry_off_nh, c_carry_off_h):
         assert torch.allclose(c.cpu().float(), ref, atol=5e-2, rtol=2e-2)
@@ -438,7 +457,7 @@ def test_pipeline_index_prefetch_and_merge_loads(device):
     q = torch.randn((BM, D), device="musa", dtype=torch.bfloat16) * 0.3
     k = torch.randn((N_KV, D), device="musa", dtype=torch.bfloat16) * 0.3
     v = torch.randn((N_KV, D), device="musa", dtype=torch.bfloat16) * 0.3
-    idx = torch.randint(0, N_KV, (N_TOPK,), device="musa", dtype=torch.int32)
+    idx = torch.randint(0, N_KV, (N_TOPK, ), device="musa", dtype=torch.int32)
     idx[::17] = -1
 
     tok_safe = idx.cpu().clamp(min=0).long()
@@ -450,11 +469,27 @@ def test_pipeline_index_prefetch_and_merge_loads(device):
         with triton.knobs.musa.scope():
             triton.knobs.musa.pipeline_enhance = enh
             o = torch.empty((BM, D), device="musa", dtype=torch.bfloat16)
-            comp = _sparse_attn_kernel[(1,)](
-                q, k, v, idx, o,
-                q.stride(0), q.stride(1), k.stride(0), k.stride(1),
-                v.stride(0), v.stride(1), o.stride(0), o.stride(1),
-                N_TOPK, BM=BM, BN=BN, D=D, num_warps=4, num_stages=3, **kw,
+            comp = _sparse_attn_kernel[(1, )](
+                q,
+                k,
+                v,
+                idx,
+                o,
+                q.stride(0),
+                q.stride(1),
+                k.stride(0),
+                k.stride(1),
+                v.stride(0),
+                v.stride(1),
+                o.stride(0),
+                o.stride(1),
+                N_TOPK,
+                BM=BM,
+                BN=BN,
+                D=D,
+                num_warps=4,
+                num_stages=3,
+                **kw,
             )
             torch.musa.synchronize()
             return o, comp
@@ -521,18 +556,22 @@ def test_pipeline_merge_loads_respects_intervening_store(device):
     N_ITERS = 5
     for merge_mode in ("off", "all", "any"):
         buf = torch.arange(BLOCK, device="musa", dtype=torch.float32)
-        out = torch.empty((BLOCK,), device="musa", dtype=torch.float32)
-        _store_between_loads_kernel[(1,)](
-            buf, out, N_ITERS, BLOCK=BLOCK, num_warps=4, num_stages=3,
+        out = torch.empty((BLOCK, ), device="musa", dtype=torch.float32)
+        _store_between_loads_kernel[(1, )](
+            buf,
+            out,
+            N_ITERS,
+            BLOCK=BLOCK,
+            num_warps=4,
+            num_stages=3,
             pipeline_merge_loads=merge_mode,
         )
         torch.musa.synchronize()
         # Each iteration reads v1 = x + i, writes x + i + 1, reads v2 = x + i + 1.
         # Sum over i=0..4 of (2x + 2i + 1) = 10x + 25.
         expected = torch.arange(BLOCK, dtype=torch.float32) * 10.0 + 25.0
-        assert torch.allclose(out.cpu(), expected, atol=1e-4), (
-            f"store between loads was mis-merged under mode={merge_mode}"
-        )
+        assert torch.allclose(out.cpu(), expected,
+                              atol=1e-4), (f"store between loads was mis-merged under mode={merge_mode}")
 
 
 def test_pipeline_enhance_rollback_and_live_scope_invalidation(device):
@@ -549,12 +588,31 @@ def test_pipeline_enhance_rollback_and_live_scope_invalidation(device):
     def _compile(enh, kw):
         with triton.knobs.musa.scope():
             triton.knobs.musa.pipeline_enhance = enh
-            return _block_scale_g2s_kernel[(4,)](
-                a, b, as_t, bs_t, c, M, N, K,
-                a.stride(0), a.stride(1), b.stride(0), b.stride(1),
-                as_t.stride(0), as_t.stride(1), bs_t.stride(0), bs_t.stride(1),
-                c.stride(0), c.stride(1),
-                BM=BM, BN=BN, BK=BK, num_warps=4, num_stages=3, **kw,
+            return _block_scale_g2s_kernel[(4, )](
+                a,
+                b,
+                as_t,
+                bs_t,
+                c,
+                M,
+                N,
+                K,
+                a.stride(0),
+                a.stride(1),
+                b.stride(0),
+                b.stride(1),
+                as_t.stride(0),
+                as_t.stride(1),
+                bs_t.stride(0),
+                bs_t.stride(1),
+                c.stride(0),
+                c.stride(1),
+                BM=BM,
+                BN=BN,
+                BK=BK,
+                num_warps=4,
+                num_stages=3,
+                **kw,
             )
 
     # Live scope toggle must recompile (not hit stale in-memory JIT cache).
@@ -590,20 +648,12 @@ def test_mubin_private_memory_bytes_parser():
 
     payload = (
         bytes([0x81])  # fixmap(1)
-        + _mp_str("mtgpu.kernels")
-        + bytes([0x91])  # fixarray(1)
+        + _mp_str("mtgpu.kernels") + bytes([0x91])  # fixarray(1)
         + bytes([0x81])  # fixmap(1)
-        + _mp_str(".private_memory_size")
-        + bytes([0xCD]) + struct.pack(">H", 384)
-    )
+        + _mp_str(".private_memory_size") + bytes([0xCD]) + struct.pack(">H", 384))
     name = b"MTGPU\x00"
-    note_bytes = (
-        struct.pack("<III", len(name), len(payload), 0x40)
-        + name
-        + b"\x00" * ((4 - len(name) % 4) % 4)
-        + payload
-        + b"\x00" * ((4 - len(payload) % 4) % 4)
-    )
+    note_bytes = (struct.pack("<III", len(name), len(payload), 0x40) + name + b"\x00" * ((4 - len(name) % 4) % 4) +
+                  payload + b"\x00" * ((4 - len(payload) % 4) % 4))
     shstrtab = b"\x00.shstrtab\x00.note\x00"
     ehdr_size = 64
     shstr_off = ehdr_size
@@ -662,11 +712,24 @@ def test_carry_guard_reverts_on_spills_and_ra_failure(device, monkeypatch):
             triton.knobs.cache.dir = cdir
             triton.knobs.musa.pipeline_enhance = True
             c = torch.empty((M, N), device="musa", dtype=torch.bfloat16)
-            comp = _plain_sqmma_gemm[(4,)](
-                a, b, c, M, N, K,
-                a.stride(0), a.stride(1), b.stride(0), b.stride(1),
-                c.stride(0), c.stride(1),
-                BM=128, BN=128, BK=32, num_warps=4, num_stages=3,
+            comp = _plain_sqmma_gemm[(4, )](
+                a,
+                b,
+                c,
+                M,
+                N,
+                K,
+                a.stride(0),
+                a.stride(1),
+                b.stride(0),
+                b.stride(1),
+                c.stride(0),
+                c.stride(1),
+                BM=128,
+                BN=128,
+                BK=32,
+                num_warps=4,
+                num_stages=3,
                 pipeline_wgmma_carry=True,
             )
             torch.musa.synchronize()
@@ -694,11 +757,24 @@ def test_carry_guard_reverts_on_spills_and_ra_failure(device, monkeypatch):
             triton.knobs.cache.dir = cdir
             triton.knobs.musa.pipeline_enhance = True
             c2 = torch.empty((M, N), device="musa", dtype=torch.bfloat16)
-            comp2 = _plain_sqmma_gemm[(4,)](
-                a, b, c2, M, N, K,
-                a.stride(0), a.stride(1), b.stride(0), b.stride(1),
-                c2.stride(0), c2.stride(1),
-                BM=128, BN=128, BK=32, num_warps=4, num_stages=3,
+            comp2 = _plain_sqmma_gemm[(4, )](
+                a,
+                b,
+                c2,
+                M,
+                N,
+                K,
+                a.stride(0),
+                a.stride(1),
+                b.stride(0),
+                b.stride(1),
+                c2.stride(0),
+                c2.stride(1),
+                BM=128,
+                BN=128,
+                BK=32,
+                num_warps=4,
+                num_stages=3,
                 pipeline_wgmma_carry=True,
             )
             torch.musa.synchronize()

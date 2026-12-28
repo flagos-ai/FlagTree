@@ -69,8 +69,8 @@ void init_triton_passes_ttgpuir(py::module &&m) {
   m.def(
       "add_assign_latencies",
       [](mlir::PassManager &pm, int numStages, bool prefetchIndexLoads) {
-        pm.addPass(createTritonGPUAssignLatencies(
-            {numStages, prefetchIndexLoads}));
+        pm.addPass(
+            createTritonGPUAssignLatencies({numStages, prefetchIndexLoads}));
       },
       py::arg("pm"), py::arg("num_stages"),
       py::arg("prefetch_index_loads") = true);

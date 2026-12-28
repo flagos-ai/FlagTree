@@ -656,24 +656,24 @@ void hoistAsyncCopiesBeforeSqmmaWaitInLoop(scf::ForOp loop) {
     SmallVector<SmemRef, 4> stayedCopyDsts;
     SmallVector<SmemRef, 4> stayedSmemReads;
 
-    auto operandsReadyWith = [&](Operation *op,
-                                 const llvm::SmallDenseSet<Operation *, 32> &ready) {
-      for (Value operand : op->getOperands()) {
-        Operation *def = operand.getDefiningOp();
-        if (!def)
-          continue;
-        Operation *inBody = body->findAncestorOpInBlock(*def);
-        if (!inBody)
-          continue;
-        if (inBody == wait.getOperation())
-          return false;
-        if (inBody->isBeforeInBlock(wait))
-          continue;
-        if (!ready.count(inBody))
-          return false;
-      }
-      return true;
-    };
+    auto operandsReadyWith =
+        [&](Operation *op, const llvm::SmallDenseSet<Operation *, 32> &ready) {
+          for (Value operand : op->getOperands()) {
+            Operation *def = operand.getDefiningOp();
+            if (!def)
+              continue;
+            Operation *inBody = body->findAncestorOpInBlock(*def);
+            if (!inBody)
+              continue;
+            if (inBody == wait.getOperation())
+              return false;
+            if (inBody->isBeforeInBlock(wait))
+              continue;
+            if (!ready.count(inBody))
+              return false;
+          }
+          return true;
+        };
 
     for (Operation *op = wait->getNextNode();
          op && !op->hasTrait<OpTrait::IsTerminator>(); op = op->getNextNode()) {
@@ -691,7 +691,8 @@ void hoistAsyncCopiesBeforeSqmmaWaitInLoop(scf::ForOp loop) {
         SmallVector<SmemRef, 4> trialStayedReads = stayedSmemReads;
         SmallVector<SmemRef, 4> trialStayedDsts = stayedCopyDsts;
         Operation *groupEnd = nullptr;
-        bool groupValid = !unknownInFlight && operandsReadyWith(addTrans, trialReady);
+        bool groupValid =
+            !unknownInFlight && operandsReadyWith(addTrans, trialReady);
         if (groupValid) {
           trialOps.push_back(addTrans);
           trialReady.insert(addTrans);

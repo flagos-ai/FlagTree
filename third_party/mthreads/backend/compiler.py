@@ -1518,8 +1518,7 @@ class MUSABackend(BaseBackend):
             mthreads.passes.ttgpuir.add_tle_finalize_explicit_layouts(pm)
         pm.run(mod, "make_ttgir")
         metadata["pipeline_wgmma_carry_applied"] = bool(
-            mod.get_operation().get_bool_attr("flagtree.pipeline_wgmma_carry")
-        )
+            mod.get_operation().get_bool_attr("flagtree.pipeline_wgmma_carry"))
         metadata["uses_sqmma"] = _module_uses_sqmma(mod)
         metadata["tle_remote_buffer_bindings"] = mod.get_operation().get_str_attr("tle.remote_buffer_bindings") or ""
         # launch_cooperative_grid may be toggled during frontend mesh/barrier
@@ -1775,16 +1774,10 @@ class MUSABackend(BaseBackend):
         `pipeline_wgmma_carry=False` and replace the lowering via
         `ReplaceLowering` if the retry recovers from RA failure or spills less.
         """
-        can_retry = (
-            bool(knobs.musa.pipeline_enhance)
-            and bool(metadata.get("pipeline_wgmma_carry_applied"))
-            and "ttir" in source_ir
-            and not metadata.get("ir_override")
-            and not knobs.compilation.override
-            and not knobs.compilation.use_ir_loc
-            and not knobs.musa.replace_llir
-            and not knobs.musa.replace_mubin
-        )
+        can_retry = (bool(knobs.musa.pipeline_enhance) and bool(metadata.get("pipeline_wgmma_carry_applied"))
+                     and "ttir" in source_ir and not metadata.get("ir_override") and not knobs.compilation.override
+                     and not knobs.compilation.use_ir_loc and not knobs.musa.replace_llir
+                     and not knobs.musa.replace_mubin)
 
         def _probe_without_carry():
             probe_options = dataclass_replace(options, pipeline_wgmma_carry=False)
@@ -1879,9 +1872,8 @@ class MUSABackend(BaseBackend):
                 return make_ttgir(src, metadata)
 
             stages["ttgir"] = make_ttgir_keeping_ttir
-        stages["mubin"] = lambda src, metadata: self._make_mubin_with_carry_guard(
-            src, metadata, options, arch, capability, source_ir
-        )
+        stages["mubin"] = lambda src, metadata: self._make_mubin_with_carry_guard(src, metadata, options, arch,
+                                                                                  capability, source_ir)
         # end flagtree pipeline enhance
         if knobs.runtime.add_stages_inspection_hook is not None:
             knobs.runtime.add_stages_inspection_hook(self, stages, options, language, arch)

@@ -574,7 +574,8 @@ synthesizeMusaSqmmaSchedule(scf::ForOp forOp, int defaultNumStages) {
   if (!prefetchIndexLoads) {
     // Keep indirect index loads synchronous so data loads receive the full
     // numStages - 1 prefetch depth.
-    for (auto iter = loadOpToIndLevel.begin(); iter != loadOpToIndLevel.end();) {
+    for (auto iter = loadOpToIndLevel.begin();
+         iter != loadOpToIndLevel.end();) {
       if (iter->second.first > 0)
         iter = loadOpToIndLevel.erase(iter);
       else
@@ -602,7 +603,8 @@ synthesizeMusaSqmmaSchedule(scf::ForOp forOp, int defaultNumStages) {
           auto bestInfo = loadOpToIndLevel[kept.getOperation()];
           for (tt::LoadOp load : group) {
             auto it = loadOpToIndLevel.find(load.getOperation());
-            if (it != loadOpToIndLevel.end() && it->second.first > bestInfo.first)
+            if (it != loadOpToIndLevel.end() &&
+                it->second.first > bestInfo.first)
               bestInfo = it->second;
           }
           for (tt::LoadOp load : group) {

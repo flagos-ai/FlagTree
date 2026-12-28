@@ -236,8 +236,7 @@ static bool moveWithPureSliceBefore(Operation *op, Operation *before) {
 }
 
 static bool sameLoadModuloLayout(tt::LoadOp a, tt::LoadOp b,
-                                 LayoutEquivalence &eq,
-                                 StringRef ignoredAttr) {
+                                 LayoutEquivalence &eq, StringRef ignoredAttr) {
   if (a.getNumOperands() != b.getNumOperands())
     return false;
   if (!sameTypeModuloEncoding(a.getType(), b.getType()))
@@ -251,11 +250,11 @@ static bool sameLoadModuloLayout(tt::LoadOp a, tt::LoadOp b,
   return true;
 }
 
-static bool mergeGroup(
-    ArrayRef<tt::LoadOp> group, bool mergeAny,
-    llvm::function_ref<bool(tt::LoadOp)> isPipelined,
-    llvm::function_ref<bool(tt::LoadOp)> shouldSkip,
-    llvm::function_ref<void(tt::LoadOp, ArrayRef<tt::LoadOp>)> onMerge) {
+static bool
+mergeGroup(ArrayRef<tt::LoadOp> group, bool mergeAny,
+           llvm::function_ref<bool(tt::LoadOp)> isPipelined,
+           llvm::function_ref<bool(tt::LoadOp)> shouldSkip,
+           llvm::function_ref<void(tt::LoadOp, ArrayRef<tt::LoadOp>)> onMerge) {
   unsigned numPipelined = llvm::count_if(group, isPipelined);
   if (numPipelined == 0 || (!mergeAny && numPipelined != group.size())) {
     LDBG("skip group of " << group.size() << " loads: " << numPipelined
