@@ -61,6 +61,12 @@ flagcxDevWaitCounter(const void *, uint32_t, uint64_t, int32_t, int32_t,
 [aicore] void flagcxDevWaitSignalMeetShadow(
     const void *, int32_t, uint32_t, int32_t, int32_t,
     int32_t) __asm__("flagcxDevWaitSignalMeetShadow.vector");
+[aicore] void flagcxDevPut(const void *, const void *, int64_t, const void *,
+                           int64_t, int64_t, int32_t, int32_t, int32_t, int32_t,
+                           int32_t, int32_t) __asm__("flagcxDevPut.vector");
+[aicore] void flagcxDevGet(const void *, const void *, int64_t, const void *,
+                           int64_t, int64_t, int32_t, int32_t, int32_t, int32_t,
+                           int32_t, int32_t) __asm__("flagcxDevGet.vector");
 }
 
 extern "C" [aicore]
@@ -152,4 +158,26 @@ extern "C" [aicore]
       flagcxDevWaitSignalMeetShadow(reinterpret_cast<const void *>(comm),
                                     contextId, static_cast<uint32_t>(slotId),
                                     bits, coopKind, order);
+    }
+
+extern "C" [aicore]
+    __attribute__((always_inline)) void _mlir_ciface_flagcxDevPut(
+        int64_t comm, int64_t dstMem, int64_t dstOffset, int64_t srcMem,
+        int64_t srcOffset, int64_t bytes, int32_t teamKind, int32_t peer,
+        int32_t contextId, int32_t coopKind, int32_t scope, int32_t order) {
+      flagcxDevPut(reinterpret_cast<const void *>(comm),
+                   reinterpret_cast<const void *>(dstMem), dstOffset,
+                   reinterpret_cast<const void *>(srcMem), srcOffset, bytes,
+                   teamKind, peer, contextId, coopKind, scope, order);
+    }
+
+extern "C" [aicore]
+    __attribute__((always_inline)) void _mlir_ciface_flagcxDevGet(
+        int64_t comm, int64_t srcMem, int64_t srcOffset, int64_t dstMem,
+        int64_t dstOffset, int64_t bytes, int32_t teamKind, int32_t peer,
+        int32_t contextId, int32_t coopKind, int32_t scope, int32_t order) {
+      flagcxDevGet(reinterpret_cast<const void *>(comm),
+                   reinterpret_cast<const void *>(srcMem), srcOffset,
+                   reinterpret_cast<const void *>(dstMem), dstOffset, bytes,
+                   teamKind, peer, contextId, coopKind, scope, order);
     }

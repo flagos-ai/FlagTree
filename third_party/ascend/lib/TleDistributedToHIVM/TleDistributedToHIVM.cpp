@@ -187,19 +187,20 @@ struct TleDistributedToHIVMPass
   LogicalResult lowerSignal(IRRewriter &rewriter, tle::SignalOp op) {
     Value comm = op.getComm();
     if (!comm)
-      return op.emitError()
-             << "TLE signal requires a communicator handle "
-                "(pass a DistributedRtContext as device_dptr)";
+      return op.emitError() << "TLE signal requires a communicator handle "
+                               "(pass a DistributedRtContext as device_dptr)";
     int32_t teamKind = static_cast<int32_t>(op.getTeamKind());
     int32_t coopKind = static_cast<int32_t>(op.getCoopKind());
     int32_t contextId = static_cast<int32_t>(op.getContextId());
     int32_t scope = static_cast<int32_t>(op.getScope());
     Location loc = op.getLoc();
-    SmallVector<Value> operands{
-        comm,         createI32Const(rewriter, loc, teamKind), op.getPeer(),
-        op.getSlotId(), createI32Const(rewriter, loc, contextId),
-        createI32Const(rewriter, loc, coopKind),
-        createI32Const(rewriter, loc, scope)};
+    SmallVector<Value> operands{comm,
+                                createI32Const(rewriter, loc, teamKind),
+                                op.getPeer(),
+                                op.getSlotId(),
+                                createI32Const(rewriter, loc, contextId),
+                                createI32Const(rewriter, loc, coopKind),
+                                createI32Const(rewriter, loc, scope)};
 
     StringRef symbol;
     switch (op.getSignalOp()) {
@@ -224,22 +225,20 @@ struct TleDistributedToHIVMPass
     return success();
   }
 
-  LogicalResult lowerSignalWait(IRRewriter &rewriter,
-                                tle::SignalWaitOp op) {
+  LogicalResult lowerSignalWait(IRRewriter &rewriter, tle::SignalWaitOp op) {
     Value comm = op.getComm();
     if (!comm)
-      return op.emitError()
-             << "TLE signal_wait requires a communicator handle "
-                "(pass a DistributedRtContext as device_dptr)";
+      return op.emitError() << "TLE signal_wait requires a communicator handle "
+                               "(pass a DistributedRtContext as device_dptr)";
     Location loc = op.getLoc();
     // FlagCX's Ascend aclshmem transport uses 32-bit completion words.
     Value bits = createI32Const(rewriter, loc, 32);
-    Value contextId = createI32Const(
-        rewriter, loc, static_cast<int32_t>(op.getContextId()));
-    Value coopKind = createI32Const(
-        rewriter, loc, static_cast<int32_t>(op.getCoopKind()));
-    Value order = createI32Const(
-        rewriter, loc, static_cast<int32_t>(op.getOrder()));
+    Value contextId =
+        createI32Const(rewriter, loc, static_cast<int32_t>(op.getContextId()));
+    Value coopKind =
+        createI32Const(rewriter, loc, static_cast<int32_t>(op.getCoopKind()));
+    Value order =
+        createI32Const(rewriter, loc, static_cast<int32_t>(op.getOrder()));
 
     StringRef symbol;
     SmallVector<Value> operands;
@@ -250,8 +249,8 @@ struct TleDistributedToHIVMPass
         return op.emitError()
                << "TLE signal_wait signal kind requires a target";
       symbol = "flagcxDevWaitSignal";
-      operands = {comm, op.getSlotId(), target, bits, contextId, coopKind,
-                  order};
+      operands = {comm,      op.getSlotId(), target, bits,
+                  contextId, coopKind,       order};
       break;
     }
     case tle::SignalWaitKind::COUNTER: {
@@ -260,8 +259,8 @@ struct TleDistributedToHIVMPass
         return op.emitError()
                << "TLE signal_wait counter kind requires a target";
       symbol = "flagcxDevWaitCounter";
-      operands = {comm, op.getSlotId(), target, bits, contextId, coopKind,
-                  order};
+      operands = {comm,      op.getSlotId(), target, bits,
+                  contextId, coopKind,       order};
       break;
     }
     case tle::SignalWaitKind::SHADOW:
@@ -278,12 +277,78 @@ struct TleDistributedToHIVMPass
     return success();
   }
 
+  template <typename OpTy>
+  LogicalResult lowerRemoteTransfer(IRRewriter &rewriter, OpTy op,
+                                    StringRef symbol, bool isPut) {
+    Value comm = op.getComm();
+    if (!comm)
+      return op.emitError()
+             << "TLE remote transfer requires a communicator handle "
+                "(pass a DistributedRtContext as device_dptr)";
+    Location loc = op.getLoc();
+    Value rawNelems = op.getNelems();
+    IntegerAttr constNelems;
+    if (!matchPattern(rawNelems, m_Constant(&constNelems))) {
+      Value zero = rewriter.create<arith::ConstantIntOp>(loc, 0, 64);
+      Value positive = rewriter.create<arith::CmpIOp>(
+          loc, arith::CmpIPredicate::sgt, rawNelems, zero);
+      rewriter.create<triton::AssertOp>(
+          loc, positive,
+          rewriter.getStringAttr(
+              "remote transfer requires nelems > 0; use an unmasked scalar "
+              "transfer, or with offsets = tl.arange(0, N), require 1 <= "
+              "valid_n <= N"));
+    }
+
+    Value srcOffset = op.getSrcOffset();
+    Value dstOffset = op.getDstOffset();
+    Value byteCount = rawNelems;
+    int64_t elemBytes = static_cast<int64_t>(op.getElemBytes());
+    if (elemBytes != 1) {
+      Value elemBytesValue =
+          rewriter.create<arith::ConstantIntOp>(loc, elemBytes, 64);
+      srcOffset =
+          rewriter.create<arith::MulIOp>(loc, srcOffset, elemBytesValue);
+      dstOffset =
+          rewriter.create<arith::MulIOp>(loc, dstOffset, elemBytesValue);
+      byteCount =
+          rewriter.create<arith::MulIOp>(loc, byteCount, elemBytesValue);
+    }
+
+    Value teamKind =
+        createI32Const(rewriter, loc, static_cast<int32_t>(op.getTeamKind()));
+    Value contextId =
+        createI32Const(rewriter, loc, static_cast<int32_t>(op.getContextId()));
+    Value coopKind =
+        createI32Const(rewriter, loc, static_cast<int32_t>(op.getCoopKind()));
+    Value scope = createI32Const(rewriter, loc,
+                                 static_cast<int32_t>(tle::SyncScope::SYSTEM));
+    Value order =
+        createI32Const(rewriter, loc, static_cast<int32_t>(op.getOrder()));
+
+    SmallVector<Value> operands;
+    if (isPut) {
+      operands = {comm,      op.getDstMem(), dstOffset, op.getSrc(),
+                  srcOffset, byteCount,      teamKind,  op.getPeer(),
+                  contextId, coopKind,       scope,     order};
+    } else {
+      operands = {comm,      op.getSrc(), srcOffset, op.getDstMem(),
+                  dstOffset, byteCount,   teamKind,  op.getPeer(),
+                  contextId, coopKind,    scope,     order};
+    }
+    createFlagcxOp(rewriter, op, symbol, operands, TypeRange{},
+                   /*isPure=*/false);
+    rewriter.eraseOp(op);
+    return success();
+  }
+
   void runOnOperation() override {
     ModuleOp module = getOperation();
     SmallVector<Operation *> ops;
     module.walk([&](Operation *op) {
       if (isa<tle::GetDeviceIdOp, tle::GetWorldRankOp, tle::GetNumPesOp,
-              tle::DistributedBarrierOp, tle::SignalOp, tle::SignalWaitOp>(op))
+              tle::DistributedBarrierOp, tle::SignalOp, tle::SignalWaitOp,
+              tle::RemotePutOp, tle::RemoteGetOp>(op))
         ops.push_back(op);
     });
 
@@ -307,11 +372,27 @@ struct TleDistributedToHIVMPass
         res = lowerSignal(rewriter, signal);
       } else if (auto signalWait = dyn_cast<tle::SignalWaitOp>(op)) {
         res = lowerSignalWait(rewriter, signalWait);
+      } else if (auto remotePut = dyn_cast<tle::RemotePutOp>(op)) {
+        res = lowerRemoteTransfer(rewriter, remotePut, "flagcxDevPut",
+                                  /*isPut=*/true);
+      } else if (auto remoteGet = dyn_cast<tle::RemoteGetOp>(op)) {
+        res = lowerRemoteTransfer(rewriter, remoteGet, "flagcxDevGet",
+                                  /*isPut=*/false);
       }
       if (failed(res)) {
         hadFailure = true;
         break;
       }
+    }
+    if (!hadFailure) {
+      module.walk([&](tle::RemotePointersOp remote) -> WalkResult {
+        remote.emitOpError()
+            << "direct remote pointer access is not supported on Ascend; "
+               "use tle.remote(..., mode=\"copy\") with a registered "
+               "DistributedRtContext";
+        hadFailure = true;
+        return WalkResult::interrupt();
+      });
     }
     if (hadFailure)
       signalPassFailure();
