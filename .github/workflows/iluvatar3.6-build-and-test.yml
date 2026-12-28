@@ -111,6 +111,7 @@ jobs:
           pytest third_party/iluvatar/python/test/unit/operators/test_flash_attention_forward.py
           pytest third_party/iluvatar/python/test/unit/operators/test_inductor.py
           pytest third_party/iluvatar/python/test/unit/operators/test_matmul.py
+          pytest third_party/iluvatar/python/test/unit/operators/test_triton_gluon_fp8.py
           pytest third_party/iluvatar/python/test/unit/operators/test_sme.py
           pytest third_party/iluvatar/python/test/unit/operators/test_extf_f32_dot_sme.py
 

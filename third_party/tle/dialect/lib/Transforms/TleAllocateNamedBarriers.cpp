@@ -25,6 +25,7 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Pass/Pass.h"
+#include "tle/dialect/include/IR/NamedBarrierIds.h"
 #include "tle/dialect/include/Transforms/Passes.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
@@ -56,14 +57,9 @@ struct TritonTleAllocateNamedBarriers
 #else
 namespace {
 
-constexpr int64_t kFirstVirtualNamedBarrierId = 16;
-constexpr int64_t kNumPhysicalNamedBarriers = 16;
 // Keep virtual TLE allocations in the historical user-visible range. Existing
 // physical id 0 ops are preserved and still block future virtual allocations.
 constexpr int64_t kFirstTleAllocatedPhysicalNamedBarrierId = 1;
-constexpr int64_t kDefaultWarpGroupBarrierIdx = 0;
-constexpr int64_t kSwitchLoopBarrierIdx = 1;
-constexpr int64_t kNumWarpSpecializeReservedBarriers = 2;
 
 static std::optional<int64_t> getConstantI32(Value value) {
   if (auto op = value.getDefiningOp<arith::ConstantIntOp>())

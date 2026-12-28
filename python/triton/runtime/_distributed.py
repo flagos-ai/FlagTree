@@ -97,7 +97,7 @@ class DistributedRtContext:
 
 
 @functools.lru_cache(maxsize=256)
-def _parse_node_buffer_bindings(encoded_bindings):
+def _parse_remote_buffer_bindings(encoded_bindings):
     if not isinstance(encoded_bindings, str):
         raise RuntimeError("the compiled kernel information is invalid or out of date. "
                            "Please clear the Triton/FlagTree kernel cache and recompile. "
@@ -106,6 +106,8 @@ def _parse_node_buffer_bindings(encoded_bindings):
     roles = {"s": "source", "d": "destination"}
     bindings = []
     for encoded in encoded_bindings.split(","):
+        # llvm::interleaveComma separates entries with a comma and a space.
+        encoded = encoded.strip()
         try:
             role_code, ordinal_text, handle_text = encoded.split(":", 2)
             ordinal = int(ordinal_text)
@@ -136,14 +138,14 @@ def _collect_runtime_items(bound_args, specialization):
         (name, value) for (name, value), spec in zip(bound_args.items(), specialization) if spec[0] != "constexpr")
 
 
-def _node_buffer_metadata_error(kernel_name):
+def _remote_buffer_metadata_error(kernel_name):
     return RuntimeError(f"Could not launch kernel {kernel_name!r}: its compiled information is "
                         "invalid or out of date. Please clear the Triton/FlagTree kernel cache "
                         "and recompile. If the problem persists, report it as a compiler/runtime "
                         "issue.")
 
 
-def validate_node_buffer_bindings(
+def validate_remote_buffer_bindings(
     contexts,
     runtime_args,
     encoded_bindings,
@@ -155,28 +157,28 @@ def validate_node_buffer_bindings(
 
     contexts_by_handle = {int(ctx[0]): ctx for ctx in contexts}
     try:
-        parsed_bindings = _parse_node_buffer_bindings(encoded_bindings)
+        parsed_bindings = _parse_remote_buffer_bindings(encoded_bindings)
     except RuntimeError:
-        raise _node_buffer_metadata_error(kernel_name) from None
+        raise _remote_buffer_metadata_error(kernel_name) from None
     for encoded, role, ordinal, handle in parsed_bindings:
         if ordinal >= len(runtime_args):
-            raise _node_buffer_metadata_error(kernel_name)
+            raise _remote_buffer_metadata_error(kernel_name)
 
         ctx = contexts_by_handle.get(handle)
         if ctx is None:
-            raise RuntimeError(f"kernel {kernel_name!r} did not receive the node context "
+            raise RuntimeError(f"kernel {kernel_name!r} did not receive the remote transfer context "
                                f"with mem handle 0x{handle:x}. Pass the same ctx returned by "
                                "ctx = tle.create_dist_tensor(buffer) to this launch")
         registered = ctx.registered_buffer
         if registered is None:
-            raise RuntimeError(f"kernel {kernel_name!r} node context has no registered buffer. "
+            raise RuntimeError(f"kernel {kernel_name!r} remote transfer context has no registered buffer. "
                                "Create it with ctx = tle.create_dist_tensor(buffer) instead of "
                                "constructing DistributedRtContext directly")
 
         value = runtime_args[ordinal]
         data_ptr = getattr(value, "data_ptr", None)
         if not isinstance(value, int) and not callable(data_ptr):
-            raise TypeError(f"kernel {kernel_name!r} node local {role} buffer must be a tensor "
+            raise TypeError(f"kernel {kernel_name!r} local {role} buffer must be a tensor "
                             "with data_ptr() or an integer device pointer. Pass the same buffer "
                             "used in ctx = tle.create_dist_tensor(buffer)")
         actual = value if isinstance(value, int) else data_ptr()
@@ -186,22 +188,25 @@ def validate_node_buffer_bindings(
 
         name = (arg_names[ordinal]
                 if arg_names is not None and ordinal < len(arg_names) else f"runtime ordinal {ordinal}")
-        raise ValueError(f"kernel {kernel_name!r} node local {role} buffer argument "
+        raise ValueError(f"kernel {kernel_name!r} local {role} buffer argument "
                          f"{name!r} does not match its context buffer: expected "
                          f"0x{expected:x}, got 0x{actual:x}. Use ctx = "
                          "tle.create_dist_tensor(buffer) and launch with that same buffer/ctx "
                          "pair; a ctx created for a different buffer cannot be used")
 
 
-def validate_node_launch_bindings(kernel, bound_args, specialization):
-    """Validate node buffer bindings for one kernel launch."""
-    encoded_bindings = getattr(kernel.metadata, "tle_node_buffer_bindings", "")
+def validate_remote_launch_bindings(kernel, bound_args, specialization):
+    """Validate remote buffer bindings for one kernel launch."""
+    encoded_bindings = getattr(kernel.metadata, "tle_remote_buffer_bindings", None)
+    if encoded_bindings is None:
+        # Older compiled kernels used the node-specific metadata key.
+        encoded_bindings = getattr(kernel.metadata, "tle_node_buffer_bindings", "")
     if not encoded_bindings:
         return
 
     contexts = _collect_distributed_contexts(bound_args.values())
     runtime_items = _collect_runtime_items(bound_args, specialization)
-    validate_node_buffer_bindings(
+    validate_remote_buffer_bindings(
         contexts,
         tuple(value for _, value in runtime_items),
         encoded_bindings,

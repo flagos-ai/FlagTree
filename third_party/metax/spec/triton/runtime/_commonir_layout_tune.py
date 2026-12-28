@@ -16,7 +16,7 @@ from triton.runtime.cache import get_cache_manager
 from triton import knobs
 from triton.runtime.driver import driver
 from triton.runtime.jit import JITFunction, KernelInterface, compute_cache_key
-from triton.runtime._distributed import DistributedRtContext, validate_node_launch_bindings
+from triton.runtime._distributed import DistributedRtContext, validate_remote_launch_bindings
 
 _LOGGER = logging.getLogger(__name__)
 _WARMUP = 5
@@ -193,7 +193,7 @@ class LayoutTuner(KernelInterface):
         stream = driver.active.get_current_stream(device)
         kernel = self._select_kernel(bundle, launch_grid, stream, bound_args, kernel_cache=winners, key=key)
         self._finish_compile(kernel, bundle, backend, device, key)
-        validate_node_launch_bindings(kernel, bound_args, specialization)
+        validate_remote_launch_bindings(kernel, bound_args, specialization)
         launch_metadata = kernel.launch_metadata(grid, stream, *bound_args.values())
         ctx = DistributedRtContext()
         dist_params = [ctx.comm_ptr, ctx.mem_ptr] if ctx.is_lite_mode else []
