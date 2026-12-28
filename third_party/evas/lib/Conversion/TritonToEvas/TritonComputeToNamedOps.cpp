@@ -42,6 +42,7 @@
 #include "triton-shared/Dialect/TritonTilingExt/IR/TritonTilingExtDialect.h"
 #include "triton-shared/Utils/Utils.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Support/MathExtras.h"
 #include <optional>
 
@@ -1524,6 +1525,531 @@ void populateTritonComputeToNamedOpsPatterns(RewritePatternSet &patterns) {
           patterns.getContext(), PatternBenefit(3));
 }
 
+// Split affine signed i64 gather/scatter offsets (`splat(base_i64) +
+// extsi(delta_i32)` or `extsi(delta_i32)`) before compute lowering converts
+// tensor arithmetic to Linalg/Kernel ops. Moving `base_i64` onto the scalar
+// pointer via `tt.addptr` preserves exact 64-bit base addressing while keeping
+// the per-lane index tensor in non-negative i32 for TE gather/scatter.
+struct MatchedScalarSplatI64 {
+  Value scalarI64;
+  Value scalarI32;
+  std::optional<int64_t> constant;
+
+  explicit operator bool() const {
+    return scalarI64 || scalarI32 || constant.has_value();
+  }
+
+  bool isZero() const { return constant.has_value() && *constant == 0; }
+
+  detail::SignedBounds bounds(detail::SignedIndexBounds &proof) const {
+    if (constant.has_value())
+      return {*constant, *constant};
+    if (scalarI32)
+      return proof.get(scalarI32);
+    return proof.get(scalarI64);
+  }
+
+  Value materialize(OpBuilder &builder, Location loc) const {
+    if (scalarI64)
+      return scalarI64;
+    if (scalarI32)
+      return arith::ExtSIOp::create(builder, loc, builder.getI64Type(),
+                                    scalarI32);
+    return arith::ConstantOp::create(builder, loc,
+                                     builder.getI64IntegerAttr(*constant));
+  }
+};
+
+static MatchedScalarSplatI64 matchScalarSplatI64(Value value) {
+  auto tensor = dyn_cast<RankedTensorType>(value.getType());
+  if (!tensor || !tensor.hasStaticShape() ||
+      !tensor.getElementType().isSignlessInteger(64))
+    return {};
+  Attribute attr;
+  if (matchPattern(value, m_Constant(&attr))) {
+    if (auto dense = dyn_cast<DenseIntElementsAttr>(attr);
+        dense && dense.isSplat())
+      return {{}, {}, dense.getSplatValue<APInt>().getSExtValue()};
+  }
+  Value cur = value;
+  bool fromExtSI = false;
+  while (Operation *def = cur.getDefiningOp()) {
+    if (isa<triton::BroadcastOp, triton::ExpandDimsOp, triton::ReshapeOp,
+            triton::TransOp>(def)) {
+      cur = def->getOperand(0);
+      continue;
+    }
+    if (auto splat = dyn_cast<triton::SplatOp>(def)) {
+      Value src = splat.getSrc();
+      if (matchPattern(src, m_Constant(&attr))) {
+        if (auto intAttr = dyn_cast<IntegerAttr>(attr);
+            intAttr && intAttr.getValue().getBitWidth() <= 64)
+          return {{}, {}, intAttr.getValue().getSExtValue()};
+      }
+      if (fromExtSI && src.getType().isSignlessInteger(32))
+        return {{}, src, std::nullopt};
+      if (!fromExtSI && src.getType().isSignlessInteger(64))
+        return {src, {}, std::nullopt};
+      return {};
+    }
+    if (!fromExtSI) {
+      if (auto ext = dyn_cast<arith::ExtSIOp>(def)) {
+        auto srcTy = dyn_cast<RankedTensorType>(ext.getIn().getType());
+        if (srcTy && srcTy.getElementType().isSignlessInteger(32)) {
+          fromExtSI = true;
+          cur = ext.getIn();
+          if (matchPattern(cur, m_Constant(&attr))) {
+            if (auto dense = dyn_cast<DenseIntElementsAttr>(attr);
+                dense && dense.isSplat())
+              return {{}, {}, dense.getSplatValue<APInt>().getSExtValue()};
+          }
+          continue;
+        }
+      }
+    }
+    break;
+  }
+  return {};
+}
+
+static Value matchExtSI32Tensor(Value v) {
+  auto ext = v.getDefiningOp<arith::ExtSIOp>();
+  if (!ext)
+    return {};
+  auto srcTy = dyn_cast<RankedTensorType>(ext.getIn().getType());
+  if (!srcTy || !srcTy.hasStaticShape() ||
+      !srcTy.getElementType().isSignlessInteger(32))
+    return {};
+  return ext.getIn();
+}
+
+// Match a scaled affine linear term `(splat(base) + extsi(delta)) * splat(s)`,
+// `extsi(delta) * splat(s)`, `extsi(delta)`, or `splat(base)`.
+struct ScaledAffineTerm {
+  Value origValue;
+  MatchedScalarSplatI64 base;
+  Value laneI32;
+  Value laneExtI64;
+  MatchedScalarSplatI64 scale;
+  Value scaleTensor;
+  bool negated = false;
+  bool flipBoundedLane = false;
+  int64_t laneHi = 0;
+};
+
+static bool matchScaledAffineTerm(Value term, detail::SignedIndexBounds &proof,
+                                  ScaledAffineTerm &out) {
+  out = ScaledAffineTerm{};
+  out.origValue = term;
+  if (auto base = matchScalarSplatI64(term)) {
+    out.base = base;
+    return true;
+  }
+  if (Value lane = matchExtSI32Tensor(term)) {
+    auto bounds = proof.get(lane);
+    if (bounds.lo < 0)
+      return false;
+    out.laneI32 = lane;
+    out.laneExtI64 = term;
+    out.laneHi = bounds.hi;
+    return true;
+  }
+  auto mul = term.getDefiningOp<arith::MulIOp>();
+  if (!mul)
+    return false;
+  for (unsigned side = 0; side < 2; ++side) {
+    Value scaleVal = mul->getOperand(side);
+    Value factorVal = mul->getOperand(1 - side);
+    auto scale = matchScalarSplatI64(scaleVal);
+    if (!scale)
+      continue;
+    if (Value lane = matchExtSI32Tensor(factorVal)) {
+      auto bounds = proof.get(lane);
+      if (bounds.lo < 0)
+        continue;
+      out.laneI32 = lane;
+      out.laneExtI64 = factorVal;
+      out.scale = scale;
+      out.scaleTensor = scaleVal;
+      out.laneHi = bounds.hi;
+      return true;
+    }
+    if (auto add = factorVal.getDefiningOp<arith::AddIOp>()) {
+      for (unsigned addSide = 0; addSide < 2; ++addSide) {
+        Value baseVal = add->getOperand(addSide);
+        Value laneVal = add->getOperand(1 - addSide);
+        Value lane = matchExtSI32Tensor(laneVal);
+        if (!lane)
+          continue;
+        auto bounds = proof.get(lane);
+        if (bounds.lo < 0)
+          continue;
+        auto base = matchScalarSplatI64(baseVal);
+        if (!base)
+          continue;
+        out.base = base;
+        out.laneI32 = lane;
+        out.laneExtI64 = laneVal;
+        out.scale = scale;
+        out.scaleTensor = scaleVal;
+        out.laneHi = bounds.hi;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+static void collectLinearTerms(Value value, bool negated,
+                               SmallVectorImpl<std::pair<Value, bool>> &terms) {
+  if (auto add = value.getDefiningOp<arith::AddIOp>()) {
+    collectLinearTerms(add.getLhs(), negated, terms);
+    collectLinearTerms(add.getRhs(), negated, terms);
+    return;
+  }
+  if (auto sub = value.getDefiningOp<arith::SubIOp>()) {
+    collectLinearTerms(sub.getLhs(), negated, terms);
+    collectLinearTerms(sub.getRhs(), !negated, terms);
+    return;
+  }
+  terms.push_back({value, negated});
+}
+
+// Hoist scalar 64-bit base terms from linear combinations of runtime-strided
+// affine offsets (e.g., `row * a_s0 + col * a_s1` or `row * s0 - arange * s1`).
+// Guard hoisting so every residual lane term stays non-negative for TE
+// gather/scatter, while preserving exact 64-bit base addressing past 2^31.
+static bool tryHoistScaledAffineOffset(Operation *op, Value ptr, Value offset,
+                                       OpOperand *ptrOperand,
+                                       OpOperand *offsetOperand,
+                                       SmallVectorImpl<Operation *> &dead) {
+  auto offsetTy = cast<RankedTensorType>(offset.getType());
+  SmallVector<std::pair<Value, bool>> rawTerms;
+  collectLinearTerms(offset, /*negated=*/false, rawTerms);
+  if (rawTerms.empty())
+    return false;
+
+  detail::SignedIndexBounds proof(op);
+  SmallVector<ScaledAffineTerm> terms;
+  terms.reserve(rawTerms.size());
+  bool hasNonZeroBase = false;
+  bool hasLane = false;
+  constexpr int64_t kMaxBoundedNegLane = 1 << 20;
+  for (auto [raw, negated] : rawTerms) {
+    ScaledAffineTerm parsed;
+    if (!matchScaledAffineTerm(raw, proof, parsed))
+      return false;
+    parsed.negated = negated;
+    if (parsed.negated && parsed.laneI32) {
+      bool scaleCouldBePositive =
+          !parsed.scale || parsed.scale.bounds(proof).hi > 0;
+      if (parsed.laneHi >= 0 && parsed.laneHi <= kMaxBoundedNegLane &&
+          scaleCouldBePositive) {
+        parsed.flipBoundedLane = true;
+      } else if (!parsed.scale || parsed.scale.bounds(proof).lo > 0) {
+        // Subtracting an unbounded non-negative lane with positive scale can
+        // make the residual offset negative after hoisting.
+        return false;
+      }
+    }
+    if (parsed.base && !parsed.base.isZero())
+      hasNonZeroBase = true;
+    if (parsed.laneI32)
+      hasLane = true;
+    terms.push_back(parsed);
+  }
+  if (!hasNonZeroBase || !hasLane)
+    return false;
+
+  OpBuilder builder(op);
+  Location loc = op->getLoc();
+  Value c0I64;
+  auto getZeroI64 = [&]() -> Value {
+    if (!c0I64)
+      c0I64 =
+          arith::ConstantOp::create(builder, loc, builder.getI64IntegerAttr(0));
+    return c0I64;
+  };
+  Value c0I32;
+  auto getZeroI32 = [&]() -> Value {
+    if (!c0I32)
+      c0I32 =
+          arith::ConstantOp::create(builder, loc, builder.getI32IntegerAttr(0));
+    return c0I32;
+  };
+
+  Value canHoist;
+  llvm::SmallPtrSet<Value, 8> checkedGe0;
+  llvm::SmallPtrSet<Value, 8> checkedLe0;
+  for (const ScaledAffineTerm &term : terms) {
+    if (!term.scale)
+      continue;
+    bool requireLe0 = term.negated && !term.flipBoundedLane;
+    auto scaleBounds = term.scale.bounds(proof);
+    if (requireLe0 ? (scaleBounds.hi <= 0) : (scaleBounds.lo >= 0))
+      continue;
+    Value checkKey =
+        term.scale.scalarI32 ? term.scale.scalarI32 : term.scale.scalarI64;
+    auto &seen = requireLe0 ? checkedLe0 : checkedGe0;
+    if (checkKey && !seen.insert(checkKey).second)
+      continue;
+    auto pred =
+        requireLe0 ? arith::CmpIPredicate::sle : arith::CmpIPredicate::sge;
+    Value cond;
+    if (term.scale.scalarI32)
+      cond = arith::CmpIOp::create(builder, loc, pred, term.scale.scalarI32,
+                                   getZeroI32());
+    else
+      cond = arith::CmpIOp::create(builder, loc, pred,
+                                   term.scale.materialize(builder, loc),
+                                   getZeroI64());
+    canHoist =
+        canHoist
+            ? arith::AndIOp::create(builder, loc, canHoist, cond).getResult()
+            : cond;
+  }
+
+  Value hoistBase;
+  for (const ScaledAffineTerm &term : terms) {
+    bool contributesBase = (term.base && !term.base.isZero()) ||
+                           (term.flipBoundedLane && term.laneHi > 0);
+    if (!contributesBase)
+      continue;
+    Value termBase;
+    if (term.base && !term.base.isZero())
+      termBase = term.base.materialize(builder, loc);
+    if (term.flipBoundedLane && term.laneHi > 0) {
+      Value hi64 = arith::ConstantOp::create(
+          builder, loc, builder.getI64IntegerAttr(term.laneHi));
+      termBase =
+          termBase
+              ? arith::AddIOp::create(builder, loc, termBase, hi64).getResult()
+              : hi64;
+    }
+    if (term.scale) {
+      Value scale64 = term.scale.materialize(builder, loc);
+      termBase = arith::MulIOp::create(builder, loc, termBase, scale64);
+    }
+    if (term.negated) {
+      hoistBase =
+          hoistBase
+              ? arith::SubIOp::create(builder, loc, hoistBase, termBase)
+                    .getResult()
+              : arith::SubIOp::create(builder, loc, getZeroI64(), termBase)
+                    .getResult();
+    } else {
+      hoistBase = hoistBase
+                      ? arith::AddIOp::create(builder, loc, hoistBase, termBase)
+                            .getResult()
+                      : termBase;
+    }
+  }
+  if (!hoistBase)
+    return false;
+  if (canHoist)
+    hoistBase = arith::SelectOp::create(builder, loc, canHoist, hoistBase,
+                                        getZeroI64());
+
+  Value residual;
+  auto appendResidual = [&](Value piece, bool subtract) {
+    if (!subtract) {
+      residual =
+          residual
+              ? arith::AddIOp::create(builder, loc, residual, piece).getResult()
+              : piece;
+      return;
+    }
+    if (residual) {
+      residual = arith::SubIOp::create(builder, loc, residual, piece);
+      return;
+    }
+    Value zeroT = arith::ConstantOp::create(builder, loc, offsetTy,
+                                            builder.getZeroAttr(offsetTy));
+    residual = arith::SubIOp::create(builder, loc, zeroT, piece);
+  };
+
+  for (const ScaledAffineTerm &term : terms) {
+    if (term.flipBoundedLane) {
+      // Under canHoist: +(laneHi - lane) * scale >= 0.
+      // When !canHoist: +(-base - lane) * scale = -(base + lane) * scale.
+      Value hi64 = arith::ConstantOp::create(
+          builder, loc, builder.getI64IntegerAttr(term.laneHi));
+      Value biasScalar = hi64;
+      if (canHoist) {
+        Value negBase =
+            (term.base && !term.base.isZero())
+                ? arith::SubIOp::create(builder, loc, getZeroI64(),
+                                        term.base.materialize(builder, loc))
+                      .getResult()
+                : getZeroI64();
+        biasScalar =
+            arith::SelectOp::create(builder, loc, canHoist, hi64, negBase);
+      }
+      Value biasT = triton::SplatOp::create(builder, loc, offsetTy, biasScalar);
+      Value factor =
+          arith::SubIOp::create(builder, loc, biasT, term.laneExtI64);
+      Value piece = term.scale ? arith::MulIOp::create(builder, loc, factor,
+                                                       term.scaleTensor)
+                                     .getResult()
+                               : factor;
+      appendResidual(piece, /*subtract=*/false);
+      continue;
+    }
+    if (!term.base || term.base.isZero()) {
+      appendResidual(term.origValue, term.negated);
+      continue;
+    }
+    if (!term.laneI32) {
+      if (!canHoist)
+        continue;
+      Value remBase =
+          arith::SelectOp::create(builder, loc, canHoist, getZeroI64(),
+                                  term.base.materialize(builder, loc));
+      Value piece = triton::SplatOp::create(builder, loc, offsetTy, remBase);
+      appendResidual(piece, term.negated);
+      continue;
+    }
+    Value factor = term.laneExtI64;
+    if (canHoist) {
+      Value remBase =
+          arith::SelectOp::create(builder, loc, canHoist, getZeroI64(),
+                                  term.base.materialize(builder, loc));
+      Value remBaseT = triton::SplatOp::create(builder, loc, offsetTy, remBase);
+      factor = arith::AddIOp::create(builder, loc, remBaseT, factor);
+    }
+    Value piece = term.scale ? arith::MulIOp::create(builder, loc, factor,
+                                                     term.scaleTensor)
+                                   .getResult()
+                             : factor;
+    appendResidual(piece, term.negated);
+  }
+  if (!residual)
+    return false;
+
+  Value shiftedPtr =
+      triton::AddPtrOp::create(builder, loc, ptr.getType(), ptr, hoistBase);
+  if (Operation *oldDef = offset.getDefiningOp())
+    dead.push_back(oldDef);
+  ptrOperand->assign(shiftedPtr);
+  offsetOperand->assign(residual);
+  return true;
+}
+
+static void eraseDeadOffsetOps(ArrayRef<Operation *> candidates) {
+  SmallVector<Operation *> worklist;
+  llvm::SmallPtrSet<Operation *, 32> queued;
+  llvm::SmallPtrSet<Operation *, 32> erased;
+  for (Operation *op : candidates) {
+    if (op && queued.insert(op).second)
+      worklist.push_back(op);
+  }
+  while (!worklist.empty()) {
+    Operation *op = worklist.pop_back_val();
+    queued.erase(op);
+    if (erased.contains(op) || !op->use_empty() || !isMemoryEffectFree(op))
+      continue;
+    for (Value operand : op->getOperands())
+      if (Operation *def = operand.getDefiningOp();
+          def && !erased.contains(def) && queued.insert(def).second)
+        worklist.push_back(def);
+    erased.insert(op);
+    op->erase();
+  }
+}
+
+static void splitAffineGatherScatterOffsets(ModuleOp moduleOp) {
+  SmallVector<Operation *> memoryOps;
+  moduleOp.walk([&](Operation *op) {
+    if (isa<tts::GatherOp, tts::ScatterOp>(op))
+      memoryOps.push_back(op);
+  });
+
+  SmallVector<Operation *> deadCandidates;
+  for (Operation *op : memoryOps) {
+    Value ptr, offset;
+    OpOperand *ptrOperand = nullptr;
+    OpOperand *offsetOperand = nullptr;
+    if (auto gather = dyn_cast<tts::GatherOp>(op)) {
+      ptr = gather.getPtr();
+      offset = gather.getOffset();
+      ptrOperand = &gather.getPtrMutable();
+      offsetOperand = &gather.getOffsetMutable();
+    } else if (auto scatter = dyn_cast<tts::ScatterOp>(op)) {
+      ptr = scatter.getPtr();
+      offset = scatter.getOffset();
+      ptrOperand = &scatter.getPtrMutable();
+      offsetOperand = &scatter.getOffsetMutable();
+    } else {
+      continue;
+    }
+
+    auto offsetTy = dyn_cast<RankedTensorType>(offset.getType());
+    if (!offsetTy || !offsetTy.hasStaticShape() ||
+        !offsetTy.getElementType().isSignlessInteger(64))
+      continue;
+
+    // Direct signed i32 -> i64 extension: keep i32 indices without widening.
+    if (Value lane = matchExtSI32Tensor(offset)) {
+      if (Operation *def = offset.getDefiningOp())
+        deadCandidates.push_back(def);
+      offsetOperand->assign(lane);
+      continue;
+    }
+
+    // Affine splat(base_i64) + extsi(delta_i32): hoist scalar base_i64 to
+    // tt.addptr when delta_i32 is non-negative (or can be shifted non-negative
+    // within signed i32), matching TE gather/scatter's unsigned byte offsets.
+    bool splitDirect = false;
+    if (auto add = offset.getDefiningOp<arith::AddIOp>()) {
+      OpBuilder builder(op);
+      Location loc = op->getLoc();
+      for (unsigned side = 0; side < 2; ++side) {
+        Value baseOp = add->getOperand(side);
+        Value laneOp = add->getOperand(1 - side);
+        Value delta = matchExtSI32Tensor(laneOp);
+        if (!delta)
+          continue;
+        detail::SignedIndexBounds proof(op);
+        auto deltaBounds = proof.get(delta);
+        bool needsShift = deltaBounds.lo < 0;
+        if (needsShift &&
+            (deltaBounds.lo <= INT32_MIN ||
+             __int128(deltaBounds.hi) - deltaBounds.lo > INT32_MAX))
+          continue;
+        auto matchedBase = matchScalarSplatI64(baseOp);
+        if (!matchedBase)
+          continue;
+        Value baseScalar = matchedBase.materialize(builder, loc);
+        if (needsShift) {
+          Value shift64 = arith::ConstantOp::create(
+              builder, loc, builder.getI64IntegerAttr(deltaBounds.lo));
+          baseScalar = arith::AddIOp::create(builder, loc, baseScalar, shift64);
+          auto deltaTy = cast<RankedTensorType>(delta.getType());
+          Value shift32T = arith::ConstantOp::create(
+              builder, loc, deltaTy,
+              DenseElementsAttr::get(
+                  deltaTy, builder.getI32IntegerAttr(
+                               static_cast<int32_t>(deltaBounds.lo))));
+          delta = arith::SubIOp::create(builder, loc, delta, shift32T);
+        }
+        Value shiftedPtr = triton::AddPtrOp::create(builder, loc, ptr.getType(),
+                                                    ptr, baseScalar);
+        deadCandidates.push_back(add);
+        ptrOperand->assign(shiftedPtr);
+        offsetOperand->assign(delta);
+        splitDirect = true;
+        break;
+      }
+    }
+    if (splitDirect)
+      continue;
+
+    tryHoistScaledAffineOffset(op, ptr, offset, ptrOperand, offsetOperand,
+                               deadCandidates);
+  }
+  eraseDeadOffsetOps(deadCandidates);
+}
+
 class TritonComputeToNamedOpsPass
     : public PassWrapper<TritonComputeToNamedOpsPass, OperationPass<ModuleOp>> {
 public:
@@ -1555,6 +2081,8 @@ public:
       signalPassFailure();
       return;
     }
+
+    splitAffineGatherScatterOffsets(moduleOp);
 
     // Keep cmp+select intact: FLIR's min/max peephole handles only a subset
     // of predicates and changes NaN/tie semantics. Our predicate-aware

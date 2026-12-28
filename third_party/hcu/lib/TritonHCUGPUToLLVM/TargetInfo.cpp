@@ -651,6 +651,10 @@ bool TargetInfo::supportsDirectToLdsLoadBitWidth(int bitWidth,
     return llvm::is_contained({32, 64, 128}, bitWidth);
   switch (getISAFamily()) {
   case ISAFamily::CDNA3:
+    // The gfx938 buffer-descriptor path issues dwordx2/dwordx4 to LDS too.
+    // Other CDNA3 parts keep the 32-bit limit.
+    if (getArch().starts_with("gfx938"))
+      return llvm::is_contained({128, 64, 32}, bitWidth);
     // Disable 8 and 16 bits because they get extended to 32 bit.
     return llvm::is_contained({32, /*16, 8*/}, bitWidth);
   case ISAFamily::CDNA4:

@@ -290,7 +290,12 @@ def TritonHCUGPUOptimizeDotOperands : Pass<"tritonhcugpu-optimize-dot-operands",
   let options = [
     Option<"archGenerationName", "arch-generation-name",
            "std::string", /*default=*/"std::string{}",
-           "GFX generation name of target device.">
+           "GFX generation name of target device.">,
+    // Only profitable where the QK operand is the whole value dimension; a
+    // wider K extent makes the operand's layout unreadable.
+    Option<"foldLoadToDotOperand", "fold-load-to-dot-operand", "bool",
+           /*default=*/"false",
+           "Load directly into the dot operand layout instead of via LDS.">
   ];
 }
 
