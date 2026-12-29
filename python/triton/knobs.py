@@ -695,6 +695,7 @@ class ppu_knobs(base_knobs):
     pipeline_enhance: env_bool = env_bool("FLAGTREE_PIPELINE_ENHANCE", True)  # flagtree pipeline enhance
     dump_compile_log: env_bool = env_bool("TRITON_DUMP_COMPILE_LOG")
     libdevice_path: env_opt_str = env_opt_str("TRITON_LIBDEVICE_PATH")
+    rlc_enhance: env_bool = env_bool("FLAGTREE_RLC_ENHANCE", True)
 
 
 class proton_knobs(base_knobs):

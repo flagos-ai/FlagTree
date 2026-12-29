@@ -30,6 +30,7 @@
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Target/LLVMIR/Dialect/NVVM/NVVMToLLVMIRTranslation.h"
 #include "passes.h"
+#include "triton/Dialect/TritonGPU/Transforms/Passes.h"
 #include "llvm/IR/Constants.h"
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -39,6 +40,25 @@ namespace py = pybind11;
 
 void init_triton_ppu_passes_ttgpuir(py::module &&m) {
   using namespace mlir::triton;
+  m.def(
+      "add_remove_layout_conversions",
+      [](mlir::PassManager &pm, bool enhance, bool enableCostBasedResolution,
+         bool enableBackwardPropagation, bool enableSmallComponentSolving,
+         bool enableStoreLayoutRematerialization) {
+        gpu::TritonGPURemoveLayoutConversionsOptions options;
+        options.enableRlcEnhance = enhance;
+        options.enableCostBasedResolution = enableCostBasedResolution;
+        options.enableBackwardPropagation = enableBackwardPropagation;
+        options.enableSmallComponentSolving = enableSmallComponentSolving;
+        options.enableStoreLayoutRematerialization =
+            enableStoreLayoutRematerialization;
+        pm.addPass(gpu::createTritonGPURemoveLayoutConversions(options));
+      },
+      py::arg("pm"), py::arg("enable_rlc_enhance") = false,
+      py::arg("enable_rlc_enhance_cost_based") = true,
+      py::arg("enable_rlc_enhance_backward_propagation") = true,
+      py::arg("enable_rlc_enhance_small_component_solving") = true,
+      py::arg("enable_rlc_enhance_store_layout_remat") = true);
   m.def("add_allocate_shared_memory_ppu", [](mlir::PassManager &pm,
                                              int32_t capability) {
     pm.addPass(mlir::triton::createAllocateSharedMemoryPPUPass(capability));
