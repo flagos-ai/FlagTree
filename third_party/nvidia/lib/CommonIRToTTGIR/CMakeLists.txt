@@ -6,6 +6,7 @@ add_triton_library(CommonIRToTTGIR
 
   LINK_LIBS PUBLIC
   MLIRArithDialect
+  MLIRSCFDialect
   CommonIRIR
   TritonIR
   TritonGPUIR

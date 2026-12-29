@@ -67,4 +67,35 @@ module {
     %value = tile.to_tensor %alias : <[8], i16, shared> -> tensor<8xi16>
     tt.return %value : tensor<8xi16>
   }
+
+  // CHECK-LABEL: tt.func public @loop_carried_view
+  // CHECK: %[[BASE:.*]] = ttg.local_alloc
+  // CHECK: %[[FIRST:.*]] = ttg.memdesc_subslice %[[BASE]][0]
+  // CHECK: %[[LOOP:.*]]:2 = scf.for {{.*}} iter_args(%[[ARG:.*]] = %[[FIRST]], {{.*}}) -> (!ttg.memdesc<8xf32, #shared, #smem, mutable, 16>, i32)
+  // CHECK: %[[IF:.*]]:2 = scf.if {{.*}} -> (!ttg.memdesc<8xf32, #shared, #smem, mutable, 16>, i32)
+  // CHECK: %[[NEXT:.*]] = ttg.memdesc_subslice %[[BASE]][8]
+  // CHECK: scf.yield %[[NEXT]],
+  // CHECK: scf.yield %[[ARG]],
+  // CHECK: scf.yield %[[IF]]#0, %[[IF]]#1
+  // CHECK: ttg.local_load %[[LOOP]]#0
+  tt.func public @loop_carried_view(%n: index, %cond: i1, %x: i32) -> (tensor<8xf32>, i32) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c8 = arith.constant 8 : index
+    %buf = tile.alloc {space = 7 : i64, tle.gpu_layout = #shared} : <[16], f32, shared>
+    %first = tile.subview %buf[%c0] [[8]] [[1]] {tle.gpu_layout = #shared}
+      : <[16], f32, shared> -> <[8], f32, shared>
+    %loop:2 = scf.for %i = %c0 to %n step %c1 iter_args(%view = %first, %v = %x) -> (!tile.buf<[8], f32, shared>, i32) {
+      %choice:2 = scf.if %cond -> (!tile.buf<[8], f32, shared>, i32) {
+        %next = tile.subview %buf[%c8] [[8]] [[1]] {tle.gpu_layout = #shared}
+          : <[16], f32, shared> -> <[8], f32, shared>
+        scf.yield %next, %x : !tile.buf<[8], f32, shared>, i32
+      } else {
+        scf.yield %view, %v : !tile.buf<[8], f32, shared>, i32
+      }
+      scf.yield %choice#0, %choice#1 : !tile.buf<[8], f32, shared>, i32
+    }
+    %value = tile.to_tensor %loop#0 : <[8], f32, shared> -> tensor<8xf32>
+    tt.return %value, %loop#1 : tensor<8xf32>, i32
+  }
 }
