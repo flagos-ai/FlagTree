@@ -26,7 +26,7 @@
 #ifndef TRITON_ANALYSIS_VALUEBOUNDS_H
 #define TRITON_ANALYSIS_VALUEBOUNDS_H
 
-#include "mlir/IR/Value.h"
+#include "mlir/Interfaces/InferIntRangeInterface.h"
 #include <optional>
 
 namespace mlir::triton {
@@ -59,6 +59,10 @@ struct LoopValues {
   SmallVector<Value, 3> controls;
 };
 std::optional<LoopValues> getLoopValues(Value value);
+
+// A bound valid for every scalar element, independent of tensor layout.
+// Unknown integer values have the full range of the element type.
+std::optional<ConstantIntRanges> getElementRange(Value value);
 
 } // namespace mlir::triton
 #endif

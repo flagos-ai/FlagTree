@@ -26,7 +26,12 @@
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Dominance.h"
+#include "mlir/IR/Matchers.h"
+#include "mlir/Interfaces/Utils/InferIntRangeCommon.h"
+#include "triton/Analysis/IntegerRelations.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
+#include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "llvm/Support/SaveAndRestore.h"
 
 namespace mlir::triton {
 
@@ -255,6 +260,148 @@ bool hasUniformControlFlow(Operation *op) {
     }
   }
   return false;
+}
+
+namespace {
+// On-demand range analysis for the integer values reachable from one use.
+// The memoized transfer functions are shared by the DAG and loop paths.
+struct ElementRanges {
+  using R = ConstantIntRanges;
+  DenseMap<Value, R> computed;
+  struct State {
+    LoopValues loop;
+    R range;
+    bool widened = false;
+  };
+  SmallVector<State, 2> states;
+  DenseMap<Value, unsigned> index;
+  bool ignoreLoops = false;
+  unsigned depth = 0;
+
+  R solve(Value root) {
+    while (true) {
+      computed.clear();
+      R result = get(root);
+      SmallVector<std::pair<unsigned, R>> updates;
+      // get() may discover more carried arguments. Copy the current state
+      // and apply all updates at the end to keep feedback simultaneous.
+      for (unsigned i = 0; i < states.size(); ++i) {
+        auto [loop, range, widened] = states[i];
+        R joined =
+            range.rangeUnion(get(loop.initial)).rangeUnion(get(loop.update));
+        if (joined == range)
+          continue;
+        if (widened) {
+          // A growing recurrence must not be bounded by its first few
+          // iterations. Forget all loop facts but retain explicit masks
+          // and clamps that hold for arbitrary incoming values.
+          ElementRanges unbounded;
+          unbounded.ignoreLoops = true;
+          R bound = unbounded.get(loop.initial)
+                        .rangeUnion(unbounded.get(loop.update));
+          joined = bound.rangeUnion(joined) == bound
+                       ? bound
+                       : R::maxRange(range.umax().getBitWidth());
+        }
+        updates.emplace_back(i, joined);
+      }
+      if (updates.empty())
+        return result;
+      for (auto &[i, range] : updates) {
+        states[i].range = range;
+        states[i].widened = true;
+      }
+    }
+  }
+
+  ConstantIntRanges get(Value v) {
+    if (auto it = computed.find(v); it != computed.end())
+      return it->second;
+    // Keep long producer chains off the compiler stack, even if
+    // widening causes a second evaluation of a recurrence.
+    if (depth >= 128)
+      return R::maxRange(cast<IntegerType>(getElementTypeOrSelf(v)).getWidth());
+    llvm::SaveAndRestore<unsigned> guard(depth, depth + 1);
+    auto result = infer(v);
+    computed.try_emplace(v, result);
+    return result;
+  }
+
+  ConstantIntRanges infer(Value v) {
+    using R = ConstantIntRanges;
+    auto bits = cast<IntegerType>(getElementTypeOrSelf(v)).getWidth();
+    auto unknown = R::maxRange(bits);
+    APInt c;
+    if (matchPattern(v, m_ConstantInt(&c)))
+      return R::constant(c);
+    if (bits == 1)
+      return unknown;
+    if (auto edge = getForwardedValue(v))
+      return get(edge->source);
+    if (auto loop = getLoopValues(v)) {
+      if (ignoreLoops)
+        return unknown;
+      auto key = loop->argument;
+      if (auto it = index.find(key); it != index.end())
+        return states[it->second].range;
+      R seed = get(loop->initial);
+      index.try_emplace(key, states.size());
+      states.push_back({*loop, seed});
+      return seed;
+    }
+    if (auto choice = getConditionalValues(v))
+      return get(choice->onTrue).rangeUnion(get(choice->onFalse));
+    auto *op = v.getDefiningOp();
+    if (!op)
+      return unknown;
+    if (auto range = dyn_cast<triton::MakeRangeOp>(op))
+      return R::fromSigned(APInt(bits, range.getStart()),
+                           APInt(bits, range.getEnd() - 1));
+    if (isa<triton::BroadcastOp, triton::SplatOp, triton::ReshapeOp,
+            triton::ExpandDimsOp, triton::TransOp,
+            triton::gpu::ConvertLayoutOp>(op))
+      return get(op->getOperand(0));
+    if (auto ext = dyn_cast<arith::ExtUIOp>(op))
+      return intrange::extUIRange(get(ext.getIn()), bits);
+    if (auto ext = dyn_cast<arith::ExtSIOp>(op))
+      return intrange::extSIRange(get(ext.getIn()), bits);
+    if (auto trunc = dyn_cast<arith::TruncIOp>(op))
+      return intrange::truncRange(get(trunc.getIn()), bits);
+
+    // Standard arith inference already knows about masks, shifts, unsigned
+    // remainders, min/max and wraparound. Only feed it like-typed integers.
+    auto iface = dyn_cast<InferIntRangeInterface>(op);
+    if (!iface || !isa<arith::ArithDialect>(op->getDialect()) ||
+        op->getNumResults() != 1 || op->getNumOperands() != 2 ||
+        llvm::any_of(op->getOperands(),
+                     [&](Value arg) { return arg.getType() != v.getType(); }))
+      return unknown;
+    SmallVector<R> args{get(op->getOperand(0)), get(op->getOperand(1))};
+    iface.inferResultRanges(args, [&](Value result, const R &range) {
+      if (result == v && range.umax().getBitWidth() == bits)
+        unknown = range;
+    });
+    return unknown;
+  }
+};
+} // namespace
+
+std::optional<ConstantIntRanges> getElementRange(Value value) {
+  if (!isa<IntegerType>(getElementTypeOrSelf(value)))
+    return std::nullopt;
+  ElementRanges ranges;
+  auto range = ranges.solve(value);
+  // Independent intervals lose correlations, for example in x - (x / d)*d.
+  // A second proof can only tighten the existing interval, not widen it.
+  if (auto *op = value.getDefiningOp();
+      op && isa<arith::ArithDialect>(op->getDialect()) &&
+      op->getNumOperands() >= 2 && !range.umax().ule(1)) {
+    if (auto bound = getBitwiseUpperBound(value);
+        bound && bound->ult(range.umax()))
+      return range.intersection(ConstantIntRanges::fromUnsigned(
+          APInt(bound->getBitWidth(), 0), *bound));
+  }
+  return range;
 }
 
 } // namespace mlir::triton
