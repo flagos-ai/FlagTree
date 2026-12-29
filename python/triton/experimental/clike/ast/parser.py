@@ -1,0 +1,521 @@
+"""Shared AST parser. Backends subclass it to customize parsing."""
+from __future__ import annotations
+
+import ast
+import inspect
+import operator
+import textwrap
+import types
+from typing import Any, Callable, Optional
+
+from ..ir import Module, Value, ops
+from ..ir.builder import Builder
+from ..ir.types import (
+    ArrayType,
+    OpaqueType,
+    PtrType,
+    RefType,
+    ScalarType,
+    StructType,
+    TensorType,
+    Type,
+    element_type,
+    f32,
+    i1,
+    i32,
+    i64,
+    is_pointer,
+    opaque,
+)
+from ..language.core import to_ir_type
+
+
+class ParseError(Exception):
+    pass
+
+
+_BINARY = {
+    ast.Add: "add", ast.Sub: "sub", ast.Mult: "mul", ast.Div: "div", ast.FloorDiv: "floordiv",
+    ast.Mod: "mod", ast.BitAnd: "and", ast.BitOr: "or", ast.BitXor: "xor",
+    ast.LShift: "shl", ast.RShift: "shr",
+}
+_FOLD = {
+    "add": operator.add, "sub": operator.sub, "mul": operator.mul, "div": operator.truediv,
+    "floordiv": operator.floordiv, "mod": operator.mod, "and": operator.and_, "or": operator.or_,
+    "xor": operator.xor, "shl": operator.lshift, "shr": operator.rshift,
+    "min": min, "max": max,
+}
+_CMP = {ast.Lt: "lt", ast.LtE: "le", ast.Gt: "gt", ast.GtE: "ge", ast.Eq: "eq", ast.NotEq: "ne"}
+_CMP_FOLD = {"lt": operator.lt, "le": operator.le, "gt": operator.gt, "ge": operator.ge,
+             "eq": operator.eq, "ne": operator.ne}
+
+
+def _is_const(value: Any) -> bool:
+    return isinstance(value, (bool, int, float, str))
+
+
+def _const_type(value: Any) -> ScalarType:
+    if isinstance(value, bool):
+        return i1
+    if isinstance(value, float):
+        return f32
+    return i32 if -2**31 <= value < 2**31 else i64
+
+
+def _assigned_names(body: list) -> list[str]:
+    names: list[str] = []
+    for stmt in body:
+        for node in ast.walk(stmt):
+            targets = []
+            if isinstance(node, ast.Assign):
+                targets = node.targets
+            elif isinstance(node, (ast.AugAssign, ast.AnnAssign)):
+                targets = [node.target]
+            for target in targets:
+                if isinstance(target, ast.Name) and target.id not in names:
+                    names.append(target.id)
+    return names
+
+
+class ASTParser:
+    def __init__(self, backend: Any) -> None:
+        self.backend = backend
+
+    # ------------------------------------------------------------------
+    # Entry
+    # ------------------------------------------------------------------
+    def parse(self, fn: Callable[..., Any], signature: dict, constexprs: dict) -> Module:
+        source = textwrap.dedent(inspect.getsource(fn))
+        tree = ast.parse(source).body[0]
+        self.globals = dict(fn.__globals__)
+        self.globals.update(inspect.getclosurevars(fn).nonlocals)
+        self.env: dict[str, Any] = dict(constexprs)
+
+        names = [a.arg for a in tree.args.args if a.arg in signature]
+        module = Module({"vendor": self.backend.vendor, "target": self.backend.target, "codegen": self.backend.codegen_name})
+        func = ops.make_func(fn.__name__, [signature[n] for n in names], arg_names=names)
+        module.body.append(func)
+        for name, arg in zip(names, ops.func_arguments(func)):
+            self.env[name] = arg
+        self.b = Builder(func.body)
+        self.block(tree.body)
+        if func.body.terminator is None or func.body.terminator.name != ops.RETURN:
+            ops.make_return(self.b)
+        return module
+
+    def error(self, node: ast.AST, message: str):
+        raise ParseError(f"line {getattr(node, 'lineno', '?')}: {message}")
+
+    # ------------------------------------------------------------------
+    # Statements
+    # ------------------------------------------------------------------
+    def block(self, body: list) -> None:
+        for stmt in body:
+            method = getattr(self, f"stmt_{type(stmt).__name__}", None)
+            if method is None:
+                self.error(stmt, f"unsupported statement {type(stmt).__name__}")
+            method(stmt)
+
+    def stmt_Pass(self, node: ast.Pass) -> None:
+        pass
+
+    def stmt_Expr(self, node: ast.Expr) -> None:
+        if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+            return
+        self.expr(node.value, statement=True)
+
+    def stmt_Return(self, node: ast.Return) -> None:
+        if node.value is not None:
+            self.error(node, "kernel cannot return a value")
+        ops.make_return(self.b)
+
+    def stmt_Assign(self, node: ast.Assign) -> None:
+        if len(node.targets) != 1:
+            self.error(node, "only single-target assignment is supported")
+        target = node.targets[0]
+        if isinstance(target, ast.Name):
+            value = self.expr(node.value, name=target.id)
+            if isinstance(value, Value) and not value.name_hint:
+                value.name_hint = target.id
+            self.env[target.id] = value
+            return
+        ref = self.lvalue(target)
+        ops.set_(self.b, ref, self.value(self.expr(node.value), ref.type.value))
+
+    def stmt_AnnAssign(self, node: ast.AnnAssign) -> None:
+        if not isinstance(node.target, ast.Name) or node.value is None:
+            self.error(node, "unsupported annotated assignment")
+        value = self.expr(node.value, name=node.target.id)
+        if self.callee(node.annotation) == "tl.constexpr":
+            self.env[node.target.id] = self.constant(node.value, value)
+        else:
+            self.env[node.target.id] = self.value(value, self.dtype(node.annotation))
+
+    def stmt_AugAssign(self, node: ast.AugAssign) -> None:
+        op = _BINARY[type(node.op)]
+        if isinstance(node.target, ast.Name):
+            self.env[node.target.id] = self.binary(node, op, self.env[node.target.id], self.expr(node.value))
+            return
+        ref = self.lvalue(node.target)
+        ops.set_(self.b, ref, self.value(self.binary(node, op, ops.get(self.b, ref), self.expr(node.value))))
+
+    def stmt_For(self, node: ast.For) -> None:
+        if not isinstance(node.target, ast.Name) or not isinstance(node.iter, ast.Call):
+            self.error(node, "unsupported for loop")
+        kind = self.callee(node.iter.func)
+        args = [self.expr(a) for a in node.iter.args]
+        if len(args) == 1:
+            lower, upper, step = 0, args[0], 1
+        elif len(args) == 2:
+            (lower, upper), step = args, 1
+        elif len(args) == 3:
+            lower, upper, step = args
+        else:
+            self.error(node, "bad range arguments")
+
+        if kind == "tl.static_range":
+            bounds = [self.constant(node, v) for v in (lower, upper, step)]
+            for i in range(*bounds):
+                self.env[node.target.id] = i
+                self.block(node.body)
+            self.env.pop(node.target.id, None)
+            return
+
+        index_type = i32
+        for v in (lower, upper, step):
+            if isinstance(v, Value):
+                index_type = v.type
+                break
+        bounds = [self.value(v, index_type) for v in (lower, upper, step)]
+
+        if kind == "tlec.parallel_range":
+            op = ops.make_parallel_for(self.b, *bounds)
+            iv = op.body.arguments[0]
+            iv.name_hint = node.target.id
+            saved = dict(self.env)
+            with self.b.at_end(op.body):
+                self.env[node.target.id] = iv
+                self.block(node.body)
+                ops.make_yield(self.b)
+            self.env = saved
+            return
+
+        if kind not in ("tl.range", "range"):
+            self.error(node, f"unsupported loop {kind}")
+        carried = [n for n in _assigned_names(node.body)
+                   if n in self.env and n != node.target.id and not self._is_ref(self.env[n])]
+        inits = [self.value(self.env[n]) for n in carried]
+        op = ops.make_for(self.b, *bounds, inits)
+        iv = ops.for_induction_var(op)
+        iv.name_hint = node.target.id
+        saved = dict(self.env)
+        with self.b.at_end(op.body):
+            self.env[node.target.id] = iv
+            for name, arg in zip(carried, ops.for_iter_args(op)):
+                arg.name_hint = name
+                self.env[name] = arg
+            self.block(node.body)
+            ops.make_yield(self.b, [self.value(self.env[n], init.type) for n, init in zip(carried, inits)])
+        self.env = saved
+        for name, result in zip(carried, op.results):
+            result.name_hint = name
+            self.env[name] = result
+
+    def stmt_If(self, node: ast.If) -> None:
+        condition = self.expr(node.test)
+        if _is_const(condition):
+            self.block(node.body if condition else node.orelse)
+            return
+        names = [n for n in _assigned_names(node.body + node.orelse)
+                 if n in self.env and not self._is_ref(self.env[n])]
+        before = {n: self.value(self.env[n]) for n in names}
+        op = ops.make_if(self.b, self.value(condition, i1), [before[n].type for n in names],
+                         has_else=bool(node.orelse))
+        saved = dict(self.env)
+        for region, body in zip(op.regions, (node.body, node.orelse)):
+            self.env = dict(saved)
+            self.env.update(before)
+            with self.b.at_end(region.block):
+                self.block(body)
+                ops.make_yield(self.b, [self.value(self.env[n], before[n].type) for n in names])
+        self.env = saved
+        for name, result in zip(names, op.results):
+            result.name_hint = name
+            self.env[name] = result
+
+    def stmt_With(self, node: ast.With) -> None:
+        item = node.items[0].context_expr
+        if not isinstance(item, ast.Call) or self.callee(item.func) != "tlec.scope":
+            self.error(node, "only tlec.scope is supported in with")
+        attrs = {kw.arg: self.constant(kw.value) for kw in item.keywords}
+        op = ops.make_scope(self.b, **attrs)
+        saved = dict(self.env)
+        with self.b.at_end(op.body):
+            self.block(node.body)
+            ops.make_yield(self.b)
+        self.env = saved
+
+    # ------------------------------------------------------------------
+    # Values
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _is_ref(value: Any) -> bool:
+        return isinstance(value, Value) and isinstance(value.type, RefType)
+
+    def value(self, v: Any, ty: Optional[Type] = None) -> Value:
+        if isinstance(v, Value):
+            if self._is_ref(v):
+                v = ops.get(self.b, v)
+            if ty is not None and v.type != ty:
+                if isinstance(v.type, ScalarType) and isinstance(ty, ScalarType):
+                    return ops.cast(self.b, v, ty)
+                if not (isinstance(v.type, OpaqueType) and v.type.is_auto):
+                    raise ParseError(f"expected {ty}, got {v.type}")
+            return v
+        if not _is_const(v) or isinstance(v, str):
+            raise ParseError(f"expected a value, got {v!r}")
+        target = element_type(ty) if ty is not None else _const_type(v)
+        if isinstance(target, ScalarType) and target.is_float:
+            v = float(v)
+        return ops.const(self.b, v, target)
+
+    def constant(self, node: ast.AST, v: Any = None) -> Any:
+        if v is None:
+            v = self.expr(node)
+        if isinstance(v, Value):
+            self.error(node, "expected a compile-time constant")
+        return v
+
+    def dtype(self, node: ast.AST) -> Type:
+        return to_ir_type(self.expr(node))
+
+    def binary(self, node: ast.AST, op: str, lhs: Any, rhs: Any) -> Any:
+        if _is_const(lhs) and _is_const(rhs):
+            return _FOLD[op](lhs, rhs)
+        if isinstance(lhs, Value) and is_pointer(lhs.type):
+            if op == "sub":
+                rhs = self.negate(rhs)
+            elif op != "add":
+                self.error(node, f"unsupported pointer operation {op}")
+            return ops.addptr(self.b, lhs, self.value(rhs))
+        if isinstance(rhs, Value) and is_pointer(rhs.type) and op == "add":
+            return ops.addptr(self.b, rhs, self.value(lhs))
+        a, c = self.promote(lhs, rhs, float_result=op == "div")
+        return ops.binary(self.b, op, a, c)
+
+    def negate(self, v: Any) -> Any:
+        return -v if _is_const(v) else ops.unary(self.b, "neg", v)
+
+    def promote(self, lhs: Any, rhs: Any, float_result: bool = False) -> tuple[Value, Value]:
+        types_ = [element_type(v.type) for v in (lhs, rhs) if isinstance(v, Value)]
+        target = types_[0]
+        for t in types_[1:]:
+            if isinstance(t, ScalarType) and isinstance(target, ScalarType) and t != target:
+                if t.is_float and not target.is_float:
+                    target = t
+                elif t.is_float == target.is_float and (t.bits or 64) > (target.bits or 64):
+                    target = t
+        if isinstance(target, ScalarType) and target.is_int and (
+                float_result or isinstance(lhs, float) or isinstance(rhs, float)):
+            target = f32
+
+        def convert(v: Any) -> Value:
+            v = self.value(v, None if isinstance(v, Value) else target)
+            return v if element_type(v.type) == target else ops.cast(self.b, v, target)
+
+        return convert(lhs), convert(rhs)
+
+    # ------------------------------------------------------------------
+    # Expressions
+    # ------------------------------------------------------------------
+    def expr(self, node: ast.AST, name: str = "", statement: bool = False) -> Any:
+        if isinstance(node, ast.Call):
+            return self.call(node, name, statement)
+        method = getattr(self, f"expr_{type(node).__name__}", None)
+        if method is None:
+            self.error(node, f"unsupported expression {type(node).__name__}")
+        return method(node)
+
+    def expr_Constant(self, node: ast.Constant) -> Any:
+        return node.value
+
+    def expr_Name(self, node: ast.Name) -> Any:
+        if node.id in self.env:
+            return self.env[node.id]
+        if node.id in self.globals:
+            return self.globals[node.id]
+        if node.id in ("range", "min", "max", "int", "float"):
+            return node.id
+        self.error(node, f"undefined name {node.id!r}")
+
+    def expr_Attribute(self, node: ast.Attribute) -> Any:
+        base = self.expr(node.value)
+        if isinstance(base, Value):
+            ref = self.lvalue(node)
+            return ref if isinstance(ref.type.value, (ArrayType, StructType)) else ops.get(self.b, ref)
+        return getattr(base, node.attr)
+
+    def expr_Subscript(self, node: ast.Subscript) -> Any:
+        ref = self.lvalue(node)
+        return ref if isinstance(ref.type.value, (ArrayType, StructType)) else ops.get(self.b, ref)
+
+    def lvalue(self, node: ast.AST) -> Value:
+        if isinstance(node, ast.Subscript):
+            base = self.expr(node.value)
+            index = node.slice
+            items = index.elts if isinstance(index, ast.Tuple) else [index]
+            return ops.index(self.b, base, *[self.value(self.expr(i)) for i in items])
+        if isinstance(node, ast.Attribute):
+            return ops.field(self.b, self.expr(node.value), node.attr)
+        self.error(node, "unsupported assignment target")
+
+    def expr_BinOp(self, node: ast.BinOp) -> Any:
+        return self.binary(node, _BINARY[type(node.op)], self.expr(node.left), self.expr(node.right))
+
+    def expr_UnaryOp(self, node: ast.UnaryOp) -> Any:
+        v = self.expr(node.operand)
+        if isinstance(node.op, ast.USub):
+            return self.negate(v)
+        if isinstance(node.op, (ast.Not, ast.Invert)):
+            if _is_const(v):
+                return (not v) if isinstance(node.op, ast.Not) else ~v
+            return ops.unary(self.b, "not", v)
+        if isinstance(node.op, ast.UAdd):
+            return v
+        self.error(node, "unsupported unary operation")
+
+    def expr_Compare(self, node: ast.Compare) -> Any:
+        if len(node.ops) != 1:
+            self.error(node, "chained comparisons are not supported")
+        pred = _CMP[type(node.ops[0])]
+        lhs, rhs = self.expr(node.left), self.expr(node.comparators[0])
+        if _is_const(lhs) and _is_const(rhs):
+            return _CMP_FOLD[pred](lhs, rhs)
+        a, c = self.promote(lhs, rhs)
+        return ops.cmp(self.b, pred, a, c)
+
+    def expr_BoolOp(self, node: ast.BoolOp) -> Any:
+        op = "and" if isinstance(node.op, ast.And) else "or"
+        result = self.expr(node.values[0])
+        for item in node.values[1:]:
+            result = self.binary(node, op, result, self.expr(item))
+        return result
+
+    def expr_IfExp(self, node: ast.IfExp) -> Any:
+        return self.select(self.expr(node.test), self.expr(node.body), self.expr(node.orelse))
+
+    def select(self, cond: Any, a: Any, c: Any) -> Any:
+        if _is_const(cond):
+            return a if cond else c
+        x, y = self.promote(a, c)
+        return ops.select(self.b, self.value(cond), x, y)
+
+    # ------------------------------------------------------------------
+    # Calls
+    # ------------------------------------------------------------------
+    def callee(self, node: ast.AST) -> str:
+        if isinstance(node, ast.Name):
+            if node.id in ("range", "min", "max", "int", "float") and node.id not in self.env:
+                return node.id
+            obj = self.globals.get(node.id)
+            return f"tlec.{obj.__clike__}" if hasattr(obj, "__clike__") else node.id
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            owner = self.globals.get(node.value.id)
+            if isinstance(owner, types.ModuleType):
+                if owner.__name__ == "triton.language":
+                    return f"tl.{node.attr}"
+                obj = getattr(owner, node.attr, None)
+                if hasattr(obj, "__clike__"):
+                    return f"tlec.{obj.__clike__}"
+        return ast.dump(node)
+
+    def call(self, node: ast.Call, name: str, statement: bool) -> Any:
+        kind = self.callee(node.func)
+        handler = getattr(self, "call_" + kind.replace(".", "_"), None)
+        if handler is None:
+            self.error(node, f"unsupported call {kind}")
+        kwargs = {kw.arg: kw.value for kw in node.keywords}
+        return handler(node, node.args, kwargs, name=name, statement=statement)
+
+    def _arg(self, args: list, kwargs: dict, i: int, key: str) -> Optional[ast.AST]:
+        return args[i] if i < len(args) else kwargs.get(key)
+
+    def call_tl_load(self, node, args, kwargs, **_):
+        ptr = self.value(self.expr(self._arg(args, kwargs, 0, "pointer")))
+        mask = self._arg(args, kwargs, 1, "mask")
+        other = self._arg(args, kwargs, 2, "other")
+        mask_v = self.value(self.expr(mask)) if mask is not None else None
+        other_v = None
+        if other is not None:
+            other_v = self.value(self.expr(other), element_type(ptr.type).pointee)
+        return ops.load(self.b, ptr, mask_v, other_v)
+
+    def call_tl_store(self, node, args, kwargs, **_):
+        ptr = self.value(self.expr(self._arg(args, kwargs, 0, "pointer")))
+        raw = self.expr(self._arg(args, kwargs, 1, "value"))
+        value = self.value(raw, None if isinstance(raw, Value) else element_type(ptr.type).pointee)
+        mask = self._arg(args, kwargs, 2, "mask")
+        ops.store(self.b, ptr, value, self.value(self.expr(mask)) if mask is not None else None)
+
+    def call_tl_arange(self, node, args, kwargs, **_):
+        return ops.make_range(self.b, self.constant(args[0]), self.constant(args[1]))
+
+    def call_tl_where(self, node, args, kwargs, **_):
+        return self.select(*[self.expr(a) for a in args])
+
+    def call_tl_minimum(self, node, args, kwargs, **_):
+        return self.binary(node, "min", self.expr(args[0]), self.expr(args[1]))
+
+    def call_tl_maximum(self, node, args, kwargs, **_):
+        return self.binary(node, "max", self.expr(args[0]), self.expr(args[1]))
+
+    call_min = call_tl_minimum
+    call_max = call_tl_maximum
+
+    def call_int(self, node, args, kwargs, **_):
+        v = self.expr(args[0])
+        return int(v) if _is_const(v) else ops.cast(self.b, v, i32)
+
+    def call_float(self, node, args, kwargs, **_):
+        v = self.expr(args[0])
+        return float(v) if _is_const(v) else ops.cast(self.b, v, f32)
+
+    def call_tlec_call(self, node, args, kwargs, statement=False, **_):
+        callee = self.constant(args[0])
+        operands = [self.value(self.expr(a)) for a in args[1:]]
+        if "dtype" in kwargs:
+            dtype_node = kwargs["dtype"]
+            result = None if isinstance(dtype_node, ast.Constant) and dtype_node.value is None \
+                else self.dtype(dtype_node)
+        else:
+            result = None if statement else opaque
+        pure = self.constant(kwargs["pure"]) if "pure" in kwargs else False
+        op = ops.call(self.b, callee, operands, result, pure)
+        return op.result if result is not None else None
+
+    def call_tlec_array(self, node, args, kwargs, name="", **_):
+        element = self.dtype(args[0])
+        shape = tuple(self.constant(a) for a in args[1:])
+        align = self.constant(kwargs["align"]) if "align" in kwargs else 0
+        static = self.constant(kwargs["static"]) if "static" in kwargs else False
+        return ops.var(self.b, name or "buf", ArrayType(element, shape), align=align, static=static)
+
+    def call_tlec_bitcast(self, node, args, kwargs, **_):
+        return ops.bitcast(self.b, self.value(self.expr(args[0])), self.dtype(args[1]))
+
+    def call_tlec_ptrcast(self, node, args, kwargs, **_):
+        return ops.ptrcast(self.b, self.value(self.expr(args[0])), PtrType(self.dtype(args[1])))
+
+    def call_tlec_cast(self, node, args, kwargs, **_):
+        return ops.cast(self.b, self.value(self.expr(args[0])), self.dtype(args[1]))
+
+    def call_tlec_to_vector(self, node, args, kwargs, **_):
+        target = self.dtype(args[1]) if len(args) > 1 else getattr(self.backend.language, "vector", None)
+        if target is None:
+            self.error(node, "backend defines no vector type")
+        return ops.to_native(self.b, self.value(self.expr(args[0])), target)
+
+    def call_tlec_from_vector(self, node, args, kwargs, **_):
+        element = self.dtype(args[1])
+        shape = tuple(self.constant(a) for a in args[2:])
+        return ops.from_native(self.b, self.value(self.expr(args[0])), TensorType(shape, element))
