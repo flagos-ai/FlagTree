@@ -221,34 +221,13 @@ unsigned getGVMNumberPerOp(triton::LoadOp &load) {
     inVec = std::min<unsigned>(maskVec, inVec);
   }
 
-  if (!getenv("TRITON_DISABLE_CONSTANCY_LOAD_LAYOUT_OPT")) {
-    auto order = triton::gpu::getOrder(tensorTy);
-    long int sizePerThread = 0;
-    if (auto blockEncoding = dyn_cast<triton::gpu::BlockedEncodingAttr>(
-            tensorTy.getEncoding())) {
-      sizePerThread = blockEncoding.getSizePerThread()[order[0]];
-    } else {
-      auto srcEncodingLinear = triton::gpu::toLinearEncoding(tensorTy);
-      sizePerThread = srcEncodingLinear.getSizePerThread()[order[0]];
-    }
-    auto *axisInfo = axisInfoAnalysis.getAxisInfo(load.getPtr());
-    auto constancy = axisInfo->getConstancy(order[0]);
-    auto shapePerCTATile = triton::gpu::getShapePerCTATile(tensorTy)[order[0]];
-
-    unsigned constRepeatPerThread = constancy;
-    if (sizePerThread == 1 && (constancy > shapePerCTATile) &&
-        (constancy % shapePerCTATile == 0)) {
-      constRepeatPerThread = constancy / shapePerCTATile;
-    } else if ((constancy > sizePerThread) &&
-               (constancy % sizePerThread == 0)) {
-      constRepeatPerThread = sizePerThread;
-    } else if (sizePerThread % constancy) {
-      constRepeatPerThread = 1;
-    }
-
+  unsigned constRepeatPerThread = maca::getThreadConstRepeatTimes(
+      load.getPtr(), axisInfoAnalysis, load.getMask(), load.getOther());
+  if (constRepeatPerThread > 1) {
     if (load.getMask()) {
       unsigned maskVec = axisInfoAnalysis.getMaskAlignment(load.getMask());
-      constRepeatPerThread = std::min<unsigned>(constRepeatPerThread, maskVec);
+      inVec = std::min<unsigned>(
+          inVec, std::max<unsigned>(1, maskVec / constRepeatPerThread));
     }
     inVec = inVec * constRepeatPerThread;
   }

@@ -1,4 +1,5 @@
 #include "TargetInfo.h"
+#include "TritonMETAXGPUTransforms/MACACommon.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/TypeUtilities.h"
 
@@ -146,40 +147,9 @@ struct LoadStoreConversionBase {
     return axisAnalysisPass.getContiguity(ptr);
   }
 
-  unsigned getThreadConstRepeatTimes(Value ptr) const {
-    if (getenv("TRITON_DISABLE_CONSTANCY_LOAD_LAYOUT_OPT")) {
-      return 1;
-    }
-    // constancy > 1 and sizePerThread > 1 and (sizePerThread % constancy == 0)
-    // can return value > 1
-    auto *axisInfo = axisAnalysisPass.getAxisInfo(ptr);
-    auto tensorTy = dyn_cast<RankedTensorType>(ptr.getType());
-    if (!tensorTy)
-      return 1;
-    auto layout = tensorTy.getEncoding();
-    auto order = triton::gpu::getOrder(tensorTy);
-    long int sizePerThread = 0;
-    if (auto blockEncoding =
-            dyn_cast<triton::gpu::BlockedEncodingAttr>(layout)) {
-      sizePerThread = blockEncoding.getSizePerThread()[order[0]];
-    } else {
-      auto srcEncodingLinear = triton::gpu::toLinearEncoding(tensorTy);
-      sizePerThread = srcEncodingLinear.getSizePerThread()[order[0]];
-    }
-    auto constancy = axisInfo->getConstancy(order[0]);
-    auto shapePerCTATile = triton::gpu::getShapePerCTATile(tensorTy)[order[0]];
-
-    if (sizePerThread == 1 && (constancy > shapePerCTATile) &&
-        (constancy % shapePerCTATile == 0)) {
-      auto constantCTANums = constancy / shapePerCTATile;
-      return constantCTANums;
-    }
-    // constancy > sizePerThread, return sizePerThread
-    if ((constancy > sizePerThread) && (constancy % sizePerThread == 0))
-      return sizePerThread;
-    if (sizePerThread % constancy)
-      return 1;
-    return constancy;
+  unsigned getThreadConstRepeatTimes(Value ptr, Value mask = Value(),
+                                     Value other = Value()) const {
+    return maca::getThreadConstRepeatTimes(ptr, axisAnalysisPass, mask, other);
   }
 
   unsigned getVectorSize(Value ptr) const {
@@ -195,30 +165,29 @@ struct LoadStoreConversionBase {
   }
 
   unsigned
-  getVectorSize(Value ptr,
-                llvm::ArrayRef<int64_t> contiguityInterConstGroup) const {
+  getVectorSize(Value ptr, llvm::ArrayRef<int64_t> contiguityInterConstGroup,
+                unsigned constRepeatPerThread) const {
     auto tensorTy = dyn_cast<RankedTensorType>(ptr.getType());
     if (!tensorTy)
       return 1;
     auto contiguity = getContiguity(ptr);
-    auto constRepeatPerThread = getThreadConstRepeatTimes(ptr);
 
     auto pointeeBitWidth = triton::getPointeeBitWidth(tensorTy);
     if (contiguity == 1 && constRepeatPerThread > 1) {
-      auto layout = tensorTy.getEncoding();
-      auto order = triton::gpu::getOrder(tensorTy);
-      long int sizePerThread = 0;
-      if (auto blockEncoding =
-              dyn_cast<triton::gpu::BlockedEncodingAttr>(layout)) {
-        sizePerThread = blockEncoding.getSizePerThread()[order[0]];
-      } else {
-        auto srcEncodingLinear = triton::gpu::toLinearEncoding(tensorTy);
-        sizePerThread = srcEncodingLinear.getSizePerThread()[order[0]];
+      if (auto blockEncoding = dyn_cast<triton::gpu::BlockedEncodingAttr>(
+              tensorTy.getEncoding())) {
+        auto order = blockEncoding.getOrder();
+        auto shapePerCTA = triton::gpu::getShapePerCTA(tensorTy);
+        int64_t sizePerThread = std::min<int64_t>(
+            blockEncoding.getSizePerThread()[order[0]], shapePerCTA[order[0]]);
+        auto loadPerThread =
+            std::max<unsigned>(sizePerThread / constRepeatPerThread, 1);
+        if (order[0] < contiguityInterConstGroup.size() &&
+            contiguityInterConstGroup[order[0]] > 0) {
+          contiguity = std::min<unsigned>(contiguityInterConstGroup[order[0]],
+                                          loadPerThread);
+        }
       }
-      auto loadPerThread =
-          std::max<unsigned>(sizePerThread / constRepeatPerThread, 1);
-      contiguity = std::min<unsigned>(contiguityInterConstGroup[order[0]],
-                                      loadPerThread);
     }
     LDBG("getVectorSize contiguity = " << contiguity << " pointeeBitWidth = "
                                        << pointeeBitWidth);
@@ -295,16 +264,9 @@ struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
     // Determine the vectorization size
     Type valueElemTy =
         typeConverter->convertType(getElementTypeOrSelf(op.getType()));
-    auto contiguityPerConstArray = op.getContiguityInterConstGroup();
-    unsigned vec;
-    if (contiguityPerConstArray.size() > 0) {
-      assert(contiguityPerConstArray[0] > 0 &&
-             "contiguityPerConstArray can't be zero,contiguityPerConstArray is "
-             "either null or bigger than zero");
-      vec = getVectorSize(ptr, contiguityPerConstArray);
-    } else {
-      vec = getVectorSize(ptr);
-    }
+    bool disableConstancyRepeat =
+        getenv("TRITON_DISABLE_LOAD_STORE_OPT") != nullptr ||
+        op.getIsVolatile();
 #ifdef __MCTLE__
     auto ptrTensorTy = dyn_cast<RankedTensorType>(ptr.getType());
     auto ptrElemTy = ptrTensorTy
@@ -312,6 +274,25 @@ struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
                          : PointerType();
     bool isSharedTensorPtr =
         ptrElemTy && isSharedFamilyAddressSpace(ptrElemTy.getAddressSpace());
+    if (isSharedTensorPtr) {
+      disableConstancyRepeat = true;
+    }
+#endif
+    unsigned numElems = getTotalElemsPerThread(ptr.getType());
+    unsigned constRepeatPerThread =
+        disableConstancyRepeat ? 1
+                               : getThreadConstRepeatTimes(ptr, mask, other);
+    auto contiguityPerConstArray = op.getContiguityInterConstGroup();
+    unsigned vec;
+    if (!disableConstancyRepeat && contiguityPerConstArray.size() > 0) {
+      assert(contiguityPerConstArray[0] > 0 &&
+             "contiguityPerConstArray can't be zero,contiguityPerConstArray is "
+             "either null or bigger than zero");
+      vec = getVectorSize(ptr, contiguityPerConstArray, constRepeatPerThread);
+    } else {
+      vec = getVectorSize(ptr);
+    }
+#ifdef __MCTLE__
     if (!llMask && isSharedTensorPtr) {
       // For TLE local/shared pointer chains, AxisInfo contiguity can be
       // conservative on packed contiguous lanes. The layout hint may recover
@@ -322,14 +303,16 @@ struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
       vec = std::max(vec, alignmentBound);
     }
 #endif
-    unsigned numElems = getTotalElemsPerThread(ptr.getType());
-    unsigned constRepeatPerThread = getThreadConstRepeatTimes(ptr);
     if (llMask) {
-      LLVM_DEBUG(DBGS() << "vec = " << vec
-                        << " mask_alignment = " << getMaskAlignment(mask));
-      vec = std::min<size_t>(vec, getMaskAlignment(mask));
-      constRepeatPerThread =
-          std::min<unsigned>(constRepeatPerThread, getMaskAlignment(mask));
+      unsigned maskAlign = getMaskAlignment(mask);
+      LLVM_DEBUG(DBGS() << "vec = " << vec << " mask_alignment = " << maskAlign);
+      // constRepeatPerThread already accounts for mask constancy along order[0].
+      // Bound vec so stride = vec * constRepeatPerThread never exceeds maskAlign.
+      unsigned maxVecForMask =
+          constRepeatPerThread > 1
+              ? std::max<unsigned>(1, maskAlign / constRepeatPerThread)
+              : maskAlign;
+      vec = std::min<size_t>(vec, maxVecForMask);
       LLVM_DEBUG(llvm::dbgs() << " vec = " << vec << '\n');
     }
 
@@ -408,8 +391,8 @@ struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
       if (auto canonicalVecStart = getCanonicalIndex(vecStart, regMask);
           vecStart != canonicalVecStart) {
         // For redundant registers, refer back to the canonical load
-        for (auto iVec = 0; iVec < vec; ++iVec) {
-          loadedVals.push_back(loadedVals[canonicalVecStart + iVec]);
+        for (int i = 0; i < stride; ++i) {
+          loadedVals.push_back(loadedVals[canonicalVecStart + i]);
         }
         continue;
       }
@@ -531,7 +514,8 @@ struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
                   vec_values = otherVal;
                 } else {
                   for (size_t elemIndex = 0; elemIndex < vec; elemIndex++) {
-                    size_t elemOffset = vecStart + elemIndex;
+                    size_t elemOffset =
+                        vecStart + elemIndex * constRepeatPerThread;
                     Value otherVal = other ? otherElems[elemOffset] : zeroVal;
                     vec_values = b.insert_element(retTy, vec_values, otherVal,
                                                   b.i32_val(elemIndex));

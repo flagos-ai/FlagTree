@@ -4,6 +4,11 @@
 #include "triton/Analysis/AxisInfo.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "triton/Tools/Sys/GetEnv.hpp"
+#include "llvm/ADT/STLExtras.h"
+#include <algorithm>
+#include <cctype>
+#include <string>
 
 using namespace mlir;
 using ::mlir::triton::gpu::BlockedEncodingAttr;
@@ -13,6 +18,85 @@ namespace ttg = triton::gpu;
 namespace tt = triton;
 using namespace triton;
 namespace maca {
+
+// Parse TRITON_DISABLE_CONSTANCY_LOAD_LAYOUT_OPT with the same boolean
+// semantics as Python knobs.env_bool (py_getenv_bool / is_truthy):
+// unset, "", "0", "false", "off", "no", "n" -> false (opt enabled);
+// "1", "true", "on", "yes", "y" (case-insensitive) -> true (opt disabled).
+inline bool isConstancyLoadLayoutOptDisabled() {
+  std::string val = ::mlir::triton::tools::getStrEnv(
+      "TRITON_DISABLE_CONSTANCY_LOAD_LAYOUT_OPT");
+  std::transform(val.begin(), val.end(), val.begin(), [](unsigned char c) {
+    return static_cast<char>(std::tolower(c));
+  });
+  return val == "1" || val == "y" || val == "on" || val == "yes" ||
+         val == "true";
+}
+
+// Return how many consecutive elements in `unpackLLElements(ptr)` within one
+// thread share the same pointer address (and, when present, mask and `other`
+// fill value) along `order[0]`.
+inline unsigned getThreadConstRepeatTimes(
+    Value ptr, ::mlir::triton::ModuleAxisInfoAnalysis &axisInfoAnalysis,
+    Value mask = Value(), Value other = Value()) {
+  if (isConstancyLoadLayoutOptDisabled())
+    return 1;
+  auto tensorTy = dyn_cast<RankedTensorType>(ptr.getType());
+  if (!tensorTy)
+    return 1;
+  auto blockEncoding =
+      dyn_cast<::mlir::triton::gpu::BlockedEncodingAttr>(tensorTy.getEncoding());
+  if (!blockEncoding)
+    return 1;
+  auto *axisInfo = axisInfoAnalysis.getAxisInfo(ptr);
+  if (!axisInfo)
+    return 1;
+  auto order = blockEncoding.getOrder();
+  if (order.empty())
+    return 1;
+  unsigned dim = order[0];
+  if (dim >= static_cast<unsigned>(axisInfo->getRank()))
+    return 1;
+  auto sizePerThreadVec = blockEncoding.getSizePerThread();
+  auto shapePerCTA = ::mlir::triton::gpu::getShapePerCTA(tensorTy);
+  auto shapePerCTATile = ::mlir::triton::gpu::getShapePerCTATile(tensorTy);
+  int64_t sizePerThread =
+      std::min<int64_t>(sizePerThreadVec[dim], shapePerCTA[dim]);
+  int64_t constancy =
+      std::min<int64_t>(axisInfo->getConstancy(dim), shapePerCTA[dim]);
+  if (mask) {
+    auto *maskInfo = axisInfoAnalysis.getAxisInfo(mask);
+    if (!maskInfo || dim >= static_cast<unsigned>(maskInfo->getRank()))
+      return 1;
+    constancy = std::min<int64_t>(constancy, maskInfo->getConstancy(dim));
+  }
+  if (other) {
+    auto *otherInfo = axisInfoAnalysis.getAxisInfo(other);
+    if (!otherInfo || dim >= static_cast<unsigned>(otherInfo->getRank()))
+      return 1;
+    constancy = std::min<int64_t>(constancy, otherInfo->getConstancy(dim));
+  }
+  if (constancy <= 1 || sizePerThread <= 0)
+    return 1;
+  int64_t ctaTile = shapePerCTATile[dim];
+  if (sizePerThread == 1) {
+    // CTA-tile repetitions along order[0] occupy the lowest register bits only
+    // when no other dimension has sizePerThread > 1 (otherwise other dims
+    // occupy lower register bits before CTA-tile repetitions).
+    bool allSizePerThreadOne =
+        llvm::all_of(sizePerThreadVec, [](unsigned s) { return s == 1; });
+    if (allSizePerThreadOne && ctaTile > 0 && constancy > ctaTile &&
+        constancy % ctaTile == 0) {
+      return static_cast<unsigned>(constancy / ctaTile);
+    }
+    return 1;
+  }
+  if (constancy > sizePerThread && constancy % sizePerThread == 0)
+    return static_cast<unsigned>(sizePerThread);
+  if (sizePerThread % constancy != 0)
+    return 1;
+  return static_cast<unsigned>(constancy);
+}
 
 // Linearize supposing order is [0, 1, .. , n]
 template <typename T>

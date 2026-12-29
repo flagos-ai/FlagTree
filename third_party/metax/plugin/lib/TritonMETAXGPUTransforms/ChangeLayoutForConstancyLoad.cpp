@@ -8,6 +8,7 @@
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SetVector.h"
+#include "llvm/Support/MathExtras.h"
 #include <memory>
 using namespace mlir;
 using triton::DotOp;
@@ -98,10 +99,12 @@ private:
       }
     }
     auto op = v.getDefiningOp();
+    if (!op)
+      return 1;
     if (auto broadcastOp = dyn_cast<tt::BroadcastOp>(op)) {
-      auto srcTy = cast<RankedTensorType>(broadcastOp.getSrc().getType());
+      auto srcTy = dyn_cast<RankedTensorType>(broadcastOp.getSrc().getType());
       if (!srcTy)
-        return -1;
+        return 1;
       auto srcOrder = ttg::getOrder(srcTy);
       // if broadcast along dim, meaning constant value along dim, so
       // contiguityInterConstGroup = 1 for example, dim=1, %3 = broadcast %1
@@ -149,11 +152,23 @@ private:
       // contiguityInterConstGroup_of_%1 = contiguity_of_%0 / cst_value
       Value lhs = divOp.getLhs();
       Value rhs = divOp.getRhs();
-      if (auto constOp = dyn_cast<arith::ConstantOp>(rhs.getDefiningOp())) {
-        tt::AxisInfo &constAxisInfo = *(axisInfoAnalysis.getAxisInfo(rhs));
-        int constVal = constAxisInfo.getConstantValue().value();
-        tt::AxisInfo &dividedAxisInfo = *(axisInfoAnalysis.getAxisInfo(lhs));
-        return dividedAxisInfo.getContiguity()[dim] / constVal;
+      if (auto constOp =
+              dyn_cast_or_null<arith::ConstantOp>(rhs.getDefiningOp())) {
+        auto *constAxisInfo = axisInfoAnalysis.getAxisInfo(rhs);
+        if (!constAxisInfo)
+          return 1;
+        auto constValOpt = constAxisInfo->getConstantValue();
+        if (!constValOpt.has_value())
+          return 1;
+        int64_t constVal = *constValOpt;
+        if (constVal <= 0 || !llvm::isPowerOf2_64(constVal))
+          return 1;
+        auto *dividedAxisInfo = axisInfoAnalysis.getAxisInfo(lhs);
+        if (!dividedAxisInfo ||
+            dim >= static_cast<int>(dividedAxisInfo->getRank()))
+          return 1;
+        return std::max<int>(1,
+                             dividedAxisInfo->getContiguity()[dim] / constVal);
       } else {
         return 1;
       }

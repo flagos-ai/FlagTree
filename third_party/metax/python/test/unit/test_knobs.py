@@ -287,3 +287,43 @@ def test_opt_bool(fresh_knobs, monkeypatch):
     assert fresh_knobs.amd.use_block_pingpong
     monkeypatch.delenv("TRITON_HIP_USE_BLOCK_PINGPONG")
     assert fresh_knobs.amd.use_block_pingpong is None
+
+
+@pytest.mark.parametrize(
+    "raw_value, expected",
+    [
+        (None, False),
+        ("", False),
+        ("0", False),
+        ("false", False),
+        ("FALSE", False),
+        ("off", False),
+        ("no", False),
+        ("n", False),
+        ("1", True),
+        ("true", True),
+        ("TRUE", True),
+        ("on", True),
+        ("yes", True),
+        ("y", True),
+    ],
+)
+def test_metax_constancy_load_opt_knob_and_cache_env(fresh_knobs, monkeypatch, raw_value, expected):
+    from triton._C.libtriton import get_cache_invalidating_env_vars
+
+    if raw_value is None:
+        monkeypatch.delenv("TRITON_DISABLE_CONSTANCY_LOAD_LAYOUT_OPT", raising=False)
+    else:
+        monkeypatch.setenv("TRITON_DISABLE_CONSTANCY_LOAD_LAYOUT_OPT", raw_value)
+
+    assert fresh_knobs.metax.disable_constancy_load_layout_opt is expected
+
+    env_vars = get_cache_invalidating_env_vars()
+    if raw_value in (None, ""):
+        assert "TRITON_DISABLE_CONSTANCY_LOAD_LAYOUT_OPT" not in env_vars
+    elif raw_value.lower() in ("1", "true", "on"):
+        assert env_vars["TRITON_DISABLE_CONSTANCY_LOAD_LAYOUT_OPT"] == "true"
+    elif raw_value.lower() in ("0", "false", "off"):
+        assert env_vars["TRITON_DISABLE_CONSTANCY_LOAD_LAYOUT_OPT"] == "false"
+    else:
+        assert env_vars["TRITON_DISABLE_CONSTANCY_LOAD_LAYOUT_OPT"] == raw_value
