@@ -107,20 +107,18 @@ tle.gpu.* -> tile.* / !tile.buf -> CommonIRToTTGIR -> 原生 TTGIR
 
 默认情况下，`enflame` / `hcu` / `iluvatar` / `metax` / `mthreads` 构建会自动下载
 [FLIR](https://github.com/flagos-ai/flir) 到 `third_party/flir`，并编译 CommonIR 支持。
-`ascend` 和 `tsingmicro` 构建也依赖 FLIR。NVIDIA 与 AMD 构建默认不编译 CommonIR；如需在 NVIDIA 上启用，
-请在安装时设置 `FLAGTREE_COMMON_IR=1`：
+`ascend` 和 `tsingmicro` 构建也依赖 FLIR。包含 NVIDIA 后端的默认构建会编入 CommonIR，单独的 AMD 构建默认关闭。
+在 NVIDIA 上可直接构建并运行示例：
 
 ```bash
-FLAGTREE_COMMON_IR=1 python -m pip install -e . --no-build-isolation
+python -m pip install -e . --no-build-isolation
 python test/CommonIR/native_matmul_gpu.py
 ```
 
-- **构建期**：`FLAGTREE_COMMON_IR=0` 可跳过 CommonIR 的编译（NVIDIA / AMD 默认即为关闭）。
+- **构建期**：`FLAGTREE_COMMON_IR=0` 可跳过 CommonIR 的编译。
 - **运行期**：构建中已包含 CommonIR 支持时，**默认走 CommonIR 路径**；如需退回原生
   TTGIR 路径，请在启动进程前设置 `FLAGTREE_COMMON_IR=0`。若构建未包含 CommonIR，
   运行期始终走原生路径，该变量不起作用。
-
-> 注：NVIDIA 的 CommonIR 适配仍在进行中，当前暂未默认开启，后续 PR 会恢复。
 
 支持的 GPU buffer 形式如下：
 

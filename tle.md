@@ -111,23 +111,19 @@ By default the `enflame` / `hcu` / `iluvatar` / `metax` / `mthreads` builds
 automatically download [FLIR](https://github.com/flagos-ai/flir) into
 `third_party/flir` and compile CommonIR support. The `ascend` and `tsingmicro` builds also
 use FLIR.
-The NVIDIA and AMD builds do not compile CommonIR by default; to enable it on
-NVIDIA, opt in at install time:
+The default build with the NVIDIA backend includes CommonIR. AMD-only builds
+keep it disabled by default. To build and run the NVIDIA example:
 
 ```bash
-FLAGTREE_COMMON_IR=1 python -m pip install -e . --no-build-isolation
+python -m pip install -e . --no-build-isolation
 python test/CommonIR/native_matmul_gpu.py
 ```
 
-- **Build time**: `FLAGTREE_COMMON_IR=0` skips compiling CommonIR (already the
-  default for NVIDIA / AMD).
+- **Build time**: `FLAGTREE_COMMON_IR=0` skips compiling CommonIR.
 - **Runtime**: a build that includes CommonIR support uses the **CommonIR path by
   default**. Set `FLAGTREE_COMMON_IR=0` before starting a process to fall back to
   the native TTGIR path. A build without CommonIR support always uses the native
   path and this variable has no effect.
-
-> Note: NVIDIA's CommonIR adaptation is still in progress; it is currently not
-> enabled by default and a follow-up PR will restore it.
 
 Supported GPU buffer forms are:
 
