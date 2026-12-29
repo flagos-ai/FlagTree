@@ -27,7 +27,7 @@ class FlagcxRuntimeConfig:
 
     def _get_flagcx_wheel_path(self):
         spec = PathFinder.find_spec("flagcx", sys.path)
-        return Path(spec.origin).parent if spec is not None else None
+        return Path(spec.origin).parent if spec is not None and spec.origin else None
 
     def _host_bindings_available(self):
         for key in ("USE_FLAGCX", "USE_DIST", "USE_DISTRIBUTED", "USE_TLE_DIST", "USE_TLE_DISTRIBUTED"):
@@ -39,27 +39,12 @@ class FlagcxRuntimeConfig:
         return ((Path(__file__).parent / "flagcx_wrapper.py").is_file()
                 and (self.triton_path / "experimental/tle/language/flagcx_wrapper.py").is_file())
 
-    def _probe_bitcode(self):
-        for path in (
-                os.environ.get("FLAGCX_BITCODE_PATH"),
-                Path(__file__).parent / "lib" / self.bt_name,
-        ):
-            if path and Path(path).is_file():
-                return True
-        return False
-
     def get_needed_package(self):
         return (self.bt_name, self.shared_name, self.include_name)
 
     def __init__(self, path_order=0):
         self.flagcx_whl_path = self._get_flagcx_wheel_path()
         self._find_flagcx_module_path()
-        self.is_available = self._host_bindings_available()
-        if not self.is_available and not self._probe_bitcode():
-            self.bitcode_path = None
-            self.shared_lib_path = None
-            self.include_path = None
-            return
         try:
             self.bitcode_path = self._get_bitcode_paths()[path_order]
         except RuntimeError:
@@ -74,7 +59,7 @@ class FlagcxRuntimeConfig:
             self.include_path = None
         # Device linking only uses bitcode_path. The host helper imports the
         # two wrappers and needs both a shared library and headers.
-        self.is_available = self.is_available and bool(self.shared_lib_path and self.include_path)
+        self.is_available = bool(self.shared_lib_path and self.include_path and self._host_bindings_available())
 
     def _check_path_available(self, paths, name):
         available_paths = [Path(p) for p in paths if p and Path(p).exists()]

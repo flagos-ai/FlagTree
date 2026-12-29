@@ -1796,12 +1796,14 @@ def _create_transfer_remote_pointer(ctx, shard_id, scope, space, dtype, coopkind
 
     src_mem = _parse_src_arg(builder, ctx, 0)
     comm = _parse_src_arg(builder, ctx, 1)
+    if src_mem is None or comm is None:
+        raise TypeError("remote copy requires explicit (memory, communicator) handles on this backend")
     options = {}
     if signal_slot is not None:
         if order is not None and order != _require_memory_order("relaxed"):
             raise ValueError("a signaled network PUT requires relaxed order")
-        if isinstance(signal_slot,
-                      tl.tensor) and signal_slot.dtype.is_int() and signal_slot.dtype.primitive_bitwidth > 32:
+        if (isinstance(signal_slot, tl.tensor) and signal_slot.dtype.is_int()
+                and signal_slot.dtype.primitive_bitwidth > 32):
             raise TypeError("signal_slot must fit in i32 without truncation")
         options["signal_slot"] = _normalize_signal_scalar(signal_slot, "signal_slot", tl.int32, _semantic).handle
     if local_mem is not None:
@@ -1866,7 +1868,8 @@ def remote(
     Copy mode is selected by `space="node"`. For `space="device"`, use
     `mode="copy"` or set `FLAGCX_LOAD=ON` on the NVIDIA backend.
     In copy mode, pass a registered-memory `DistributedRtContext` or a pair
-    of scalar 64-bit device handles `(memory, communicator)`. A local load
+    of scalar 64-bit device handles `(memory, communicator)`. MUSA copies
+    require the runtime handle pair. A local load
     and a store through the marker perform a put. Reversing the copy
     performs a get. The local buffer must be a kernel pointer argument.
     For `space="node"`, use `local_mem` to supply a separate local
@@ -1908,7 +1911,12 @@ def remote(
     The default space is cluster for GPU shared memory and device for
     Ascend SHMEM.
     """
+    signal_slot = tl._unwrap_if_constexpr(signal_slot)
+    local_mem = tl._unwrap_if_constexpr(local_mem)
     lower = _distributed_lowering(_semantic, "tle.remote")
+    if signal_slot is not None or local_mem is not None:
+        if lower is not None or tl._unwrap_if_constexpr(space) != "node":
+            raise TypeError("signal_slot and local_mem require node space with FlagCX copy support")
     if lower is not None:
         return lower(tensor, shard_id, scope, None if space is _DEFAULT_REMOTE_SPACE else space, dtype, offset,
                      coopkind=coopkind, context_id=context_id, _semantic=_semantic)
@@ -1930,10 +1938,6 @@ def remote(
     scope = tl._unwrap_if_constexpr(scope)
     offset = tl._unwrap_if_constexpr(offset)
     order = tl._unwrap_if_constexpr(order)
-    signal_slot = tl._unwrap_if_constexpr(signal_slot)
-    local_mem = tl._unwrap_if_constexpr(local_mem)
-    if space != "node" and (signal_slot is not None or local_mem is not None):
-        raise TypeError("signal_slot and local_mem require node space")
     if (space == "node" or mode == "copy"
             or (space == "device" and getattr(_semantic.builder.options, "flagcx_load", False))):
         if offset is not None:

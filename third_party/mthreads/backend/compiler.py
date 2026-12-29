@@ -839,12 +839,13 @@ def _llc_extra_options(metadata: Dict[str, object], options: "MUSAOptions", capa
     return opts
 
 
-def _codegen_opt_level(options, metadata, capability, llc_major):
+def _codegen_opt_level(options: "MUSAOptions", metadata: Dict[str, object], capability: int,
+                       llc_major: Optional[int]) -> str:
     # MP31 llc 14 fails to select a system-scope atomic i64 load at -O0.
     # Use normal optimized lowering for that operation. Other FlagCX kernels
     # keep the existing workaround for optimized codegen crashes.
-    if metadata.get("uses_flagcx") and not (capability == 31 and llc_major == 14
-                                            and metadata.get("flagcx_system_i64_load")):
+    needs_optimized_load = capability == 31 and llc_major == 14 and metadata.get("flagcx_system_i64_load")
+    if metadata.get("uses_flagcx") and not needs_optimized_load:
         return "-O0"
     return _llc_opt_level(options)
 
@@ -1501,12 +1502,11 @@ class MUSABackend(BaseBackend):
             print(ir_text)
 
         capability = _capability_from_arch(arch)
-        llc_opt_level = _codegen_opt_level(opt, metadata, capability, llc_major)
         llc_opts = [
             "-march=mtgpu",
             f"-mcpu=mp_{capability}",
             *_llc_opaque_pointer_options(llc_major),
-            llc_opt_level,
+            _codegen_opt_level(opt, metadata, capability, llc_major),
             "-filetype=obj",
         ]
         if not metadata.get("uses_flagcx"):
@@ -1537,7 +1537,7 @@ class MUSABackend(BaseBackend):
                     "-march=mtgpu",
                     f"-mcpu=mp_{capability}",
                     *_llc_opaque_pointer_options(llc_asm_major),
-                    llc_opt_level,
+                    _codegen_opt_level(opt, metadata, capability, llc_asm_major),
                     "-filetype=asm",
                     "-o",
                     str(asm_file),

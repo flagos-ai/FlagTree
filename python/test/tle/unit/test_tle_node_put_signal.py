@@ -1,6 +1,7 @@
 """MUSA remote pointers and network PUTs. No device or registered allocation is needed."""
 
 import re
+from pathlib import Path
 
 import pytest
 import triton
@@ -36,6 +37,9 @@ def _peer_store(buffer, mem, comm, peer):
 
 def _lower(monkeypatch, kernel, signature, **constants):
     from triton.backends.mthreads import compiler
+
+    if not hasattr(libtriton.mthreads, "tle"):
+        pytest.skip("requires MUSA built with TLE and FlagCX")
 
     # Inspect the actual transport call before device bitcode is linked and inlined.
     monkeypatch.setattr(compiler, "link_flagcx", None)
@@ -116,6 +120,7 @@ def test_device_pointer_is_not_a_network_copy(monkeypatch):
     ({"space": "device"}, "require node space"),
     ({"space": "device", "signal": False}, "require node space"),
     ({"mem": "i32"}, "scalar 64-bit integer handles"),
+    ({"comm": "i32"}, "scalar 64-bit integer handles"),
     ({"local": "i32"}, "local_mem must be a scalar 64-bit"),
     ({"slot": "fp32"}, "signal_slot must be an integer scalar"),
     ({"slot": "i64"}, "without truncation"),
@@ -151,14 +156,24 @@ def test_invalid_constant_slot(monkeypatch, slot, error):
         _lower(monkeypatch, _single_word, dict(buffer="*i64", mem="u64", comm="u64", peer="i32"), SLOT=slot)
 
 
-def test_bitcode_without_host_bindings(monkeypatch, tmp_path):
+@pytest.mark.parametrize("source", ["env", "wheel"])
+def test_bitcode_without_host_bindings(monkeypatch, tmp_path, source):
     from triton.backends.mthreads import distributed
 
-    bitcode = tmp_path / "device.bc"
+    for key in ("FLAGCX_MODULE_PATH", "FLAGCX_PATH", "FLAGCX_BITCODE_PATH"):
+        monkeypatch.delenv(key, raising=False)
+    if source == "wheel":
+        package = tmp_path / "flagcx"
+        (package / "lib").mkdir(parents=True)
+        (package / "__init__.py").touch()
+        monkeypatch.syspath_prepend(str(tmp_path))
+        bitcode = package / "lib" / "libflagcx_device.bc"
+    else:
+        bitcode = tmp_path / "device.bc"
+        monkeypatch.setenv("FLAGCX_BITCODE_PATH", str(bitcode))
     bitcode.touch()
     lib = tmp_path / "libflagcx.so"
     lib.touch()
-    monkeypatch.setenv("FLAGCX_BITCODE_PATH", str(bitcode))
     monkeypatch.setenv("FLAGCX_LIB_PATH", str(lib))
     monkeypatch.setenv("FLAGCX_INCLUDE_PATH", str(tmp_path))
     monkeypatch.setattr(distributed.FlagcxRuntimeConfig, "triton_path", tmp_path)
@@ -181,3 +196,23 @@ def test_flagcx_codegen_level():
     assert _codegen_opt_level(options, {}, 31, 14) == "-O2"
     custom = backend.parse_options({"llc_options": "-O1"})
     assert _codegen_opt_level(custom, transfer, 31, 14) == "-O1"
+
+
+def test_flagcx_codegen_uses_each_llc_version(monkeypatch):
+    from triton.backends.mthreads import compiler
+
+    commands = {}
+
+    def record_command(name, cmd, **kwargs):
+        commands[name] = cmd
+        Path(cmd[cmd.index("-o") + 1]).touch()
+
+    monkeypatch.setattr(compiler, "_resolve_toolchain_paths", lambda opt: ("llc20", "ld.lld", "llc14"))
+    monkeypatch.setattr(compiler, "_detect_llvm_major_version", {"llc20": 20, "llc14": 14}.__getitem__)
+    monkeypatch.setattr(compiler, "_run_tool_command", record_command)
+    backend = make_backend(GPUTarget("musa", 31, 32))
+    options = backend.parse_options({"llc_options": ""})
+    metadata = {"uses_flagcx": True, "flagcx_system_i64_load": True}
+    backend.make_mubin("define void @kernel() { ret void }", metadata, options, options.arch)
+    assert "-O0" in commands["llc"]
+    assert "-O2" in commands["llc-asm"]
