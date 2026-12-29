@@ -74,10 +74,7 @@ submodule_registrar = SubmoduleRegistrar(submodules=(
         "name": "flagmega", "url": "https://github.com/flagos-ai/FlagMega.git", "commit_id":
         "d663a6ae433eb4b39774f3fbd28a43547b30bbd9"
     },
-    {
-        "name": "FlagPrism", "url": "https://github.com/zhangnju/FlagPrism.git", "commit_id":
-        "7c65d4255fa129eb25a0271f4147ced450e26961"
-    },
+    {"name": "FlagPrism", "url": "https://github.com/flagos-ai/FlagPrism.git"},
     {
         "name": "AscendNPU-IR", "url": "https://github.com/Ascend/AscendNPU-IR.git", "relative_path":
         "ascend/AscendNPU-IR", "commit_id": "efb7141581c009bbd1d676b18941ed15ede62a68"
