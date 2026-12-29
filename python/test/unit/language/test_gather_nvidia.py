@@ -111,10 +111,16 @@ def test_permuted_warp_replica(device, warp_bit):
     assert kernel.metadata.shared == 0
 
 
-def test_misaligned_replica(device):
+@pytest.mark.parametrize("sliced", [False, True])
+def test_misaligned_replica(device, sliced):
     # Warp 1 XORs the low register bit. A vector load starting at
     # x[2*i + 1] would be misaligned and would fetch the wrong neighbor.
-    src = gl.DistributedLinearLayout([[1]], [[2], [4], [8], [16], [32]], [[1]], [], [64])
+    bits = [2, 4, 8, 16, 32]
+    if sliced:
+        parent = gl.DistributedLinearLayout([[1, 0], [0, 1]], [[0, bit] for bit in bits], [[0, 1]], [], [2, 64])
+        src = gl.SliceLayout(0, parent)
+    else:
+        src = gl.DistributedLinearLayout([[1]], [[bit] for bit in bits], [[1]], [], [64])
     dst = gl.DistributedLinearLayout([], [[1], [2], [4], [8], [16]], [[32]], [], [64])
     x = torch.arange(64, dtype=torch.int32, device=device)
     index = (x * 7 + 1) & 31

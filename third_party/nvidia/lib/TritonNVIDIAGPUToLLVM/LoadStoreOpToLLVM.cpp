@@ -201,8 +201,11 @@ struct LoadStoreConversionBase {
     // lane or warp basis. Then the first vector may be naturally aligned
     // while other replicas start partway through it. Bound the width by
     // the contiguous run common to every physical starting position.
-    if (auto linear = dyn_cast<ttg::LinearEncodingAttr>(tensorTy.getEncoding());
-        linear && contiguity > 1) {
+    // Resolve the actual tensor shape first. A slice may hide a linear
+    // parent, and removing a dimension can change the minor axis.
+    if (contiguity > 1 && isa<ttg::LinearEncodingAttr, ttg::SliceEncodingAttr>(
+                              tensorTy.getEncoding())) {
+      auto linear = ttg::toLinearEncoding(tensorTy);
       auto layout = linear.getLinearLayout();
       unsigned minor = linear.getOrder().front();
       if (minor != 0) {
