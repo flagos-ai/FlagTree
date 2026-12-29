@@ -72,10 +72,10 @@ def test_guard_is_per_use(device):
 
 
 @gluon.jit
-def _linear_gather(x, index, output, SRC: gl.constexpr, DST: gl.constexpr, Q: gl.constexpr):
-    src = gl.arange(0, 32, layout=SRC)
+def _linear_gather(x, index, output, SRC: gl.constexpr, DST: gl.constexpr, S: gl.constexpr, Q: gl.constexpr):
+    src = gl.arange(0, 2 * S, layout=SRC)
     dst = gl.arange(0, 2 * Q, layout=DST)
-    values = gl.load(x + src).reshape((2, 16))
+    values = gl.load(x + src).reshape((2, S))
     indices = gl.load(index + dst).reshape((2, Q))
     gl.store(output + dst, gl.gather(values, indices, axis=1).reshape((2 * Q, )))
 
@@ -89,7 +89,7 @@ def test_replicated_row_bit(device):
     x = torch.arange(32, dtype=torch.int32, device=device)
     index = (x * 7 + 1) & 15
     out = torch.empty_like(x)
-    kernel = _linear_gather[(1, )](x, index, out, src, dst, 16, num_warps=1)
+    kernel = _linear_gather[(1, )](x, index, out, src, dst, 16, 16, num_warps=1)
     ref = torch.gather(x.reshape(2, 16), 1, index.reshape(2, 16).long())
     torch.testing.assert_close(out, ref.flatten(), rtol=0, atol=0)
     assert kernel.metadata.shared == 0
@@ -105,8 +105,22 @@ def test_permuted_warp_replica(device, warp_bit):
     x = torch.arange(32, dtype=torch.int32, device=device)
     index = (torch.arange(64, dtype=torch.int32, device=device) * 7 + 1) & 15
     out = torch.empty_like(index)
-    kernel = _linear_gather[(1, )](x, index, out, src, dst, 32, num_warps=2)
+    kernel = _linear_gather[(1, )](x, index, out, src, dst, 16, 32, num_warps=2)
     ref = torch.gather(x.reshape(2, 16), 1, index.reshape(2, 32).long())
+    torch.testing.assert_close(out, ref.flatten(), rtol=0, atol=0)
+    assert kernel.metadata.shared == 0
+
+
+def test_misaligned_replica(device):
+    # Warp 1 XORs the low register bit. A vector load starting at
+    # x[2*i + 1] would be misaligned and would fetch the wrong neighbor.
+    src = gl.DistributedLinearLayout([[1]], [[2], [4], [8], [16], [32]], [[1]], [], [64])
+    dst = gl.DistributedLinearLayout([], [[1], [2], [4], [8], [16]], [[32]], [], [64])
+    x = torch.arange(64, dtype=torch.int32, device=device)
+    index = (x * 7 + 1) & 31
+    out = torch.empty_like(x)
+    kernel = _linear_gather[(1, )](x, index, out, src, dst, 32, 32, num_warps=2)
+    ref = torch.gather(x.reshape(2, 32), 1, index.reshape(2, 32).long())
     torch.testing.assert_close(out, ref.flatten(), rtol=0, atol=0)
     assert kernel.metadata.shared == 0
 

@@ -197,6 +197,22 @@ struct LoadStoreConversionBase {
     if (!tensorTy)
       return 1;
     auto contiguity = getContiguity(ptr);
+    // A linear layout can repeat a low register bit in another register,
+    // lane or warp basis. Then the first vector may be naturally aligned
+    // while other replicas start partway through it. Bound the width by
+    // the contiguous run common to every physical starting position.
+    if (auto linear = dyn_cast<ttg::LinearEncodingAttr>(tensorTy.getEncoding());
+        linear && contiguity > 1) {
+      auto layout = linear.getLinearLayout();
+      unsigned minor = linear.getOrder().front();
+      if (minor != 0) {
+        auto dims = llvm::to_vector(layout.getOutDimNames());
+        std::swap(dims[0], dims[minor]);
+        layout = layout.transposeOuts(dims);
+      }
+      contiguity =
+          std::min<unsigned>(contiguity, layout.getNumConsecutiveInOut());
+    }
     auto pointeeBitWidth = triton::getPointeeBitWidth(tensorTy);
     LDBG("getVectorSize contiguity = " << contiguity << " pointeeBitWidth = "
                                        << pointeeBitWidth);
