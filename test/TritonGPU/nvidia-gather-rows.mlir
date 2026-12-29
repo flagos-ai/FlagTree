@@ -48,4 +48,36 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32, "ttg.thr
     %masked = arith.select %local, %a, %x : tensor<64xi1, #b>, tensor<64xf32, #b>
     tt.return %masked, %b : tensor<64xf32, #b>, tensor<64xf32, #b>
   }
+
+  // The two pairs have the same recurrence except for the last arm of
+  // the select. Assuming a is local makes b look local. That fact must be
+  // forgotten if the backedge for a fails. For m=false, count=2 and i=0,
+  // the second query reads element 33 in the other warp.
+  // CHECK-LABEL: @loop_carried_indices
+  // CHECK: tt.gather {{.*}} {axis = 1 : i32
+  // CHECK: tt.gather {{.*}} {axis = 0 : i32}
+  // CHECK: tt.return
+  tt.func private @loop_carried_indices(%x: tensor<64xi32, #b>, %m: tensor<64xi1, #b>, %count: index) -> (tensor<64xi32, #b>, tensor<64xi32, #b>) {
+    %zero = arith.constant 0 : index
+    %step = arith.constant 1 : index
+    %i = tt.make_range {start = 0 : i32, end = 64 : i32} : tensor<64xi32, #b>
+    %one = arith.constant dense<1> : tensor<64xi32, #b>
+    %width = arith.constant dense<32> : tensor<64xi32, #b>
+    %near = arith.xori %i, %one : tensor<64xi32, #b>
+    %far = arith.xori %i, %width : tensor<64xi32, #b>
+    %r:4 = scf.for %iv = %zero to %count step %step iter_args(
+        %p = %i, %q = %near, %a = %i, %b = %near
+    ) -> (tensor<64xi32, #b>, tensor<64xi32, #b>, tensor<64xi32, #b>, tensor<64xi32, #b>) {
+      %pn = arith.select %m, %q, %near : tensor<64xi1, #b>, tensor<64xi32, #b>
+      %qn = arith.xori %p, %one : tensor<64xi32, #b>
+      %an = arith.select %m, %b, %far : tensor<64xi1, #b>, tensor<64xi32, #b>
+      %bn = arith.xori %a, %one : tensor<64xi32, #b>
+      scf.yield %pn, %qn, %an, %bn : tensor<64xi32, #b>, tensor<64xi32, #b>, tensor<64xi32, #b>, tensor<64xi32, #b>
+    }
+    %lo = arith.minsi %r#2, %i : tensor<64xi32, #b>
+    %j = arith.maxsi %lo, %r#3 : tensor<64xi32, #b>
+    %local = tt.gather %x[%r#0] {axis = 0 : i32} : (tensor<64xi32, #b>, tensor<64xi32, #b>) -> tensor<64xi32, #b>
+    %mixed = tt.gather %x[%j] {axis = 0 : i32} : (tensor<64xi32, #b>, tensor<64xi32, #b>) -> tensor<64xi32, #b>
+    tt.return %local, %mixed : tensor<64xi32, #b>, tensor<64xi32, #b>
+  }
 }

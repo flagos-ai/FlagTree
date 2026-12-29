@@ -29,6 +29,7 @@
 #include "triton/Analysis/ValueBounds.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/Support/KnownBits.h"
 #include "llvm/Support/MathExtras.h"
 
@@ -173,18 +174,23 @@ struct WarpOffsets {
   bool keepsOwner(unsigned mask) const {
     return (mask & ownerBits) == ownerBits;
   }
-  DenseMap<Value, std::optional<Offset>> cache;
+  // A loop can depend on several carried values with overlapping updates.
+  // Keep successful proofs, but roll back everything derived under a failed
+  // induction hypothesis. Retrying such a subtree still costs visits.
+  llvm::MapVector<Value, std::optional<Offset>> cache;
 
-  unsigned depth = 0;
+  static constexpr unsigned maxDepth = 128, maxVisits = 4096;
+  unsigned depth = 0, visits = 0;
   std::optional<Offset> get(Value value) {
     if (auto it = cache.find(value); it != cache.end())
       return it->second;
-    if (depth >= 128)
+    if (depth >= maxDepth || visits >= maxVisits)
       return std::nullopt;
+    ++visits;
     ++depth;
     auto result = infer(value);
     --depth;
-    cache.try_emplace(value, result);
+    cache[value] = result;
     return result;
   }
 
@@ -207,18 +213,22 @@ struct WarpOffsets {
       auto entry = get(loop->initial);
       if (!entry)
         return std::nullopt;
-      // The step may assume the same owner, but no particular lane. Do
-      // not leak speculative facts into the enclosing proof on failure.
-      WarpOffsets step = *this;
-      step.cache[loop->argument] = Offset{warpMask, warpMask};
-      if (auto next = step.get(loop->update))
+      // Assume the same owner, but no particular lane. If the step proves
+      // this invariant, get() replaces the hypothesis with the tighter bound.
+      auto checkpoint = cache.size();
+      cache[value] = Offset{warpMask, warpMask};
+      if (auto next = get(loop->update))
         return Offset{entry->mask | next->mask,
                       std::max(entry->limit, next->limit)};
+      while (cache.size() > checkpoint)
+        cache.pop_back();
       return std::nullopt;
     }
     if (auto choice = getConditionalValues(value)) {
-      auto x = get(choice->onTrue), y = get(choice->onFalse);
-      if (x && y)
+      auto x = get(choice->onTrue);
+      if (!x)
+        return std::nullopt;
+      if (auto y = get(choice->onFalse))
         return Offset{x->mask | y->mask, std::max(x->limit, y->limit)};
     }
     auto *op = value.getDefiningOp();
