@@ -29,8 +29,8 @@ static inline void xpuAssert(int code, const char *file, int line,
   if (code != XPU_SUCCESS) {
     const char *err_msg = triton_xpu_legacy_strerror(code);
     char buf[1024] = {0};
-    sprintf(buf, "%s:%d: %s -> %s(err_code: %d)", file, line, call, err_msg,
-            code);
+    snprintf(buf, sizeof(buf), "%s:%d: %s -> %s(err_code: %d)", file, line,
+             call, err_msg, code);
     PyGILState_STATE gil_state;
     gil_state = PyGILState_Ensure();
     PyErr_SetString(PyExc_RuntimeError, buf);

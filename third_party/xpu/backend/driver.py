@@ -846,8 +846,8 @@ static inline void xpuAssert(int code, const char *file, int line,
    {{
       const char* err_msg = triton_xpu_strerror(code);
       char buf[1024] = {{0}};
-      sprintf(buf, "%s:%d: %s -> %s(err_code: %d)",
-              file, line, call, err_msg, code);
+      snprintf(buf, sizeof(buf), "%s:%d: %s -> %s(err_code: %d)",
+               file, line, call, err_msg, code);
       PyGILState_STATE gil_state;
       gil_state = PyGILState_Ensure();
       PyErr_SetString(PyExc_RuntimeError, buf);
@@ -923,6 +923,9 @@ static inline DevicePtrInfo getPointer(PyObject *obj, int idx) {{
   ptr_info.valid = true;
   if (PyLong_Check(obj)) {{
     ptr_info.dev_ptr = PyLong_AsVoidPtr(obj);
+    if (!ptr_info.dev_ptr && PyErr_Occurred()) {{
+      ptr_info.valid = false;
+    }}
     return ptr_info;
   }}
   if (obj == Py_None) {{
@@ -930,29 +933,56 @@ static inline DevicePtrInfo getPointer(PyObject *obj, int idx) {{
     return ptr_info;
   }}
   PyObject *ptr = PyObject_GetAttrString(obj, "data_ptr");
-  PyObject *len = PyObject_GetAttrString(obj, "numel");
-  if(ptr && len){{
+  PyObject *len = ptr ? PyObject_GetAttrString(obj, "numel") : NULL;
+  if (ptr && len) {{
     PyObject *empty_tuple = PyTuple_New(0);
+    if (!empty_tuple) {{
+      Py_DECREF(ptr);
+      Py_DECREF(len);
+      ptr_info.valid = false;
+      return ptr_info;
+    }}
     PyObject *ret_ptr = PyObject_Call(ptr, empty_tuple, NULL);
-    PyObject *ret_len = PyObject_Call(len, empty_tuple, NULL);
+    PyObject *ret_len = ret_ptr ? PyObject_Call(len, empty_tuple, NULL) : NULL;
     Py_DECREF(empty_tuple);
     Py_DECREF(ptr);
     Py_DECREF(len);
+    if (!ret_ptr || !ret_len) {{
+      Py_XDECREF(ret_ptr);
+      Py_XDECREF(ret_len);
+      ptr_info.valid = false;
+      return ptr_info;
+    }}
     if (!PyLong_Check(ret_ptr)) {{
+      Py_DECREF(ret_ptr);
+      Py_DECREF(ret_len);
       PyErr_SetString(PyExc_TypeError, "data_ptr method of Pointer object must return 64-bit int");
       ptr_info.valid = false;
       return ptr_info;
     }}
     if (!PyLong_Check(ret_len)) {{
+      Py_DECREF(ret_ptr);
+      Py_DECREF(ret_len);
       PyErr_SetString(PyExc_TypeError, "numel method of Pointer object must return 64-bit int");
       ptr_info.valid = false;
       return ptr_info;
     }}
-    ptr_info.dev_ptr = PyLong_AsVoidPtr(ret_ptr);
-    if(!ptr_info.dev_ptr)
-      return ptr_info;
     void *dev_ptr = PyLong_AsVoidPtr(ret_ptr);
-    int64_t numel = PyLong_AsLong(ret_len);
+    if (!dev_ptr) {{
+      Py_DECREF(ret_ptr);
+      Py_DECREF(ret_len);
+      if (PyErr_Occurred()) {{
+        ptr_info.valid = false;
+      }}
+      return ptr_info;
+    }}
+    int64_t numel = PyLong_AsLongLong(ret_len);
+    Py_DECREF(ret_ptr);
+    Py_DECREF(ret_len);
+    if (numel == -1 && PyErr_Occurred()) {{
+      ptr_info.valid = false;
+      return ptr_info;
+    }}
     if (xpu{xpu_arch}PointerCheck(dev_ptr) == kINVALID) {{
         PyErr_Format(PyExc_ValueError,
                      "Pointer argument (at %d) cannot be accessed from Triton (cpu tensor?)", idx);
@@ -960,11 +990,14 @@ static inline DevicePtrInfo getPointer(PyObject *obj, int idx) {{
     }}
     ptr_info.dev_ptr = dev_ptr;
     ptr_info.numel = numel;
-    Py_DECREF(ret_ptr);  // Thanks ChatGPT!
-    Py_DECREF(ret_len);  // Thanks ChatGPT!
     return ptr_info;
   }}
-  PyErr_SetString(PyExc_TypeError, "Pointer argument must be either uint64 or have data_ptr and numel method");
+  Py_XDECREF(ptr);
+  Py_XDECREF(len);
+  if (PyErr_ExceptionMatches(PyExc_AttributeError)) {{
+    PyErr_Clear();
+    PyErr_SetString(PyExc_TypeError, "Pointer argument must be either uint64 or have data_ptr and numel method");
+  }}
   ptr_info.valid = false;
   return ptr_info;
 }}
@@ -992,12 +1025,15 @@ static PyObject* launch(PyObject* self, PyObject* args) {{
   }}
 
   // extract launch metadata
-  if (launch_enter_hook != Py_None){{
-    PyObject* args = Py_BuildValue("(O)", launch_metadata);
-    PyObject* ret = PyObject_CallObject(launch_enter_hook, args);
-    Py_DECREF(args);
+  if (launch_enter_hook != Py_None) {{
+    PyObject* hook_args = Py_BuildValue("(O)", launch_metadata);
+    if (!hook_args)
+      return NULL;
+    PyObject* ret = PyObject_CallObject(launch_enter_hook, hook_args);
+    Py_DECREF(hook_args);
     if (!ret)
       return NULL;
+    Py_DECREF(ret);
   }}
 
   // raise exception asap
@@ -1009,13 +1045,15 @@ static PyObject* launch(PyObject* self, PyObject* args) {{
     return NULL;
   }}
 
-  if(launch_exit_hook != Py_None){{
-    PyObject* args = Py_BuildValue("(O)", launch_metadata);
-    PyObject* ret = PyObject_CallObject(launch_exit_hook, args);
-    Py_DECREF(args);
+  if (launch_exit_hook != Py_None) {{
+    PyObject* hook_args = Py_BuildValue("(O)", launch_metadata);
+    if (!hook_args)
+      return NULL;
+    PyObject* ret = PyObject_CallObject(launch_exit_hook, hook_args);
+    Py_DECREF(hook_args);
     if (!ret)
       return NULL;
-
+    Py_DECREF(ret);
   }}
 
   // return None
@@ -1024,7 +1062,7 @@ static PyObject* launch(PyObject* self, PyObject* args) {{
 }}
 
 static PyMethodDef ModuleMethods[] = {{
-  {{"launch", (PyCFunction)launch, METH_VARARGS | METH_KEYWORDS, "Entry point for all kernels with this signature"}},
+  {{"launch", launch, METH_VARARGS, "Entry point for all kernels with this signature"}},
   {{NULL, NULL, 0, NULL}} // sentinel
 }};
 
