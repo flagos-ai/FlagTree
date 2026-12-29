@@ -317,7 +317,7 @@ void GatherOpConversion::emitWarpLocalGather(
       if (pack == 1) {
         int32_t reg = registerIndex(i);
         Value value = srcValues[reg];
-        if (!isThreadLocal)
+        if (!isThreadLocal && !plan.selectAtSource)
           value = targetInfo.shuffleIdx(rewriter, loc, value, srcLane);
         consume(reg, value);
         continue;
@@ -336,6 +336,8 @@ void GatherOpConversion::emitWarpLocalGather(
       for (auto [j, value] : llvm::enumerate(values))
         consume(registerIndex(i + j), value);
     }
+    if (plan.selectAtSource)
+      result = targetInfo.shuffleIdx(rewriter, loc, result, srcLane);
     results.push_back(result);
   }
 

@@ -42,6 +42,7 @@ struct GatherPlan {
   GatherScope scope = GatherScope::Shared;
   std::optional<unsigned> registerMask;
   unsigned pack = 1;
+  bool selectAtSource = false;
 };
 
 using GatherPlans = llvm::DenseMap<Operation *, GatherPlan>;

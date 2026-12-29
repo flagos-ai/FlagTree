@@ -1,6 +1,7 @@
 add_triton_library(TritonAnalysis
   AxisInfo.cpp
   Gather.cpp
+  ValueBounds.cpp
   Allocation.cpp
   Membar.cpp
   Alias.cpp

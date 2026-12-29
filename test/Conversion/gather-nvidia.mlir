@@ -68,3 +68,59 @@ tt.func @remap_column(%arg0: tensor<16x4xi32, #blocked1>, %arg1: tensor<8x4xf32,
 }
 
 }
+
+// -----
+
+#b = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [1], order = [0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  // A kernel parameter is uniform. Select one of four source registers
+  // on the sending lane, then send just the selected value.
+  // CHECK-LABEL: @uniform_column
+  // CHECK: llvm.select
+  // CHECK: nvvm.shfl.sync idx
+  // CHECK-NOT: nvvm.shfl
+  // CHECK: llvm.return
+  tt.func @uniform_column(%v: tensor<128xi32, #b>, %k: i32) {
+    %i = tt.splat %k : i32 -> tensor<32xi32, #b>
+    %0 = tt.gather %v[%i] {axis = 0 : i32} : (tensor<128xi32, #b>, tensor<32xi32, #b>) -> tensor<32xi32, #b>
+    tt.return
+  }
+  // CHECK-LABEL: @varying_column
+  // CHECK-COUNT-4: nvvm.shfl.sync idx
+  // CHECK-NOT: nvvm.shfl
+  // CHECK: llvm.return
+  tt.func private @varying_column(%v: tensor<128xi32, #b>, %i: tensor<32xi32, #b>) -> tensor<32xi32, #b> {
+    %0 = tt.gather %v[%i] {axis = 0 : i32} : (tensor<128xi32, #b>, tensor<32xi32, #b>) -> tensor<32xi32, #b>
+    tt.return %0 : tensor<32xi32, #b>
+  }
+}
+
+// -----
+
+#b = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [2], order = [0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  // The 32 sources are replicated. Each warp consumes independent indices.
+  // CHECK-LABEL: @distributed
+  // CHECK-NOT: nvvm.barrier
+  // CHECK: nvvm.shfl.sync idx
+  // CHECK-NOT: nvvm.barrier
+  // CHECK: llvm.return
+  tt.func private @distributed(%v: tensor<32xf32, #b>, %i: tensor<64xi16, #b>) -> tensor<64xf32, #b> {
+    %0 = tt.gather %v[%i] {axis = 0 : i32} : (tensor<32xf32, #b>, tensor<64xi16, #b>) -> tensor<64xf32, #b>
+    tt.return %0 : tensor<64xf32, #b>
+  }
+  // A private scalar argument does not prove uniform participation.
+  // CHECK-LABEL: @conditional
+  // CHECK-NOT: nvvm.shfl
+  // CHECK: nvvm.barrier0
+  // CHECK-NOT: nvvm.shfl
+  // CHECK: llvm.return
+  tt.func private @conditional(%p: i1, %v: tensor<32xf32, #b>, %i: tensor<64xi16, #b>, %fallback: tensor<64xf32, #b>) -> tensor<64xf32, #b> {
+    cf.cond_br %p, ^bb1, ^bb2
+  ^bb1:
+    %0 = tt.gather %v[%i] {axis = 0 : i32} : (tensor<32xf32, #b>, tensor<64xi16, #b>) -> tensor<64xf32, #b>
+    tt.return %0 : tensor<64xf32, #b>
+  ^bb2:
+    tt.return %fallback : tensor<64xf32, #b>
+  }
+}
