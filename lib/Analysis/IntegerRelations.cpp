@@ -427,6 +427,71 @@ bool isStaticPositionFunction(Value value) {
   return q.isStatic(bits);
 }
 
+SmallVector<RegisterChoices> getRegisterChoices(Value index, unsigned slots,
+                                                unsigned lanes,
+                                                ArrayRef<unsigned> order) {
+  auto type = dyn_cast<RankedTensorType>(index.getType());
+  if (!type || !supported(type) || !llvm::isPowerOf2_32(slots) || slots > 32 ||
+      !llvm::isPowerOf2_32(lanes) || type.getNumElements() <= 0 ||
+      type.getNumElements() > INT32_MAX ||
+      uint64_t(slots) * lanes > INT32_MAX ||
+      type.getNumElements() % (slots * lanes))
+    return {};
+  // An unconstrained index can request every slot from every lane.
+  if (lanes > 1 && (!index.getDefiningOp() || index.getDefiningOp<LoadOp>()))
+    return {};
+  unsigned slotBits = llvm::Log2_32(slots);
+  unsigned rowBits = slotBits + llvm::Log2_32(lanes);
+  if (order.size() != rowBits)
+    return {};
+  unsigned seen = 0;
+  for (unsigned i : order) {
+    if (i >= rowBits || (seen & (1u << i)))
+      return {};
+    seen |= 1u << i;
+  }
+  Relations q;
+  Word source = q.get(index);
+  source.resize(32, 0); // Same zero-extension/truncation as the physical index.
+  Word position = q.coordinate(type.getNumElements(), 32);
+  auto hasSlot = [&](const Word &bits, unsigned slot) {
+    Bit cond = 1;
+    for (unsigned b = 0; b < slotBits; ++b) {
+      Bit bit = bits[order[b]];
+      cond = q.choose(cond, slot & (1u << b) ? bit : q.negate(bit), 0);
+    }
+    return cond;
+  };
+  // A source may be local only on the subset of positions that actually
+  // request it. Do not demand lane equality for unrelated alternatives.
+  Bit otherLane = 0;
+  for (unsigned b = slotBits; b < rowBits; ++b) {
+    unsigned i = order[b];
+    otherLane = q.choose(q.different(source[i], position[i]), 1, otherLane);
+  }
+  // Each destination predicate is independent of the chosen source.
+  SmallVector<Bit> destination;
+  for (unsigned d = 0; d < slots; ++d)
+    destination.push_back(hasSlot(position, d));
+  SmallVector<RegisterChoices> result(slots);
+  for (unsigned s = 0; s < slots; ++s) {
+    Bit selected = hasSlot(source, s);
+    if (!selected)
+      continue;
+    for (unsigned d = 0; d < slots; ++d) {
+      Bit used = q.choose(selected, destination[d], 0);
+      if (!used)
+        continue;
+      result[d].possible |= 1u << s;
+      if (q.choose(used, otherLane, 0))
+        result[d].remote |= 1u << s;
+    }
+  }
+  if (q.exhausted || llvm::any_of(result, [](auto v) { return !v.possible; }))
+    return {};
+  return result;
+}
+
 bool preservesAlignedGroup(Value index, unsigned width, Value predicate,
                            bool enabled, bool *staticPosition) {
   auto ty = dyn_cast<RankedTensorType>(index.getType());

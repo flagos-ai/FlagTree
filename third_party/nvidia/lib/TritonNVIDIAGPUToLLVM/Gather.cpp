@@ -203,4 +203,80 @@ GatherPlan planGather(GatherOp op, RankedTensorType src, RankedTensorType idx) {
   return plan;
 }
 
+// Recover a rank-one producer whose logical coordinate still names the
+// gather position. Repetition along the gather axis loses that property.
+// A flat, non-reordering reshape preserves the low bits on the last axis.
+static Value getRowIndices(Value index, unsigned axis) {
+  while (true) {
+    auto ty = cast<RankedTensorType>(index.getType());
+    if (auto reshape = index.getDefiningOp<ReshapeOp>()) {
+      if (reshape.getAllowReorder() ||
+          llvm::any_of(ty.getShape().drop_front(axis + 1),
+                       [](int64_t size) { return size != 1; }))
+        return {};
+      return reshape.getSrc();
+    }
+    if (ty.getRank() == 1)
+      return index;
+    if (auto cast = index.getDefiningOp<gpu::ConvertLayoutOp>()) {
+      index = cast.getSrc();
+    } else if (auto broadcast = index.getDefiningOp<BroadcastOp>()) {
+      index = broadcast.getSrc();
+      if (broadcast.getSrc().getType().getDimSize(axis) != ty.getDimSize(axis))
+        return {};
+    } else if (auto expand = index.getDefiningOp<ExpandDimsOp>()) {
+      if (expand.getAxis() == axis)
+        return {};
+      axis -= expand.getAxis() < axis;
+      index = expand.getSrc();
+    } else {
+      return {};
+    }
+  }
+}
+
+// The physical register bits need not be the low bits of the row.
+// Read them from the final encoding and require an actual bijection:
+// a missing, duplicated or mixed basis would invalidate the proof.
+void pruneGatherSlots(GatherOp op, GatherPlan &plan) {
+  if (plan.scope != GatherScope::Warp || plan.selectAtSource || plan.pack > 1)
+    return;
+  auto src = op.getSrc().getType();
+  auto idx = op.getIndices().getType();
+  if (src.getShape() != idx.getShape() ||
+      !isa<gpu::BlockedEncodingAttr, gpu::SliceEncodingAttr,
+           gpu::LinearEncodingAttr>(src.getEncoding()) ||
+      gpu::lookupNumCTAs(op) != 1)
+    return;
+  Value logical = getRowIndices(op.getIndices(), op.getAxis());
+  if (!logical)
+    return;
+  auto layout = gpu::toLinearLayout(src);
+  if (layout != gpu::toLinearLayout(idx))
+    return;
+  Builder b(op.getContext());
+  auto reg = b.getStringAttr("register");
+  auto lane = b.getStringAttr("lane");
+  auto warp = b.getStringAttr("warp");
+  auto dim = b.getStringAttr("dim" + Twine(op.getAxis()));
+  auto otherDims = llvm::to_vector(layout.getOutDimNames());
+  otherDims.erase(otherDims.begin() + op.getAxis());
+  unsigned slots = layout.getInDimSize(reg);
+  unsigned lanes = layout.getInDimSize(lane);
+  if (lanes != 32 || slots > 32 ||
+      slots * lanes != idx.getDimSize(op.getAxis()) ||
+      !layout.sublayoutIsZero(warp, dim) ||
+      !layout.sublayoutIsZero({reg, lane}, otherDims))
+    return;
+  SmallVector<unsigned> order;
+  for (StringAttr physical : {reg, lane})
+    for (int i = 0; i < layout.getInDimSizeLog2(physical); ++i) {
+      unsigned basis = layout.getBasis(physical, i, dim);
+      if (!llvm::isPowerOf2_32(basis))
+        return;
+      order.push_back(llvm::Log2_32(basis));
+    }
+  plan.slots = getRegisterChoices(logical, slots, lanes, order);
+}
+
 } // namespace mlir::triton::nvidia_gpu

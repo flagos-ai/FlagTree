@@ -24,6 +24,7 @@
 #ifndef TRITON_ANALYSIS_GATHER_H
 #define TRITON_ANALYSIS_GATHER_H
 
+#include "triton/Analysis/IntegerRelations.h"
 #include "llvm/ADT/DenseMap.h"
 #include <optional>
 
@@ -43,6 +44,7 @@ struct GatherPlan {
   std::optional<unsigned> registerMask;
   unsigned pack = 1;
   bool selectAtSource = false;
+  SmallVector<RegisterChoices, 0> slots = {};
 };
 
 using GatherPolicy = GatherPlan (*)(GatherOp, RankedTensorType,

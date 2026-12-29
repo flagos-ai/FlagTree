@@ -316,8 +316,15 @@ void GatherOpConversion::emitWarpLocalGather(
     for (unsigned i = 0; i != offsets.size(); i += pack) {
       if (pack == 1) {
         int32_t reg = registerIndex(i);
+        bool remote = !isThreadLocal && !plan.selectAtSource;
+        if (!plan.slots.empty()) {
+          auto choices = plan.slots[idxReg];
+          if (!(choices.possible & (1u << reg)))
+            continue;
+          remote = choices.remote & (1u << reg);
+        }
         Value value = srcValues[reg];
-        if (!isThreadLocal && !plan.selectAtSource)
+        if (remote)
           value = targetInfo.shuffleIdx(rewriter, loc, value, srcLane);
         consume(reg, value);
         continue;

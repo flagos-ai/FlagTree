@@ -124,3 +124,34 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32, "ttg.thr
     tt.return %fallback : tensor<64xf32, #b>
   }
 }
+
+// -----
+
+#strided = #ttg.linear<{register = [[1], [64]], lane = [[2], [4], [8], [16], [32]], warp = [], block = []}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  // Logical bit 6 is a register bit, despite being above all lane bits.
+  // CHECK-LABEL: @register_bit
+  // CHECK-NOT: nvvm.shfl
+  // CHECK-NOT: nvvm.barrier
+  // CHECK: llvm.return
+  tt.func private @register_bit(%v: tensor<128xi32, #strided>) -> tensor<128xi32, #strided> {
+    %i = tt.make_range {start = 0 : i32, end = 128 : i32} : tensor<128xi32, #strided>
+    %bit = arith.constant dense<64> : tensor<128xi32, #strided>
+    %j = arith.xori %i, %bit : tensor<128xi32, #strided>
+    %0 = tt.gather %v[%j] {axis = 0 : i32} : (tensor<128xi32, #strided>, tensor<128xi32, #strided>) -> tensor<128xi32, #strided>
+    tt.return %0 : tensor<128xi32, #strided>
+  }
+
+  // Logical bit 5 changes the lane. Only one slot per query is reachable.
+  // CHECK-LABEL: @lane_bit
+  // CHECK-COUNT-4: nvvm.shfl.sync idx
+  // CHECK-NOT: nvvm.shfl
+  // CHECK: llvm.return
+  tt.func private @lane_bit(%v: tensor<128xi32, #strided>) -> tensor<128xi32, #strided> {
+    %i = tt.make_range {start = 0 : i32, end = 128 : i32} : tensor<128xi32, #strided>
+    %bit = arith.constant dense<32> : tensor<128xi32, #strided>
+    %j = arith.xori %i, %bit : tensor<128xi32, #strided>
+    %0 = tt.gather %v[%j] {axis = 0 : i32} : (tensor<128xi32, #strided>, tensor<128xi32, #strided>) -> tensor<128xi32, #strided>
+    tt.return %0 : tensor<128xi32, #strided>
+  }
+}

@@ -95,9 +95,14 @@ getNvidiaAllocationAnalysisScratchSizeFn(TargetInfoBase &targetInfo,
     if (auto gather = dyn_cast<GatherOp>(op)) {
       auto src = gather.getSrc().getType();
       auto plan = planGather(gather, src, gather.getIndices().getType());
-      if (plans)
-        (*plans)[op] = plan;
-      return plan.scope == GatherScope::Shared ? getGatherScratchSize(src) : 0;
+      unsigned bytes =
+          plan.scope == GatherScope::Shared ? getGatherScratchSize(src) : 0;
+      if (plans) {
+        // Only final layout decisions need the per-register proof.
+        pruneGatherSlots(gather, plan);
+        plans->try_emplace(op, std::move(plan));
+      }
+      return bytes;
     }
 #ifdef __TLE__
     if (auto cumsumOp = dyn_cast<mlir::triton::tle::ExclusiveCumsumOp>(op)) {

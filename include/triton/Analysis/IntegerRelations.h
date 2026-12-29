@@ -39,6 +39,17 @@ std::optional<llvm::APInt> getBitwiseUpperBound(Value value);
 // The index may still cross groups; this is not a locality proof.
 bool isStaticPositionFunction(Value value);
 
+// Masks of possible source slots and of those that might require another
+// lane, conditioned on the destination slot. The permutation maps
+// physical bits (register then lane) to logical coordinate bits in a row.
+// An empty result means the caller must keep the full set of candidates.
+struct RegisterChoices {
+  uint32_t possible = 0, remote = 0;
+};
+SmallVector<RegisterChoices> getRegisterChoices(Value index, unsigned slots,
+                                                unsigned lanes,
+                                                ArrayRef<unsigned> order);
+
 // For a flat index (possibly with singleton dimensions) at position i, prove
 // index / width == i / width. If a predicate is supplied, require the relation
 // only where it is enabled. On success also report static position dependence

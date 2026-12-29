@@ -14,6 +14,8 @@ namespace nvidia_gpu {
 GatherPlan planGather(GatherOp op, RankedTensorType src,
                       RankedTensorType indices);
 
+void pruneGatherSlots(GatherOp op, GatherPlan &plan);
+
 std::function<unsigned(Operation *)>
 getNvidiaAllocationAnalysisScratchSizeFn(TargetInfoBase &targetInfo,
                                          GatherPlans *plans = nullptr);
