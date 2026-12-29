@@ -66,7 +66,8 @@ GatherPlan remapGather(RankedTensorType src, RankedTensorType indices,
 
 // The caller checks the layout and extent before asking whether every
 // observed index remains in its aligned group.
-bool canExposeGatherRows(GatherOp op, unsigned width, unsigned vec);
+enum class GatherRowProof { Unknown, GuardedUse, WholeIndex };
+GatherRowProof proveGatherRows(GatherOp op, unsigned width, unsigned vec);
 
 unsigned getGatherScratchSize(RankedTensorType src);
 } // namespace triton

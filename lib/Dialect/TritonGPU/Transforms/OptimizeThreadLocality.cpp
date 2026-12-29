@@ -33,6 +33,7 @@
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "mlir/Transforms/Passes.h"
 #include "triton/Analysis/Utility.h"
+#include "triton/Analysis/ValueBounds.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
@@ -42,6 +43,7 @@
 #include "triton/Dialect/TritonGPU/Transforms/Passes.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Tools/LayoutUtils.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/Support/MathExtras.h"
 #ifdef __TLE__
 #include "tle/dialect/include/Analysis/GatherLayout.h"
@@ -137,6 +139,14 @@ struct OptimizeReshapeLayoutPattern : public OpRewritePattern<ReshapeOp> {
 } // namespace
 
 namespace {
+static bool canChangeGatherLayout(GatherOp op) {
+#if defined(__TLE__) || defined(__ILUVATAR_TLE__)
+  if (hasTleLayoutHint(op))
+    return false;
+#endif
+  return !op.getEfficientLayout();
+}
+
 // Reinterpret a vector, including a vector wrapped in unit dimensions, as
 // [warp, position]. There must be no data movement in either view. Compare
 // physical bases before rewriting, without relying on dimension order or
@@ -168,13 +178,35 @@ static LogicalResult exposeWarpRows(GatherOp op, PatternRewriter &rewriter) {
   auto col = b.getStringAttr("column");
   auto view = layout.reshapeOuts({{col, width}, {row, rows}});
   if (!view.sublayoutIsZero({reg, lane}, row) ||
-      !view.sublayoutIsZero(warp, col) || !canExposeGatherRows(op, width, vec))
+      !view.sublayoutIsZero(warp, col))
     return failure();
+  auto proof = proveGatherRows(op, width, vec);
+  if (proof == GatherRowProof::Unknown)
+    return failure();
+
+  // Reuse this proof and the masked offsets only within the current
+  // rewrite. A consumer guard never licenses rewriting a sibling.
+  Value index = op.getIndices();
+  GatherOp first = op;
+  SmallVector<GatherOp> group{op};
+  if (proof == GatherRowProof::WholeIndex && !index.hasOneUse()) {
+    for (OpOperand &use : index.getUses()) {
+      auto other = dyn_cast<GatherOp>(use.getOwner());
+      if (!other || other == op || &use != &other.getIndicesMutable() ||
+          other->getBlock() != op->getBlock() || other.getAxis() != axis ||
+          other.getSrc().getType() != src || !canChangeGatherLayout(other))
+        continue;
+      group.push_back(other);
+      if (other->isBeforeInBlock(first))
+        first = other;
+    }
+  }
+  OpBuilder::InsertionGuard guard(rewriter);
+  rewriter.setInsertionPoint(first);
 
   // Only narrow after proving the group in the original integer width.
   // All live indices are non-negative and bounded by the logical extent.
-  Location loc = op.getLoc();
-  Value index = op.getIndices();
+  Location loc = first.getLoc();
   auto i32 = rewriter.getI32Type();
   auto indexType = idx.clone(i32);
   if (idx.getElementTypeBitWidth() < 32)
@@ -186,13 +218,17 @@ static LogicalResult exposeWarpRows(GatherOp op, PatternRewriter &rewriter) {
       DenseElementsAttr::get(indexType, rewriter.getI32IntegerAttr(width - 1)));
   auto offsets = arith::AndIOp::create(rewriter, loc, index, mask);
   SmallVector<int64_t> shape{rows, width};
-  Value data = ReshapeOp::create(rewriter, loc, shape, op.getSrc());
   Value indices = ReshapeOp::create(rewriter, loc, shape, offsets);
-  auto gather = GatherOp::create(rewriter, loc, data, indices, 1);
-  gather.setEfficientLayout(true);
-  rewriter.replaceOpWithNewOp<ReshapeOp>(op, op.getType(), gather,
-                                         /*allowReorder=*/false,
-                                         /*efficientLayout=*/true);
+  for (GatherOp item : group) {
+    rewriter.setInsertionPoint(item);
+    auto where = item.getLoc();
+    Value data = ReshapeOp::create(rewriter, where, shape, item.getSrc());
+    auto gather = GatherOp::create(rewriter, where, data, indices, 1);
+    gather.setEfficientLayout(true);
+    rewriter.replaceOpWithNewOp<ReshapeOp>(item, item.getType(), gather,
+                                           /*allowReorder=*/false,
+                                           /*efficientLayout=*/true);
+  }
   return success();
 }
 } // namespace
@@ -361,11 +397,7 @@ struct OptimizeGatherLayoutPattern : public mlir::OpRewritePattern<GatherOp> {
 
   LogicalResult matchAndRewrite(GatherOp op,
                                 PatternRewriter &rewriter) const override {
-#if defined(__TLE__) || defined(__ILUVATAR_TLE__)
-    if (hasTleLayoutHint(op))
-      return failure();
-#endif
-    if (op.getEfficientLayout())
+    if (!canChangeGatherLayout(op))
       return failure();
 #ifdef __TLE__
     if (tle::hasUniformWarpLocalGather(op)) {
@@ -389,6 +421,88 @@ struct OptimizeGatherLayoutPattern : public mlir::OpRewritePattern<GatherOp> {
 } // namespace
 
 namespace {
+// Multiple cross-warp reads of the same SSA value can use one staging
+// operation. Join and split only append or remove local register bits.
+static void combineSharedGathers(ArrayRef<GatherOp> group) {
+  if (group.size() < 2 || !llvm::isPowerOf2_64(group.size()))
+    return;
+  auto first = group.front();
+  auto src = first.getSrc().getType();
+  auto idx = first.getIndices().getType();
+  auto enc = dyn_cast<BlockedEncodingAttr>(src.getEncoding());
+  if (src.getRank() != 1 || !enc ||
+      !isa<BlockedEncodingAttr>(idx.getEncoding()) ||
+      !src.getElementType().isIntOrFloat() ||
+      !idx.getElementType().isInteger(32) || lookupNumCTAs(first) != 1 ||
+      enc.getWarpsPerCTA()[0] < 2 || !hasUniformControlFlow(first) ||
+      src.getNumElements() <=
+          enc.getThreadsPerWarp()[0] * enc.getSizePerThread()[0])
+    return;
+
+  // Keep both gathered values and indices in the full-occupancy budget.
+  uint64_t words = 1 + llvm::divideCeil(src.getElementTypeBitWidth(), 32u);
+  if (group.size() * getTotalElemsPerThread(idx) * words > 65536 / 2048)
+    return;
+  SmallVector<Value> level;
+  for (auto op : group) {
+    if (!canChangeGatherLayout(op) || op.getIndices().getType() != idx)
+      return;
+    Operation *index = op.getIndices().getDefiningOp();
+    if (index && index->getBlock() == first->getBlock() &&
+        !index->isBeforeInBlock(first))
+      return;
+    level.push_back(op.getIndices());
+  }
+  OpBuilder builder(first);
+  auto loc = first.getLoc();
+  while (level.size() > 1) {
+    for (size_t i = 0; i < level.size() / 2; ++i)
+      level[i] = JoinOp::create(builder, loc, level[i * 2], level[i * 2 + 1]);
+    level.resize(level.size() / 2);
+  }
+  auto joined = cast<RankedTensorType>(level.front().getType());
+  SmallVector<int64_t> flatShape{joined.getNumElements()};
+  Value indices = ReshapeOp::create(builder, loc, flatShape, level.front());
+  auto gather = GatherOp::create(builder, loc, first.getSrc(), indices, 0);
+  gather.setEfficientLayout(true);
+  auto resultType = joined.clone(src.getElementType());
+  level.front() = ReshapeOp::create(builder, loc, resultType, gather,
+                                    /*allowReorder=*/false,
+                                    /*efficientLayout=*/true);
+  while (level.size() < group.size()) {
+    SmallVector<Value> next;
+    for (Value value : level) {
+      auto split = SplitOp::create(builder, loc, value);
+      llvm::append_range(next, split->getResults());
+    }
+    level.swap(next);
+  }
+  for (auto [op, value] : llvm::zip(group, level)) {
+    op->getResult(0).replaceAllUsesWith(value);
+    op->erase();
+  }
+}
+
+static void reuseGatherSources(ModuleOp mod) {
+  // Sharing a staging buffer has a separate proof and stays restricted
+  // to consecutive operations.
+  SmallVector<SmallVector<GatherOp>> runs;
+  mod.walk([&](GatherOp op) {
+    if (runs.empty() || op->getPrevNode() != runs.back().back().getOperation())
+      runs.emplace_back();
+    runs.back().push_back(op);
+  });
+  for (const auto &run : runs) {
+    if (run.size() < 2)
+      continue;
+    llvm::MapVector<Value, SmallVector<GatherOp>> groups;
+    for (auto op : run)
+      groups[op.getSrc()].push_back(op);
+    for (auto &entry : groups)
+      combineSharedGathers(entry.second);
+  }
+}
+
 class TritonGPUOptimizeThreadLocalityPass
     : public impl::TritonGPUOptimizeThreadLocalityBase<
           TritonGPUOptimizeThreadLocalityPass> {
@@ -409,6 +523,8 @@ private:
       signalPassFailure();
     }
 
+    if (policy)
+      reuseGatherSources(mod);
     DenseSet<triton::ReduceOp> reduceOps;
     mod.walk([&](triton::ReduceOp reduce) -> void {
       auto srcType = cast<RankedTensorType>(reduce.getOperands()[0].getType());

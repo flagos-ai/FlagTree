@@ -557,14 +557,14 @@ static bool canExposeIndexRow(Value index, unsigned vec, unsigned width,
 
 } // namespace
 
-bool canExposeGatherRows(GatherOp op, unsigned width, unsigned vec) {
+GatherRowProof proveGatherRows(GatherOp op, unsigned width, unsigned vec) {
   if (!hasUniformControlFlow(op))
-    return false;
-  auto idx = op.getIndices().getType();
-  unsigned size = idx.getNumElements();
-  // An unguarded proof holds for the SSA value. A consumer-side guard
-  // applies only to this gather. Never propagate it to a sibling use.
-  return canExposeIndexRow(op.getIndices(), vec, width, size) ||
-         (vec == 1 && discardsBoundary(op, width, size));
+    return GatherRowProof::Unknown;
+  unsigned size = op.getIndices().getType().getNumElements();
+  if (canExposeIndexRow(op.getIndices(), vec, width, size))
+    return GatherRowProof::WholeIndex;
+  if (vec == 1 && discardsBoundary(op, width, size))
+    return GatherRowProof::GuardedUse;
+  return GatherRowProof::Unknown;
 }
 } // namespace mlir::triton

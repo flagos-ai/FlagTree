@@ -93,3 +93,28 @@ def test_replicated_row_bit(device):
     ref = torch.gather(x.reshape(2, 16), 1, index.reshape(2, 16).long())
     torch.testing.assert_close(out, ref.flatten(), rtol=0, atol=0)
     assert kernel.metadata.shared == 0
+
+
+@triton.jit
+def _read_twice(x, indices, y, INTERVENING_STORE: tl.constexpr):
+    i = tl.arange(0, 128)
+    values = tl.load(x + i)
+    first = tl.load(indices + i)
+    second = tl.load(indices + i + 128)
+    a = tl.gather(values, first, axis=0)
+    if INTERVENING_STORE:
+        tl.store(y + i, a)
+    b = tl.gather(values, second, axis=0)
+    if not INTERVENING_STORE:
+        tl.store(y + i, a)
+    tl.store(y + i + 128, b)
+
+
+@pytest.mark.parametrize("intervening_store", [False, True])
+def test_shared_source(device, intervening_store):
+    x = torch.arange(128, dtype=torch.int32, device=device)
+    indices = (torch.arange(256, dtype=torch.int32, device=device) * 13 + 17) % 127
+    y = torch.empty_like(indices)
+    kernel = _read_twice[(1, )](x, indices, y, intervening_store, num_warps=4)
+    torch.testing.assert_close(y, x[indices.long()], rtol=0, atol=0)
+    assert kernel.asm["ttgir"].count("tt.gather ") == (2 if intervening_store else 1)
