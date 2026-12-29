@@ -735,3 +735,104 @@ def test_dual_die_parallel_sync_failure_quarantines_resources_until_recovery(nat
             launch(1, 1, 1, None, b"ELF", metadata(effects=effects), None, None, None, s1_ok, d1_ok)
     assert d0_ok.logical() == [100, 101, 102, 103]
     assert d1_ok.logical() == [110, 111, 112, 113]
+
+
+def test_graph_capture_submits_async_on_capture_stream_and_pins_module(native, monkeypatch):
+    native.mode = 1
+    runtime = _install_mock_lpu_runtime(native, monkeypatch)
+    effects = dict(supported=True, roles=["r", "w"])
+    launch = bind(native)
+    capturing = {"active": False}
+    capture_stream_handle = 0xCAFEBABE
+    wait_calls = []
+
+    class _FakeStream:
+        lpu_stream = capture_stream_handle
+
+    monkeypatch.setattr(runtime.torch.lpu, "is_current_stream_capturing", lambda: capturing["active"], raising=False)
+    monkeypatch.setattr(runtime.torch.lpu, "current_stream", lambda _dev=0: _FakeStream(), raising=False)
+    monkeypatch.setattr(native.launcher, "_wait_for_input_stream", lambda dev: wait_calls.append(dev))
+
+    # Warm up eagerly so the SDK module is loaded outside capture.
+    s_warm, d_warm = Tensor(range(4), die=0), Tensor([-1] * 4, die=0)
+    launch(1, 1, 1, None, b"ELF", metadata(effects=effects), None, None, None, s_warm, d_warm)
+    assert len(wait_calls) == 1
+    mod = native.modules[0]
+    syncs_before = mod.test_stats()["device_syncs"]
+
+    # Enter LPU graph capture: full-chip launch submits async on capture stream with zero syncs.
+    capturing["active"] = True
+    s_cap, d_cap = Tensor(range(10, 14), die=0), Tensor([-1] * 4, die=0)
+    launch(1, 1, 1, None, b"ELF", metadata(effects=effects), None, None, None, s_cap, d_cap)
+    assert len(wait_calls) == 1  # skipped input stream wait during capture
+    stats = mod.test_stats()
+    assert stats["clusters"] == 8
+    assert stats["affinity"] == 0
+    assert stats["stream"] == capture_stream_handle
+    assert stats["device_syncs"] == syncs_before
+    assert stats["stream_syncs"] == 0
+    assert len(native.launcher._graph_pinned_modules) == 1
+
+    # Single-die launch inside capture targets the selected die on the same capture stream.
+    s_die, d_die = Tensor(range(20, 24), die=1), Tensor([-1] * 4, die=1)
+    with native.launcher.die_affinity(1):
+        launch(1, 1, 1, None, b"ELF", metadata(effects=effects), None, None, None, s_die, d_die)
+    stats_die = mod.test_stats()
+    assert stats_die["clusters"] == 4
+    assert stats_die["affinity"] == 2
+    assert stats_die["stream"] == capture_stream_handle
+    assert stats_die["device_syncs"] == syncs_before
+
+    # CPU-staged tensors are rejected during graph capture.
+    with pytest.raises(ValueError, match="CPU-staged"):
+        launch(1, 1, 1, None, b"ELF", metadata(effects=effects), None, None, None, cpu(range(4)), cpu([-1] * 4))
+
+    # Graph-pinned modules cannot be evicted by LRU until unpinned.
+    capturing["active"] = False
+    pinned_key = next(iter(native.launcher._graph_pinned_modules))
+    with native.launcher._module_cache_lock:
+        while native.launcher._evict_module(0):
+            pass
+        assert pinned_key in native.launcher._cache_for_device(0)
+    native.launcher.unpin_graph_modules()
+    with native.launcher._module_cache_lock:
+        assert native.launcher._evict_module(0) is True
+        assert pinned_key not in native.launcher._cache_for_device(0)
+
+
+def test_dual_die_parallel_during_graph_capture_avoids_host_sync(native, monkeypatch):
+    native.mode = 1
+    runtime = _install_mock_lpu_runtime(native, monkeypatch)
+    effects = dict(supported=True, roles=["r", "w"])
+    launch = bind(native)
+    capture_stream_handle = 0xDEADBEEF
+    lpu_syncs = []
+
+    class _FakeStream:
+        lpu_stream = capture_stream_handle
+
+    monkeypatch.setattr(runtime.torch.lpu, "is_current_stream_capturing", lambda: True, raising=False)
+    monkeypatch.setattr(runtime.torch.lpu, "current_stream", lambda _dev=0: _FakeStream(), raising=False)
+    monkeypatch.setattr(runtime.torch.lpu, "synchronize", lambda dev=0: lpu_syncs.append(dev), raising=False)
+
+    s0, d0 = Tensor(range(4), die=0), Tensor([-1] * 4, die=0)
+    s1, d1 = Tensor(range(10, 14), die=1), Tensor([-1] * 4, die=1)
+    hook_events = []
+
+    with native.launcher.dual_die_parallel(device=0):
+        with native.launcher.die_affinity(0):
+            launch(1, 1, 1, None, b"ELF", metadata(effects=effects), "d0", lambda m: hook_events.append(("enter", m)),
+                   lambda m: hook_events.append(("exit", m)), s0, d0)
+        with native.launcher.die_affinity(1):
+            launch(1, 1, 1, None, b"ELF", metadata(effects=effects), "d1", lambda m: hook_events.append(("enter", m)),
+                   lambda m: hook_events.append(("exit", m)), s1, d1)
+
+    assert not lpu_syncs
+    assert hook_events == [("enter", "d0"), ("enter", "d1"), ("exit", "d0"), ("exit", "d1")]
+    stats = native.modules[0].test_stats()
+    assert stats["launches"] == 2
+    assert stats["stream_creates"] == 0
+    assert stats["stream_syncs"] == 0
+    assert stats["device_syncs"] == 0
+    assert stats["stream"] == capture_stream_handle
+    native.launcher.unpin_graph_modules()

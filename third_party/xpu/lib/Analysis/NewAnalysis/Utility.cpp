@@ -2,6 +2,101 @@
 #include "llvm/Support/raw_ostream.h"
 
 namespace mlir {
+namespace {
+// Looks through the ops that only re-tag a value: integer width casts and
+// the layout bridge.
+static Value stripRetag(Value v) {
+  while (auto *def = v.getDefiningOp()) {
+    if (isa<mlir::arith::ExtSIOp, mlir::arith::ExtUIOp, mlir::arith::TruncIOp,
+            triton::xpu::ConvertLayoutOp>(def))
+      v = def->getOperand(0);
+    else
+      break;
+  }
+  return v;
+}
+
+// Whether a load, or the gm2lm that feeds it, is masked. Both take the
+// pointer first and then, when masked, the mask and the `other` value.
+static bool loadOperandIsMasked(Operation *op) {
+  auto seg = op->getAttrOfType<DenseI32ArrayAttr>("operandSegmentSizes");
+  return !seg || seg.size() < 3 || seg[1] != 0 || seg[2] != 0;
+}
+
+// Whether `v` is the result of a load that every lane performs for itself:
+// neither the load nor the gm2lm behind it is masked. A masked lane gets
+// `other` instead of its own row, so the lanes of a row cannot be read from
+// one address.
+static bool isUnmaskedRowLoad(Value v) {
+  auto load = v.getDefiningOp<triton::xpu::LoadOp>();
+  if (!load || loadOperandIsMasked(load))
+    return false;
+  auto gm2lm = stripRetag(load.getPtr()).getDefiningOp<triton::xpu::GM2LMOp>();
+  return gm2lm && !loadOperandIsMasked(gm2lm);
+}
+
+// The ops whose result varies with an operand exactly where that operand
+// does, when the other operands are the same for all lanes: integer
+// arithmetic and comparisons.
+static bool isRowExpression(Operation *op) {
+  return isa<mlir::arith::AddIOp, mlir::arith::SubIOp, mlir::arith::MulIOp,
+             mlir::arith::DivSIOp, mlir::arith::DivUIOp, mlir::arith::RemSIOp,
+             mlir::arith::RemUIOp, mlir::arith::AndIOp, mlir::arith::OrIOp,
+             mlir::arith::XOrIOp, mlir::arith::ShLIOp, mlir::arith::ShRUIOp,
+             mlir::arith::ShRSIOp, mlir::arith::CmpIOp>(op);
+}
+
+// Whether `v` is the same for all lanes: a scalar, a splat of a scalar or of
+// a constant, or one of the row expressions between such values.
+static bool isLaneUniform(Value v) {
+  v = stripRetag(v);
+  if (!isa<RankedTensorType>(v.getType()))
+    return true;
+  auto *def = v.getDefiningOp();
+  if (!def)
+    return false;
+  if (auto cst = dyn_cast<mlir::arith::ConstantOp>(def)) {
+    auto dense = dyn_cast<DenseElementsAttr>(cst.getValue());
+    return dense && dense.isSplat();
+  }
+  if (auto splat = dyn_cast<triton::SplatOp>(def))
+    return !isa<RankedTensorType>(splat.getSrc().getType());
+  return isRowExpression(def) &&
+         llvm::all_of(def->getOperands(), isLaneUniform);
+}
+
+// Whether `v` is a row expression over values that are the same for all
+// lanes and over loaded values, and adds those loaded values to `leaves`.
+static bool laneVaryingLeaves(Value v, llvm::SmallPtrSetImpl<Value> &leaves) {
+  v = stripRetag(v);
+  if (isLaneUniform(v))
+    return true;
+  auto *def = v.getDefiningOp();
+  if (!def)
+    return false;
+  if (isRowExpression(def))
+    return llvm::all_of(def->getOperands(), [&](Value operand) {
+      return laneVaryingLeaves(operand, leaves);
+    });
+  leaves.insert(v);
+  return true;
+}
+} // namespace
+
+bool isLoadedRowWrap(arith::SelectOp sel) {
+  // The condition and both arms are row expressions over values that are
+  // the same for all lanes and over one loaded value.
+  llvm::SmallPtrSet<Value, 4> leaves;
+  if (!laneVaryingLeaves(sel.getCondition(), leaves) ||
+      !laneVaryingLeaves(sel.getTrueValue(), leaves) ||
+      !laneVaryingLeaves(sel.getFalseValue(), leaves) || leaves.size() != 1)
+    return false;
+  Value row = *leaves.begin();
+  auto tensor = dyn_cast<RankedTensorType>(row.getType());
+  if (!tensor || !isa<IntegerType>(tensor.getElementType()))
+    return false;
+  return isUnmaskedRowLoad(row);
+}
 
 std::map<Operation *, unsigned> ReduceOpHelper::reduceIdMap;
 unsigned ReduceOpHelper::reduceNum = 0;
@@ -222,7 +317,7 @@ void getOpTreeBwd(llvm::SetVector<Operation *> &opTree,
     // those producers are neither an operand nor a user of the loop op itself.
     // Descend into the regions so their def-chains join the tree and get
     // sliced with the rest of it.
-    if (isa<mlir::scf::ForOp, mlir::scf::WhileOp>(op)) {
+    if (isa<mlir::scf::ForOp, mlir::scf::WhileOp, mlir::scf::IfOp>(op)) {
       op->walk([&](Operation *innerOp) {
         if (!visitedOps.contains(innerOp)) {
           getOpTreeBwd(opTree, visitedOps, innerOp, block, stopValues);
