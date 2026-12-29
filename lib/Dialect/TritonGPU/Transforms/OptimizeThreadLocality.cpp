@@ -35,12 +35,14 @@
 #include "triton/Analysis/Utility.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
 #if defined(__TLE__) || defined(__ILUVATAR_TLE__)
 #include "triton/Dialect/TritonGPU/IR/ExplicitLayout.h"
 #endif
 #include "triton/Dialect/TritonGPU/Transforms/Passes.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Tools/LayoutUtils.h"
+#include "llvm/Support/MathExtras.h"
 #ifdef __TLE__
 #include "tle/dialect/include/Analysis/GatherLayout.h"
 #endif
@@ -134,9 +136,71 @@ struct OptimizeReshapeLayoutPattern : public OpRewritePattern<ReshapeOp> {
 };
 } // namespace
 
+namespace {
+// Reinterpret a vector, including a vector wrapped in unit dimensions, as
+// [warp, position]. There must be no data movement in either view. Compare
+// physical bases before rewriting, without relying on dimension order or
+// the encoding kind chosen for a preceding reshape.
+static LogicalResult exposeWarpRows(GatherOp op, PatternRewriter &rewriter) {
+  auto src = op.getSrc().getType();
+  auto idx = op.getIndices().getType();
+  auto axis = op.getAxis();
+  if (src.getShape() != idx.getShape() ||
+      src.getNumElements() != src.getDimSize(axis) ||
+      src.getNumElements() > INT32_MAX || lookupNumCTAs(op) != 1 ||
+      !isa<IntegerType>(idx.getElementType()) ||
+      idx.getElementTypeBitWidth() > 64)
+    return failure();
+  auto layout = toLinearLayout(src);
+  if (layout != toLinearLayout(idx))
+    return failure();
+  Builder b(op.getContext());
+  auto warp = b.getStringAttr("warp");
+  auto lane = b.getStringAttr("lane");
+  auto reg = b.getStringAttr("register");
+  unsigned rows = layout.getInDimSize(warp);
+  unsigned vec = layout.getInDimSize(reg);
+  unsigned width = 32 * vec;
+  if (rows < 2 || layout.getInDimSize(lane) != 32 ||
+      uint64_t(rows) * width != uint64_t(src.getNumElements()) || vec > 4)
+    return failure();
+  auto row = b.getStringAttr("row");
+  auto col = b.getStringAttr("column");
+  auto view = layout.reshapeOuts({{col, width}, {row, rows}});
+  if (!view.sublayoutIsZero({reg, lane}, row) ||
+      !view.sublayoutIsZero(warp, col) || !canExposeGatherRows(op, width, vec))
+    return failure();
+
+  // Only narrow after proving the group in the original integer width.
+  // All live indices are non-negative and bounded by the logical extent.
+  Location loc = op.getLoc();
+  Value index = op.getIndices();
+  auto i32 = rewriter.getI32Type();
+  auto indexType = idx.clone(i32);
+  if (idx.getElementTypeBitWidth() < 32)
+    index = arith::ExtUIOp::create(rewriter, loc, indexType, index);
+  else if (idx.getElementTypeBitWidth() > 32)
+    index = arith::TruncIOp::create(rewriter, loc, indexType, index);
+  auto mask = arith::ConstantOp::create(
+      rewriter, loc,
+      DenseElementsAttr::get(indexType, rewriter.getI32IntegerAttr(width - 1)));
+  auto offsets = arith::AndIOp::create(rewriter, loc, index, mask);
+  SmallVector<int64_t> shape{rows, width};
+  Value data = ReshapeOp::create(rewriter, loc, shape, op.getSrc());
+  Value indices = ReshapeOp::create(rewriter, loc, shape, offsets);
+  auto gather = GatherOp::create(rewriter, loc, data, indices, 1);
+  gather.setEfficientLayout(true);
+  rewriter.replaceOpWithNewOp<ReshapeOp>(op, op.getType(), gather,
+                                         /*allowReorder=*/false,
+                                         /*efficientLayout=*/true);
+  return success();
+}
+} // namespace
+
 // This function considers a gather op in isolation and attempts to determine
 // whether an optimized layout can be applied to the source and index tensors.
-static LogicalResult setOptimizedGatherLayout(GatherOp op, RewriterBase &b) {
+static LogicalResult setOptimizedGatherLayout(GatherOp op, RewriterBase &b,
+                                              GatherPolicy policy) {
   RankedTensorType srcType = op.getSrc().getType();
   RankedTensorType idxType = op.getIndices().getType();
 
@@ -174,7 +238,9 @@ static LogicalResult setOptimizedGatherLayout(GatherOp op, RewriterBase &b) {
   // for `sizePerThread[axis]`.
   unsigned axis = op.getAxis();
   unsigned rank = srcType.getRank();
-  if (rank == 1)
+  // This transformation only redistributes values within a CTA. It cannot
+  // make the whole source column local if the cluster splits that column.
+  if (rank == 1 || (policy && getCTASplitNum(srcType.getEncoding())[axis] != 1))
     return failure();
   SmallVector<unsigned> threadsPerWarp(rank);
   SmallVector<unsigned> warpsPerCTA(rank);
@@ -238,35 +304,60 @@ static LogicalResult setOptimizedGatherLayout(GatherOp op, RewriterBase &b) {
   auto newLayout = BlockedEncodingAttr::get(ctx, sizePerThread, threadsPerWarp,
                                             warpsPerCTA, order, ctaLayout);
 
-  // Update the layout on the gather op and insert conversions.
-  auto cvtSrc = ConvertLayoutOp::create(
-      b, op.getLoc(), srcType.cloneWithEncoding(newLayout), op.getSrc());
-  auto cvtIdx = ConvertLayoutOp::create(
-      b, op.getLoc(), idxType.cloneWithEncoding(newLayout), op.getIndices());
+  // Only the newly eligible case splits queries across warps. Preserve the
+  // coalesced index/result layout when the source alone can be repacked.
+  // If neither candidate will use shuffles, avoid paying for conversions
+  // just to perform the gather through shared memory.
+  auto newSrc = srcType.cloneWithEncoding(newLayout);
+  auto newIdx = idxType.cloneWithEncoding(newLayout);
+  bool keepIndices = false;
+  bool distributed =
+      warpsPerCTA[axis] > 1 &&
+      idxType.getDimSize(axis) > sizePerThread[axis] * threadsPerWarp[axis];
+  if (policy && distributed) {
+    keepIndices = policy(op, newSrc, idxType).scope != GatherScope::Shared;
+    if (!keepIndices && policy(op, newSrc, newIdx).scope == GatherScope::Shared)
+      return failure();
+  }
 
-  b.setInsertionPointAfter(op);
-  auto cvtOut =
-      ConvertLayoutOp::create(b, op.getLoc(), op.getType(), op.getResult());
-  b.replaceAllUsesExcept(op.getResult(), cvtOut, cvtOut);
+  // Update the layout on the gather op and insert conversions.
+  auto cvtSrc = ConvertLayoutOp::create(b, op.getLoc(), newSrc, op.getSrc());
+  Value indices = op.getIndices();
+  if (!keepIndices) {
+    indices = ConvertLayoutOp::create(b, op.getLoc(), newIdx, indices);
+    b.setInsertionPointAfter(op);
+    auto cvtOut =
+        ConvertLayoutOp::create(b, op.getLoc(), op.getType(), op.getResult());
+    b.replaceAllUsesExcept(op.getResult(), cvtOut, cvtOut);
+  }
 
   b.modifyOpInPlace(op, [&] {
     op.getSrcMutable().set(cvtSrc);
-    op.getIndicesMutable().set(cvtIdx);
-    op.getResult().setType(op.getType().cloneWithEncoding(newLayout));
+    if (!keepIndices) {
+      op.getIndicesMutable().set(indices);
+      op.getResult().setType(op.getType().cloneWithEncoding(newLayout));
+    }
 
     // Mark the layout as optimized on the op to prevent it from being changed.
     op.setEfficientLayout(true);
   });
 
-  // Make sure we did this right.
-  assert(GatherLoweringHelper(op).isWarpLocal());
+  // The generic pass may distribute queries even when the default backend
+  // still needs scratch. Only promise a register path for a policy that
+  // actually accepted that candidate.
+  assert((distributed && !policy) || GatherLoweringHelper(op).isWarpLocal() ||
+         (policy &&
+          policy(op, op.getSrc().getType(), op.getIndices().getType()).scope !=
+              GatherScope::Shared));
 
   return success();
 }
 
 namespace {
 struct OptimizeGatherLayoutPattern : public mlir::OpRewritePattern<GatherOp> {
-  using OpRewritePattern::OpRewritePattern;
+  OptimizeGatherLayoutPattern(MLIRContext *ctx, GatherPolicy policy)
+      : OpRewritePattern(ctx), policy(policy) {}
+  GatherPolicy policy;
 
   LogicalResult matchAndRewrite(GatherOp op,
                                 PatternRewriter &rewriter) const override {
@@ -282,7 +373,17 @@ struct OptimizeGatherLayoutPattern : public mlir::OpRewritePattern<GatherOp> {
       return success();
     }
 #endif
-    return setOptimizedGatherLayout(op, rewriter);
+    if (policy) {
+      auto src = op.getSrc().getType();
+      auto idx = op.getIndices().getType();
+      if (src.getNumElements() == src.getDimSize(op.getAxis()) &&
+          succeeded(exposeWarpRows(op, rewriter)))
+        return success();
+      // Repacking a register-only gather would introduce communication.
+      if (policy(op, src, idx).scope == GatherScope::Thread)
+        return failure();
+    }
+    return setOptimizedGatherLayout(op, rewriter, policy);
   }
 };
 } // namespace
@@ -291,13 +392,19 @@ namespace {
 class TritonGPUOptimizeThreadLocalityPass
     : public impl::TritonGPUOptimizeThreadLocalityBase<
           TritonGPUOptimizeThreadLocalityPass> {
+public:
+  explicit TritonGPUOptimizeThreadLocalityPass(GatherPolicy policy = nullptr)
+      : policy(policy) {}
+
+private:
+  GatherPolicy policy;
   void runOnOperation() override {
     ModuleOp mod = getOperation();
 
     // First try to optimize the layout of views and gathers.
     mlir::RewritePatternSet layoutPatterns(&getContext());
     layoutPatterns.add<OptimizeReshapeLayoutPattern>(&getContext());
-    layoutPatterns.add<OptimizeGatherLayoutPattern>(&getContext());
+    layoutPatterns.add<OptimizeGatherLayoutPattern>(&getContext(), policy);
     if (mlir::applyPatternsGreedily(mod, std::move(layoutPatterns)).failed()) {
       signalPassFailure();
     }
@@ -633,6 +740,11 @@ private:
   }
 };
 } // namespace
+
+std::unique_ptr<OperationPass<ModuleOp>>
+createOptimizeThreadLocalityWithGatherPolicy(GatherPolicy policy) {
+  return std::make_unique<TritonGPUOptimizeThreadLocalityPass>(policy);
+}
 
 } // namespace gpu
 } // namespace triton

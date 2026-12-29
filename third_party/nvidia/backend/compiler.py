@@ -377,7 +377,7 @@ class CUDABackend(BaseBackend):
         nvidia.passes.ttnvgpuir.add_plan_cta(pm)
         # flagtree rlc enhance
         passes.ttgpuir.add_remove_layout_conversions(pm, knobs.nvidia.rlc_enhance)
-        passes.ttgpuir.add_optimize_thread_locality(pm)
+        nvidia.passes.ttgpuir.add_optimize_thread_locality(pm)
         tle.passes.add_early_assign_memory_space(pm)
         # begin flagtree tle
         tle.passes.add_select_encodings(pm)

@@ -45,6 +45,8 @@ struct GatherPlan {
   bool selectAtSource = false;
 };
 
+using GatherPolicy = GatherPlan (*)(GatherOp, RankedTensorType,
+                                    RankedTensorType);
 using GatherPlans = llvm::DenseMap<Operation *, GatherPlan>;
 
 struct GatherAccess {
@@ -59,6 +61,10 @@ GatherAccess getGatherAccess(RankedTensorType src, RankedTensorType indices,
 // the source inverse. Failure to prove ownership requires scratch.
 GatherPlan remapGather(RankedTensorType src, RankedTensorType indices,
                        unsigned axis);
+
+// The caller checks the layout and extent before asking whether every
+// observed index remains in its aligned group.
+bool canExposeGatherRows(GatherOp op, unsigned width, unsigned vec);
 
 unsigned getGatherScratchSize(RankedTensorType src);
 } // namespace triton

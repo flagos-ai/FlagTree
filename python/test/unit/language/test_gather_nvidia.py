@@ -1,0 +1,95 @@
+import pytest
+import torch
+
+import triton
+import triton.language as tl
+from triton.experimental import gluon
+from triton.experimental.gluon import language as gl
+from triton._internal_testing import is_cuda, is_interpreter
+
+pytestmark = pytest.mark.skipif(not is_cuda() or is_interpreter(), reason="NVIDIA gather lowering")
+
+
+@triton.jit
+def _lookup(x, keys, y, T: tl.constexpr, AXIS: tl.constexpr, CROSS: tl.constexpr):
+    i = tl.arange(0, 128)
+    data = tl.load(x + i)
+    # A data-dependent offset and a correlated subtraction. T is the final
+    # index type, so no high bit may be dropped before the locality proof.
+    k = tl.load(keys + i) & 65535
+    off = k - (k // 23) * 23
+    j = i + (off - (i & 31))
+    if CROSS:
+        j = j ^ 32
+    j = j.to(T)
+    if AXIS == -1:
+        r = tl.gather(data, j, axis=0)
+    elif AXIS == 0:
+        r = tl.gather(data[:, None], j[:, None], axis=0)
+    else:
+        r = tl.gather(data[None, :], j[None, :], axis=1)
+    tl.store(y + i, tl.reshape(r, (128, )))
+
+
+@pytest.mark.parametrize("dtype", [tl.uint8, tl.int16, tl.int32, tl.int64])
+@pytest.mark.parametrize("axis", [-1, 0, 1])
+@pytest.mark.parametrize("cross", [False, True])
+def test_warp_rows(device, dtype, axis, cross):
+    x = torch.arange(128, dtype=torch.int32, device=device)
+    y = torch.empty_like(x)
+    keys = 3571 * x + 13
+    kernel = _lookup[(1, )](x, keys, y, dtype, axis, cross, num_warps=4)
+    index = (x & -32) + ((keys & 65535) % 23)
+    if cross:
+        index = index ^ 32
+    torch.testing.assert_close(y, x[index.long()], rtol=0, atol=0)
+    if not cross:
+        assert kernel.metadata.shared == 0
+        assert "shfl.sync.idx" in kernel.asm["ptx"]
+
+
+@triton.jit
+def _masked_neighbor(x, y, masked, unmasked):
+    i = tl.arange(0, 128)
+    j = (i + 1) & 127
+    # The first result is discarded at the end of each warp. The second
+    # uses the exact same SSA index but observes the next warp's first value.
+    a = tl.gather(tl.load(x + i), j, axis=0)
+    b = tl.gather(tl.load(y + i), j, axis=0)
+    tl.store(masked + i, tl.where((i & 31) != 31, a + 3, -1))
+    tl.store(unmasked + i, b)
+
+
+def test_guard_is_per_use(device):
+    x = torch.arange(128, dtype=torch.int32, device=device)
+    y = x + 200
+    a, b = torch.empty_like(x), torch.empty_like(x)
+    _masked_neighbor[(1, )](x, y, a, b, num_warps=4)
+    ref = x.roll(-1) + 3
+    ref[31::32] = -1
+    torch.testing.assert_close(a, ref, rtol=0, atol=0)
+    torch.testing.assert_close(b, y.roll(-1), rtol=0, atol=0)
+
+
+@gluon.jit
+def _linear_gather(x, index, output, SRC: gl.constexpr, DST: gl.constexpr):
+    src = gl.arange(0, 32, layout=SRC)
+    dst = gl.arange(0, 32, layout=DST)
+    values = gl.load(x + src).reshape((2, 16))
+    indices = gl.load(index + dst).reshape((2, 16))
+    gl.store(output + dst, gl.gather(values, indices, axis=1).reshape((32, )))
+
+
+def test_replicated_row_bit(device):
+    # Both a register and a lane bit can select row 1. The source inverse
+    # uses the register even though the query has the same lane bases.
+    lanes = [[1], [2], [4], [8], [16]]
+    src = gl.DistributedLinearLayout([[16]], lanes, [], [], [32])
+    dst = gl.DistributedLinearLayout([], lanes, [], [], [32])
+    x = torch.arange(32, dtype=torch.int32, device=device)
+    index = (x * 7 + 1) & 15
+    out = torch.empty_like(x)
+    kernel = _linear_gather[(1, )](x, index, out, src, dst, num_warps=1)
+    ref = torch.gather(x.reshape(2, 16), 1, index.reshape(2, 16).long())
+    torch.testing.assert_close(out, ref.flatten(), rtol=0, atol=0)
+    assert kernel.metadata.shared == 0
