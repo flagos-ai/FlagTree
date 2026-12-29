@@ -172,9 +172,9 @@ GatherPlan planGather(GatherOp op, RankedTensorType src, RankedTensorType idx) {
     // A linear layout may replicate a coordinate across lane and
     // register bits. Even aligned columns need the actual inverse.
     plan = remapGather(src, idx, op.getAxis());
-    if (!plan.registerMask)
+    if (!plan.remap)
       return {};
-    candidates = 1u << llvm::popcount(*plan.registerMask);
+    candidates = 1u << llvm::popcount(plan.remap->registerMask);
   } else {
     auto reg = StringAttr::get(op.getContext(), "register");
     candidates = gpu::toLinearEncoding(src).basesPerDim(
@@ -185,7 +185,7 @@ GatherPlan planGather(GatherOp op, RankedTensorType src, RankedTensorType idx) {
     // implementation already shuffled, leave it untouched in unknown control.
     if (!hasUniformControlFlow(op))
       return original ? plan : GatherPlan{};
-    plan.selectAtSource = !plan.registerMask && candidates > 1 &&
+    plan.selectAtSource = !plan.remap && candidates > 1 &&
                           isConstantAlong(op.getIndices(), op.getAxis());
   }
   if (!original && !fitsRegisterBudget(src, idx, candidates,
@@ -195,7 +195,7 @@ GatherPlan planGather(GatherOp op, RankedTensorType src, RankedTensorType idx) {
 
   auto elem = src.getElementType();
   if (plan.scope == GatherScope::Warp && !plan.selectAtSource &&
-      elem.isIntOrFloat() && (access.distributedIndices || plan.registerMask)) {
+      elem.isIntOrFloat() && (access.distributedIndices || plan.remap)) {
     unsigned bits = elem.getIntOrFloatBitWidth();
     if ((bits == 8 || bits == 16) && candidates % (32 / bits) == 0)
       plan.pack = 32 / bits;

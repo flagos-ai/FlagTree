@@ -25,6 +25,7 @@
 #define TRITON_ANALYSIS_GATHER_H
 
 #include "triton/Analysis/IntegerRelations.h"
+#include "triton/Tools/LinearLayout.h"
 #include "llvm/ADT/DenseMap.h"
 #include <optional>
 
@@ -36,12 +37,19 @@ class GatherOp;
 
 enum class GatherScope { Shared, Thread, Warp };
 
+struct GatherRemapping {
+  // Map the physical query coordinates and dynamic index to a
+  // source register and lane in the current warp.
+  LinearLayout route;
+  unsigned registerMask;
+};
+
 // A register path names all possible sources for a fixed result register.
 // With aligned columns only the index varies. Otherwise the querying lane
 // and warp can change the source register too, even for a constant index.
 struct GatherPlan {
   GatherScope scope = GatherScope::Shared;
-  std::optional<unsigned> registerMask;
+  std::optional<GatherRemapping> remap;
   unsigned pack = 1;
   bool selectAtSource = false;
   SmallVector<RegisterChoices, 0> slots = {};

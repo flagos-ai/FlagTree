@@ -72,53 +72,71 @@ GatherAccess getGatherAccess(RankedTensorType srcType, RankedTensorType idxType,
   return {local ? GatherScope::Thread : GatherScope::Warp, distributed};
 }
 
-// Compose the actual querying column with the source inverse. For a
-// physical coordinate held fixed by the lowering, its contribution to
-// the requested element must be reproducible by the current owner.
-// This permits zero source bases and XORs of position bits.
+// Subtract the physical coordinates we intend to hold fixed before
+// inverting the source. A nonzero warp basis need not split a column:
+// it can permute a complete replica within each warp. In that case the
+// inverse must account for the permutation when computing the sender.
 GatherPlan remapGather(RankedTensorType src, RankedTensorType idx,
                        unsigned axis) {
-  auto a = toLinearLayout(src);
-  auto b = toLinearLayout(idx);
-  Builder builder(src.getContext());
-  auto reg = builder.getStringAttr("register");
-  auto lane = builder.getStringAttr("lane");
-  auto warp = builder.getStringAttr("warp");
-  auto block = builder.getStringAttr("block");
-  auto dims = standardOutDimNames(src.getContext(), src.getRank());
-  auto gather = dims[axis];
-  auto columns = dims;
-  columns.erase(columns.begin() + axis);
-  if (a.getInDimSize(block) != 1 || b.getInDimSize(block) != 1 ||
-      a.getInDimSize(warp) != b.getInDimSize(warp) ||
-      a.getInDimSize(lane) != b.getInDimSize(lane) ||
-      !a.sublayoutIsZero(warp, gather))
+  auto source = toLinearLayout(src);
+  auto query = toLinearLayout(idx);
+  Builder b(src.getContext());
+  auto reg = b.getStringAttr("register");
+  auto lane = b.getStringAttr("lane");
+  auto warp = b.getStringAttr("warp");
+  auto block = b.getStringAttr("block");
+  auto index = b.getStringAttr("dim" + Twine(axis));
+  if (source.getInDimSize(block) != 1 || query.getInDimSize(block) != 1 ||
+      source.getInDimSize(warp) != query.getInDimSize(warp) ||
+      source.getInDimSize(lane) != query.getInDimSize(lane))
     return {};
 
-  auto inv = a.pseudoinvert();
-  auto query = b.sublayout({reg, lane, warp}, columns)
-                   .compose(inv.sublayout(columns, {reg, lane, warp}));
-  auto sameOwner = [&](StringAttr owner, StringAttr other) {
-    if (!inv.sublayoutIsZero(gather, owner))
-      return false;
-    auto physical = a.sublayout(owner, dims);
-    auto needed = query.sublayout({reg, lane, warp}, owner).compose(physical);
-    return needed.sublayout(owner, dims) == physical &&
-           needed.sublayoutIsZero({reg, other}, dims);
-  };
-  if (!sameOwner(warp, lane))
+  auto inverse = source.pseudoinvert();
+  if (!inverse.sublayoutIsZero(index, warp))
     return {};
-  // The query register fixes the base. Any other varying source-register
-  // bit must be reached by the index, the lane or the warp. Correlated
-  // bits can overestimate the candidate set, never omit a required slot.
-  unsigned mask = 0;
-  for (const auto &layout :
-       {inv.sublayout(gather, reg), query.sublayout({lane, warp}, reg)})
-    for (const auto &bases : llvm::make_second_range(layout.getBases()))
-      for (const auto &basis : bases)
-        mask |= basis.front();
-  return {sameOwner(lane, warp) ? GatherScope::Thread : GatherScope::Warp,
-          mask};
+
+  auto solve = [&](bool local) -> GatherPlan {
+    auto bases = query.getBases();
+    for (auto &[dim, vectors] : bases) {
+      for (auto [bit, vector] : llvm::enumerate(vectors)) {
+        // The gather axis is supplied by the index, not by the query.
+        vector[axis] = 0;
+        if (dim == warp || (local && dim == lane))
+          for (auto [v, fixed] : llvm::zip(vector, source.getBasis(dim, bit)))
+            v ^= fixed;
+      }
+    }
+    auto &indexBases = bases[index];
+    for (int i = 0; i < source.getOutDimSizeLog2(index); ++i) {
+      std::vector<int32_t> basis(src.getRank());
+      basis[axis] = 1 << i;
+      indexBases.push_back(std::move(basis));
+    }
+    LinearLayout residual(std::move(bases), source.getOutDims(),
+                          /*requireSurjective=*/false);
+    auto route = residual.compose(inverse);
+    auto inputs = llvm::to_vector(route.getInDimNames());
+    if (!route.sublayoutIsZero(inputs, warp) ||
+        (local && !route.sublayoutIsZero(inputs, lane)))
+      return {};
+
+    // The query register fixes the base. Vary only the bits affected by
+    // the other inputs. Correlated bits can overestimate the set safely.
+    auto address = route.sublayout(inputs, {reg, lane});
+    unsigned mask = 0;
+    for (const auto &[dim, vectors] : address.getBases())
+      if (dim != reg)
+        for (const auto &basis : vectors)
+          mask |= basis.front();
+    return {local ? GatherScope::Thread : GatherScope::Warp,
+            GatherRemapping{std::move(address), mask}};
+  };
+  if (inverse.sublayoutIsZero(index, lane)) {
+    auto local = solve(true);
+    if (local.remap)
+      return local;
+  }
+  return solve(false);
 }
 
 } // namespace mlir::triton

@@ -64,15 +64,17 @@ private:
 LogicalResult
 GatherOpConversion::matchAndRewrite(GatherOp op, OpAdaptor adaptor,
                                     ConversionPatternRewriter &rewriter) const {
-  GatherPlan plan;
+  GatherPlan fallback;
+  const GatherPlan *decision = &fallback;
   if (plans) {
     auto it = plans->find(op);
     if (it == plans->end())
       return op.emitOpError("missing gather allocation plan");
-    plan = it->second;
+    decision = &it->second;
   } else if (GatherLoweringHelper(op).isWarpLocal()) {
-    plan.scope = GatherScope::Warp;
+    fallback.scope = GatherScope::Warp;
   }
+  const GatherPlan &plan = *decision;
   if (plan.scope == GatherScope::Shared)
     emitGatherInShared(op, adaptor, rewriter);
   else
@@ -241,19 +243,13 @@ void GatherOpConversion::emitWarpLocalGather(
   bool isThreadLocal = plan.scope == GatherScope::Thread;
   LinearLayout srcLayout = toLinearLayout(srcType);
   LinearLayout idxLayout = toLinearLayout(idxType);
-  // (lane, register) = source^-1(query_column, dynamic_index).
-  // The allocation plan already proved the warp can supply this column.
-  LinearLayout invSrcLayout = srcLayout.pseudoinvert();
-
-  // Sanity check: the warp must be invariant to the index because otherwise the
-  // gather would need to read across warps!
-  assert(invSrcLayout.sublayoutIsZero(kGatherDim, {kWarp, kBlock}) &&
-         "expected a warp-local gather");
-  invSrcLayout = invSrcLayout.sublayout(allDims, {kRegister, kLane});
-
-  LinearLayout idxColLayout =
-      idxLayout.sublayout({kBlock, kWarp, kLane, kRegister}, otherDims);
-
+  // A remapping is the full physical query map proved during allocation.
+  // For an aligned column, preserve the original two-step lowering.
+  LinearLayout inverse, columns;
+  if (!plan.remap) {
+    inverse = srcLayout.pseudoinvert().sublayout(allDims, {kRegister, kLane});
+    columns = idxLayout.sublayout({kBlock, kWarp, kLane, kRegister}, otherDims);
+  }
   SmallVector<Value> srcValues =
       unpackLLElements(loc, adaptor.getSrc(), rewriter);
   SmallVector<Value> idxValues =
@@ -263,42 +259,39 @@ void GatherOpConversion::emitWarpLocalGather(
   Value blockId = targetInfo.getClusterCTAId(rewriter, loc);
 
   assert(srcLayout.getInDimSize(kRegister) == srcValues.size());
-  auto offsets = getRegisterOffsets(invSrcLayout, kGatherDim, kRegister,
-                                    plan.registerMask);
-  auto idxRegToCol = idxLayout.sublayout(kRegister, otherDims);
-  auto invertSrcRegMapColPart = invSrcLayout.sublayout(otherDims, kRegister);
+  auto offsets = getRegisterOffsets(
+      inverse, kGatherDim, kRegister,
+      plan.remap ? std::optional<unsigned>(plan.remap->registerMask)
+                 : std::nullopt);
+  auto bases = plan.remap
+                   ? plan.remap->route.sublayout(kRegister, kRegister)
+                   : idxLayout.sublayout(kRegister, otherDims)
+                         .compose(inverse.sublayout(otherDims, kRegister));
+  auto address = [&](unsigned queryReg, Value idx) {
+    SmallVector<std::pair<StringAttr, Value>> inputs = {
+        {kRegister, b.i32_val(queryReg)},
+        {kLane, laneId},
+        {kWarp, warpId},
+        {kBlock, blockId}};
+    Value index = convertIndexToI32(loc, idx, rewriter);
+    if (plan.remap) {
+      inputs.emplace_back(kGatherDim, index);
+      return applyLinearLayout(loc, rewriter, plan.remap->route, inputs);
+    }
+    auto column = applyLinearLayout(loc, rewriter, columns, inputs);
+    column.insert(column.begin() + op.getAxis(), {kGatherDim, index});
+    return applyLinearLayout(loc, rewriter, inverse, column);
+  };
   unsigned pack = plan.pack;
   assert(offsets.size() % pack == 0);
 
   SmallVector<Value> results;
   for (auto [idxReg, idxVal] : llvm::enumerate(idxValues)) {
-    SmallVector<std::pair<StringAttr, Value>> column =
-        applyLinearLayout(loc, rewriter, idxColLayout,
-                          {{kRegister, b.i32_val(idxReg)},
-                           {kLane, laneId},
-                           {kWarp, warpId},
-                           {kBlock, blockId}});
-    assert(column.size() == otherDims.size());
-
-    // Combine the computed column with the data-dependent gather index.
-    column.insert(column.begin() + op.getAxis(),
-                  {kGatherDim, convertIndexToI32(loc, idxVal, rewriter)});
-    SmallVector<std::pair<StringAttr, Value>> srcLaneAndReg =
-        applyLinearLayout(loc, rewriter, invSrcLayout, column);
-
-    auto [srcRegName, srcReg] = srcLaneAndReg.front();
-    auto [srcLaneName, srcLane] = srcLaneAndReg.back();
+    auto source = address(idxReg, idxVal);
+    auto [srcRegName, srcReg] = source.front();
+    auto [srcLaneName, srcLane] = source.back();
     assert(srcLaneName == kLane && srcRegName == kRegister);
-
-    assert(!srcValues.empty() && "can't gather from an empty tensor");
-
-    // Figure out which src registers we need to index shuffle from. This is
-    // invariant to anything else.
-    SmallVector<std::pair<StringAttr, int32_t>> normalizedColumn =
-        idxRegToCol.apply({{kRegister, idxReg}});
-    int32_t srcBase =
-        invertSrcRegMapColPart.apply(normalizedColumn).front().second;
-
+    int32_t srcBase = bases.apply({{kRegister, idxReg}}).front().second;
     auto registerIndex = [&](unsigned i) { return srcBase ^ offsets[i]; };
     // Preserve the streaming schedule for independent, loaded indices.
     if (isThreadLocal && offsets.size() > 2 &&
