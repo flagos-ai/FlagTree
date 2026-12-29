@@ -14,14 +14,13 @@ def _home(env: str, default: str) -> Path:
 
 
 def command(source: Path, library: Path) -> list[str]:
-    tools = _home("HEXAGON_TOOLS_ROOT", "armfm/tools")
+    tools = Path(os.environ.get("HEXAGON_TOOLS_ROOT") or _home("CLIKE_HEXAGON_ROOT", "armfm") / "tools")
     sdk = _home("HEXAGON_SDK_ROOT", "armloop/sdk")
     pic = tools / "target/hexagon/lib/v73/G0/pic"
     return [
         str(tools / "bin/hexagon-clang++"),
         "-mv73", "-mhvx", "-mhvx-length=128B", "-mhvx-qfloat", "-mno-hvx-ieee-fp",
-        "-DFTT_HEXAGON_NOIEEE=1", "-include", str(INCLUDE / "noieee_v73.h"), "-G0",
-        "-DFTT_HEXAGON_FASTRPC", "-DFTT_ARCH_HEXAGON",
+        "-include", str(INCLUDE / "clike_qfloat.h"), "-G0",
         f"-I{sdk / 'incs'}", f"-I{sdk / 'incs/stddef'}",
         f"-I{sdk / 'rtos/qurt/computev73/include/qurt'}", f"-I{INCLUDE}",
         "-fno-exceptions", "-fno-rtti", "-std=c++20", "-O3", "-fPIC", "-shared",

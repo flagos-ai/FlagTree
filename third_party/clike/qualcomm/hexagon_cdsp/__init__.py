@@ -10,6 +10,7 @@ from .codegen import cpp
 class HexagonCDSPBackend(Backend):
     vendor = "qualcomm"
     target = "hexagon_cdsp"
+    num_threads = 6
     ast_parser = HexagonASTParser
     language = language
     codegens = {"cpp": cpp}

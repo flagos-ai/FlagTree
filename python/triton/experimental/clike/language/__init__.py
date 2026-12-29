@@ -1,12 +1,14 @@
 """Shared C-like language extensions."""
 from .core import (
+    Threads,
+    join,
+    threads,
     array,
     bitcast,
     call,
     cast,
     from_vector,
     native,
-    parallel_range,
     ptrcast,
     scope,
     to_ir_type,
@@ -15,5 +17,5 @@ from .core import (
 
 __all__ = [
     "array", "bitcast", "call", "cast", "from_vector", "native",
-    "parallel_range", "ptrcast", "scope", "to_ir_type", "to_vector",
+    "Threads", "threads", "join", "ptrcast", "scope", "to_ir_type", "to_vector",
 ]

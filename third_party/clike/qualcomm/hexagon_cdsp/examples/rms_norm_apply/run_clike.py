@@ -1,7 +1,7 @@
 """Compile kernel.py with clike, run it on the NPU and check the result against NumPy.
 
 On the board:
-    bash ~/armfm/run.sh third_party/clike/qualcomm/hexagon_cdsp/examples/rms_norm_apply/run_clike.py
+    bash third_party/clike/qualcomm/hexagon_cdsp/examples/rms_norm_apply/run_clike.sh
 """
 import sys
 from pathlib import Path

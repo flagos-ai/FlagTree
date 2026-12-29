@@ -1,6 +1,7 @@
 """Markers for the shared C-like extensions. The AST parser lowers them."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any
 
 from ..ir.types import OpaqueType, ScalarType, Type
@@ -27,6 +28,26 @@ def native(name: str) -> OpaqueType:
     return OpaqueType(name)
 
 
+@dataclass(frozen=True)
+class Threads:
+    """A compile-time handle to ``count`` consecutive threads starting at ``start``."""
+
+    start: int
+    count: int
+
+    def __getitem__(self, key) -> "Threads":
+        if isinstance(key, slice):
+            if key.step not in (None, 1):
+                raise ValueError("thread slices must be contiguous")
+            begin = 0 if key.start is None else key.start
+            end = self.count if key.stop is None else key.stop
+        else:
+            begin, end = key, key + 1
+        if not 0 <= begin < end <= self.count:
+            raise IndexError(f"thread range [{begin}:{end}] is outside {self.count} threads")
+        return Threads(self.start + begin, end - begin)
+
+
 def _marker(name: str):
     def marker(*args, **kwargs):
         raise RuntimeError(f"tlec.{name} can only be used inside a clike kernel")
@@ -41,7 +62,8 @@ array = _marker("array")
 bitcast = _marker("bitcast")
 ptrcast = _marker("ptrcast")
 cast = _marker("cast")
-parallel_range = _marker("parallel_range")
+threads = _marker("threads")
+join = _marker("join")
 to_vector = _marker("to_vector")
 from_vector = _marker("from_vector")
 scope = _marker("scope")

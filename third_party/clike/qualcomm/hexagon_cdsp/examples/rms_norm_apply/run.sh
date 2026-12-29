@@ -1,12 +1,11 @@
 #!/bin/bash
-# Build cpp/op.cpp and run it on the QCS8550 board. Uses the toolchain, FTT headers and FastRPC runner in ~/armfm.
+# Build cpp/op.cpp and run it on the QCS8550 board. Uses the toolchain, FTT headers and FastRPC files in ~/armfm.
 set -e
 cd "$(dirname "$0")"
 HERE=$(pwd)
-ARMFM=$HOME/armfm
-source "$ARMFM/env.sh"
+source "$HERE/../../runtime/env.sh"
 
-FTT=$ARMFM/src/triton/flagmega/codegen/cpp/ftt/include
+FTT=$CLIKE_HEXAGON_ROOT/src/triton/flagmega/codegen/cpp/ftt/include
 PIC=$HEXAGON_TOOLS_ROOT/target/hexagon/lib/v73/G0/pic
 mkdir -p build
 
@@ -21,4 +20,4 @@ mkdir -p build
   "$HERE/cpp/op.cpp" -o "$HERE/build/librms_norm_apply.so" \
   -nostdlib "$PIC/libgcc.a" -Wl,--no-as-needed "$PIC/libc.so"
 
-bash "$ARMFM/run.sh" "$HERE/run.py"
+clike_hexagon_run "$HERE/run.py"

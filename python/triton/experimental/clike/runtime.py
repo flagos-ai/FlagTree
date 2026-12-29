@@ -21,6 +21,7 @@ class Backend:
     codegens: dict[str, Any] = {}
     runtime: Any = None
     passes: tuple = ()
+    num_threads: int = 1
 
     def __init__(self, codegen: str) -> None:
         if codegen not in self.codegens:

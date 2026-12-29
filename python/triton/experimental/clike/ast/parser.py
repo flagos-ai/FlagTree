@@ -27,7 +27,7 @@ from ..ir.types import (
     is_pointer,
     opaque,
 )
-from ..language.core import to_ir_type
+from ..language.core import Threads, to_ir_type
 
 
 class ParseError(Exception):
@@ -188,22 +188,10 @@ class ASTParser:
                 break
         bounds = [self.value(v, index_type) for v in (lower, upper, step)]
 
-        if kind == "tlec.parallel_range":
-            op = ops.make_parallel_for(self.b, *bounds)
-            iv = op.body.arguments[0]
-            iv.name_hint = node.target.id
-            saved = dict(self.env)
-            with self.b.at_end(op.body):
-                self.env[node.target.id] = iv
-                self.block(node.body)
-                ops.make_yield(self.b)
-            self.env = saved
-            return
-
         if kind not in ("tl.range", "range"):
             self.error(node, f"unsupported loop {kind}")
         carried = [n for n in _assigned_names(node.body)
-                   if n in self.env and n != node.target.id and not self._is_ref(self.env[n])]
+                   if n in self.env and n != node.target.id and self._carriable(self.env[n])]
         inits = [self.value(self.env[n]) for n in carried]
         op = ops.make_for(self.b, *bounds, inits)
         iv = ops.for_induction_var(op)
@@ -227,7 +215,7 @@ class ASTParser:
             self.block(node.body if condition else node.orelse)
             return
         names = [n for n in _assigned_names(node.body + node.orelse)
-                 if n in self.env and not self._is_ref(self.env[n])]
+                 if n in self.env and self._carriable(self.env[n])]
         before = {n: self.value(self.env[n]) for n in names}
         op = ops.make_if(self.b, self.value(condition, i1), [before[n].type for n in names],
                          has_else=bool(node.orelse))
@@ -244,16 +232,33 @@ class ASTParser:
             self.env[name] = result
 
     def stmt_With(self, node: ast.With) -> None:
-        item = node.items[0].context_expr
-        if not isinstance(item, ast.Call) or self.callee(item.func) != "tlec.scope":
+        if len(node.items) != 1:
+            self.error(node, "only one tlec.scope is allowed in a with")
+        item = node.items[0]
+        call = item.context_expr
+        if not isinstance(call, ast.Call) or self.callee(call.func) != "tlec.scope":
             self.error(node, "only tlec.scope is supported in with")
-        attrs = {kw.arg: self.constant(kw.value) for kw in item.keywords}
-        op = ops.make_scope(self.b, **attrs)
+        if len(call.args) != 1 or call.keywords:
+            self.error(node, "tlec.scope takes one thread group")
+        group = self.thread_group(call.args[0])
+        op = ops.make_scope(self.b, group.start, group.count)
+        tid = op.body.arguments[0]
         saved = dict(self.env)
+        if item.optional_vars is not None:
+            if not isinstance(item.optional_vars, ast.Name):
+                self.error(node, "tlec.scope binds a single name")
+            tid.name_hint = item.optional_vars.id
+            self.env[item.optional_vars.id] = tid
         with self.b.at_end(op.body):
             self.block(node.body)
             ops.make_yield(self.b)
         self.env = saved
+
+    def thread_group(self, node: ast.AST) -> Threads:
+        group = self.expr(node)
+        if not isinstance(group, Threads):
+            self.error(node, "expected a thread group")
+        return group
 
     # ------------------------------------------------------------------
     # Values
@@ -261,6 +266,10 @@ class ASTParser:
     @staticmethod
     def _is_ref(value: Any) -> bool:
         return isinstance(value, Value) and isinstance(value.type, RefType)
+
+    @classmethod
+    def _carriable(cls, value: Any) -> bool:
+        return not cls._is_ref(value) and not isinstance(value, Threads)
 
     def value(self, v: Any, ty: Optional[Type] = None) -> Value:
         if isinstance(v, Value):
@@ -356,6 +365,19 @@ class ASTParser:
         return getattr(base, node.attr)
 
     def expr_Subscript(self, node: ast.Subscript) -> Any:
+        if isinstance(node.value, ast.Name):
+            base = self.env.get(node.value.id)
+            if isinstance(base, Threads):
+                index = node.slice
+                if isinstance(index, ast.Slice):
+                    key = slice(*(None if part is None else self.constant(part)
+                                  for part in (index.lower, index.upper, index.step)))
+                else:
+                    key = self.constant(index)
+                try:
+                    return base[key]
+                except (IndexError, ValueError, TypeError) as exc:
+                    self.error(node, str(exc))
         ref = self.lvalue(node)
         return ref if isinstance(ref.type.value, (ArrayType, StructType)) else ops.get(self.b, ref)
 
@@ -519,3 +541,18 @@ class ASTParser:
         element = self.dtype(args[1])
         shape = tuple(self.constant(a) for a in args[2:])
         return ops.from_native(self.b, self.value(self.expr(args[0])), TensorType(shape, element))
+
+    def call_tlec_threads(self, node, args, kwargs, **_):
+        if len(args) > 1 or kwargs:
+            self.error(node, "tlec.threads takes at most one thread count")
+        limit = self.backend.num_threads
+        count = self.constant(args[0]) if args else limit
+        if not isinstance(count, int) or not 0 < count <= limit:
+            self.error(node, f"thread count must be between 1 and {limit}")
+        return Threads(0, count)
+
+    def call_tlec_join(self, node, args, kwargs, **_):
+        if len(args) != 1 or kwargs:
+            self.error(node, "tlec.join takes one thread group")
+        group = self.thread_group(args[0])
+        ops.join(self.b, group.start, group.count)

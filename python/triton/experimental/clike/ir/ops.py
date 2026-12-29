@@ -32,8 +32,6 @@ from .verifier import register_verifier
 # Skeleton
 FUNC = "tt.func"
 RETURN = "tt.return"
-PROGRAM_ID = "tt.get_program_id"
-NUM_PROGRAMS = "tt.get_num_programs"
 MAKE_RANGE = "tt.make_range"
 EXPAND_DIMS = "tt.expand_dims"
 ADDPTR = "tt.addptr"
@@ -65,7 +63,7 @@ BITCAST = "clike.bitcast"
 PTRCAST = "clike.ptrcast"
 TO_NATIVE = "clike.to_native"
 FROM_NATIVE = "clike.from_native"
-PARALLEL_FOR = "clike.parallel_for"
+JOIN = "clike.join"
 
 UNARY_OPS = ("neg", "not")
 BINARY_OPS = ("add", "sub", "mul", "div", "floordiv", "mod", "and", "or", "xor", "shl", "shr", "min", "max")
@@ -124,6 +122,12 @@ def _verify_func(op: Operation) -> Optional[str]:
         return f"body must end with {RETURN}"
     if [v.type for v in terminator.operands] != list(op.attrs.get("result_types", [])):
         return "returned values do not match result_types"
+    for inner in op.walk():
+        for region in inner.regions:
+            for nested in region.blocks:
+                message = _check_threads(nested)
+                if message:
+                    return message
     return None
 
 
@@ -132,14 +136,6 @@ def _verify_func(op: Operation) -> Optional[str]:
 # ---------------------------------------------------------------------------
 def const(b: Builder, value: Any, type: Type, **attrs: Any) -> Value:
     return b.create(CONST, result_types=[type], attrs={"value": value, **attrs}).result
-
-
-def program_id(b: Builder, axis: int) -> Value:
-    return b.create(PROGRAM_ID, result_types=[i32], attrs={"axis": axis}).result
-
-
-def num_programs(b: Builder, axis: int) -> Value:
-    return b.create(NUM_PROGRAMS, result_types=[i32], attrs={"axis": axis}).result
 
 
 def make_range(b: Builder, start: int, end: int) -> Value:
@@ -339,27 +335,6 @@ def _verify_for(op: Operation) -> Optional[str]:
     return _check_yield(op, op.body)
 
 
-def make_parallel_for(b: Builder, lower: Value, upper: Value, step: Value, **attrs: Any) -> Operation:
-    """Independent iterations spread over the backend's hardware threads."""
-    op = b.create(PARALLEL_FOR, [lower, upper, step], [], attrs, regions=1)
-    op.region.add_block([lower.type]).arguments[0].name_hint = "iv"
-    return op
-
-
-@register_verifier(PARALLEL_FOR)
-def _verify_parallel_for(op: Operation) -> Optional[str]:
-    if len(op.operands) != 3 or op.results:
-        return "expects lower, upper and step and no results"
-    if len(op.body.arguments) != 1:
-        return "body takes only the induction variable"
-    outer = op.parent.parent_op if op.parent is not None else None
-    while outer is not None:
-        if outer.name == PARALLEL_FOR:
-            return "parallel loops cannot be nested"
-        outer = outer.parent.parent_op if outer.parent is not None else None
-    return _check_yield(op, op.body)
-
-
 @register_verifier(IF)
 def _verify_if(op: Operation) -> Optional[str]:
     if op.operand(0).type != i1:
@@ -399,11 +374,53 @@ def from_native(b: Builder, value: Value, to: Type) -> Value:
     return b.create(FROM_NATIVE, [value], [to]).result
 
 
-def make_scope(b: Builder, result_types: Sequence[Type] = (), **attrs: Any) -> Operation:
-    """A region carrying hardware mapping hints such as ``core="hvx"``."""
-    op = b.create(SCOPE, [], list(result_types), attrs, regions=1)
-    op.region.add_block()
+def make_scope(b: Builder, first: int, count: int, **attrs: Any) -> Operation:
+    """Start the body on ``count`` threads from ``first``. The body takes the thread's index in the group."""
+    op = b.create(SCOPE, [], [], {"first": first, "count": count, **attrs}, regions=1)
+    op.region.add_block([i32]).arguments[0].name_hint = "tid"
     return op
+
+
+def join(b: Builder, first: int, count: int) -> Operation:
+    """Wait for the scopes running on these threads."""
+    return b.create(JOIN, [], [], {"first": first, "count": count})
+
+
+def _threads(op: Operation) -> range:
+    first = op.attrs.get("first", 0)
+    return range(first, first + op.attrs.get("count", 0))
+
+
+def _check_threads(block: Block) -> Optional[str]:
+    running: dict[int, Operation] = {}
+    pending_main = False
+    for op in block.ops:
+        if op.name == SCOPE:
+            threads = _threads(op)
+            if any(t in running for t in threads):
+                return "a thread is started again before it is joined"
+            for t in threads:
+                running[t] = op
+            pending_main = pending_main or 0 in threads
+        elif op.name == JOIN:
+            pending_main = False
+            threads = set(_threads(op))
+            for scope in {running.get(t) for t in threads}:
+                if scope is None or not set(_threads(scope)) <= threads:
+                    return "join must match whole running scopes"
+            for t in threads:
+                del running[t]
+        elif pending_main and op.name != CONST:
+            return "only scopes may follow a scope that includes thread 0 until the next join"
+        elif running:
+            for inner in op.walk():
+                if inner.name == RETURN:
+                    return "cannot return before running scopes are joined"
+                if inner.name == SCOPE and any(t in running for t in _threads(inner)):
+                    return "a thread is started again before it is joined"
+    if running:
+        return "every scope must be joined in the same block"
+    return None
 
 
 @register_verifier(CALL)
@@ -413,9 +430,28 @@ def _verify_call(op: Operation) -> Optional[str]:
     return None
 
 
+def _check_range(op: Operation) -> Optional[str]:
+    first, count = op.attrs.get("first"), op.attrs.get("count")
+    if not isinstance(first, int) or not isinstance(count, int) or first < 0 or count <= 0:
+        return "invalid thread range"
+    outer = op.parent.parent_op if op.parent is not None else None
+    while outer is not None:
+        if outer.name == SCOPE:
+            return f"{op.name} cannot be nested in a scope"
+        outer = outer.parent.parent_op if outer.parent is not None else None
+    return None
+
+
 @register_verifier(SCOPE)
 def _verify_scope(op: Operation) -> Optional[str]:
-    return _check_yield(op, op.body)
+    if op.results or len(op.body.arguments) != 1:
+        return "expects one thread index and no results"
+    return _check_range(op) or _check_yield(op, op.body)
+
+
+@register_verifier(JOIN)
+def _verify_join(op: Operation) -> Optional[str]:
+    return _check_range(op)
 
 
 # ---------------------------------------------------------------------------

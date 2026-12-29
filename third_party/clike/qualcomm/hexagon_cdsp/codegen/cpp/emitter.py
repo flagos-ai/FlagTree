@@ -162,8 +162,7 @@ class Emitter:
         self.line('#include "HAP_mem.h"')
         self.line('#include "HAP_perf.h"')
         self.line('#include "qurt.h"')
-        self.line('#include "pool.h"')
-        self.line('extern "C" __attribute__((weak)) int ftt_hexagon_launch_flags = 0;')
+        self.line('#include "clike_threads.h"')
         self.line("")
         self.line("template <class T, class F> static inline T clike_bitcast(F from) {")
         self.line("    T to; memcpy(&to, &from, sizeof(T)); return to;")
@@ -417,25 +416,18 @@ class Emitter:
         self.nested(op.body)
         self.line("}")
 
-    def op_clike_parallel_for(self, op):
-        lower, upper, step = (self.scalar(v) for v in op.operands)
-        iv = op.body.arguments[0]
-        name = self.fresh(iv.name_hint)
-        self.bind(iv, name)
-        ty = ctype(iv.type)
-        count, begin, end, k = (self.fresh(f"{name}_{s}") for s in ("count", "begin", "end", "k"))
-        self.line(f"const int64_t {count} = {upper} > {lower} ? "
-                  f"(int64_t({upper}) - {lower} + {step} - 1) / {step} : 0;")
-        self.line(f"ftt::hexagon::parallel_for({count}, [&](int64_t {begin}, int64_t {end}) {{")
-        self.depth += 1
-        self.line(f"for (int64_t {k} = {begin}; {k} < {end}; ++{k}) {{")
-        self.depth += 1
-        self.line(f"const {ty} {name} = {lower} + {ty}({k}) * {step};")
-        self.block(op.body)
-        self.depth -= 1
-        self.line("}")
-        self.depth -= 1
-        self.line("});")
+    def op_clike_scope(self, op):
+        tid = op.body.arguments[0]
+        name = self.fresh(tid.name_hint)
+        self.bind(tid, name)
+        body = self.fresh(f"{name}_body")
+        self.line(f"auto {body} = [&](int32_t {name}) {{")
+        self.nested(op.body)
+        self.line("};")
+        self.line(f"clike::start({op.attrs['first']}, {op.attrs['count']}, {body});")
+
+    def op_clike_join(self, op):
+        self.line(f"clike::join({op.attrs['first']}, {op.attrs['count']});")
 
     def op_scf_if(self, op):
         targets = []
@@ -450,13 +442,6 @@ class Emitter:
         if len(op.regions) > 1:
             self.line("} else {")
             self.nested(op.regions[1].block)
-        self.line("}")
-
-    def op_clike_scope(self, op):
-        if op.results:
-            raise CodegenError("scopes with results are not supported")
-        self.line("{")
-        self.nested(op.body)
         self.line("}")
 
     # ------------------------------------------------------------------

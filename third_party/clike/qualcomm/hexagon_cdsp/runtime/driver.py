@@ -35,8 +35,10 @@ _loaded = None
 def _library():
     global _host
     if _host is None:
-        path = os.environ.get("FLAGMEGA_HEXAGON_HOST_LIBRARY") or str(
-            Path.home() / "armfm/run/libflagmega_hexagon_host.so")
+        root = Path(os.environ.get("CLIKE_HEXAGON_ROOT") or Path.home() / "armfm")
+        os.environ.setdefault("ADSP_LIBRARY_PATH",
+                              f"{root / 'rfsa'};/vendor/dsp/cdsp;/vendor/lib/rfsa/adsp;/vendor/dsp")
+        path = os.environ.get("FLAGMEGA_HEXAGON_HOST_LIBRARY") or str(root / "run/libflagmega_hexagon_host.so")
         host = C.CDLL(path)
         host.fmh_open.argtypes = (C.c_int, C.c_char_p, C.c_uint, C.POINTER(C.c_int))
         host.fmh_loader_error.argtypes = (C.c_int, C.c_char_p, C.c_int)

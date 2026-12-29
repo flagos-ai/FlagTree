@@ -24,10 +24,40 @@ from triton.experimental.clike.ir.verifier import VerificationError  # noqa: E40
 
 
 @clike(vendor="qualcomm", target="hexagon_cdsp", codegen="cpp")
-def nested(x, n):
-    for i in tlec.parallel_range(n):
-        for j in tlec.parallel_range(n):
-            tl.store(x + i, 1.0)
+def nested(x):
+    workers = tlec.threads()
+    with tlec.scope(workers[1]) as i:
+        with tlec.scope(workers[2]) as j:
+            tl.store(x + j, 1.0)
+        tlec.join(workers[2])
+    tlec.join(workers[1])
+
+
+@clike(vendor="qualcomm", target="hexagon_cdsp", codegen="cpp")
+def unjoined(x):
+    workers = tlec.threads()
+    with tlec.scope(workers[1]) as i:
+        tl.store(x + i, 1.0)
+
+
+@clike(vendor="qualcomm", target="hexagon_cdsp", codegen="cpp")
+def too_many(x):
+    workers = tlec.threads()
+    with tlec.scope(workers[0:8]):
+        tl.store(x, 1.0)
+
+
+@clike(vendor="qualcomm", target="hexagon_cdsp", codegen="cpp")
+def overlap(x):
+    workers = tlec.threads()
+    vec = workers[0:4]
+    side = workers[4:6]
+    with tlec.scope(vec) as tid:
+        tl.store(x + tid, 1.0)
+    with tlec.scope(side) as tid:
+        tl.store(x + 4 + tid, 2.0)
+    tlec.join(side)
+    tlec.join(vec)
 
 
 @clike(vendor="qualcomm", target="hexagon_cdsp", codegen="cpp")
@@ -60,8 +90,9 @@ class RmsNormApplyTest(unittest.TestCase):
         return sum(op.name == name for op in self.kernel.module.walk())
 
     def test_ir(self):
-        self.assertEqual(self.count(ops.PARALLEL_FOR), 1)
-        self.assertEqual(self.count(ops.FOR), 1)
+        self.assertEqual(self.count(ops.SCOPE), 1)
+        self.assertEqual(self.count(ops.JOIN), 1)
+        self.assertEqual(self.count(ops.FOR), 2)
         self.assertEqual(self.count(ops.TO_NATIVE), 12)
         self.assertEqual(self.count(ops.FROM_NATIVE), 4)
         self.assertEqual(self.count(ops.VAR), 3)
@@ -69,7 +100,8 @@ class RmsNormApplyTest(unittest.TestCase):
 
     def test_codegen(self):
         source = self.kernel.source
-        self.assertIn("ftt::hexagon::parallel_for(", source)
+        self.assertIn("clike::start(0, 4, tid_body);", source)
+        self.assertIn("clike::join(0, 4);", source)
         self.assertIn("HVX_Vector x[4];", source)
         self.assertEqual(source.count("reinterpret_cast<const HVX_UVector *>"), 12)
         self.assertEqual(source.count("reinterpret_cast<HVX_UVector *>"), 4)
@@ -82,9 +114,18 @@ class RmsNormApplyTest(unittest.TestCase):
         with self.assertRaises(KeyError):
             clike(vendor="unknown", target="hexagon_cdsp", codegen="cpp")
 
+    def test_overlap(self):
+        source = overlap.compile(self.x).source
+        self.assertIn("clike::start(4, 2, tid_1_body);", source)
+        self.assertIn("clike::join(4, 2);", source)
+
     def test_rejected(self):
         with self.assertRaises(VerificationError):
-            nested.compile(self.x, 4)
+            nested.compile(self.x)
+        with self.assertRaises(VerificationError):
+            unjoined.compile(self.x)
+        with self.assertRaises(ParseError):
+            too_many.compile(self.x)
         with self.assertRaises(ParseError):
             implicit.compile(self.x)
         with self.assertRaises(CodegenError):
