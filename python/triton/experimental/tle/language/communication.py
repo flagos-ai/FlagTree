@@ -134,7 +134,9 @@ if enabled:
     }
 
     }
-    """ % {"allocator_arg": ", flagcxMemSHMEM" if (_is_xpu or getattr(_provider(), "mem_allocator_type", 0) == 1) else ""}
+    """ % {
+        "allocator_arg": ", flagcxMemSHMEM" if (_is_xpu or getattr(_provider(), "mem_allocator_type", 0) == 1) else ""
+    }
 
 
 def _ensure_dev_comm():
@@ -346,7 +348,8 @@ def init_communicator(*, backend=None):
         if prepare_uid_tensor is not None:
             id_tensor = prepare_uid_tensor(id_bytes, device_index)
         else:
-            id_tensor = torch.frombuffer(bytearray(id_bytes), dtype=torch.uint8).to(device=f"{device_type}:{device_index}")
+            id_tensor = torch.frombuffer(bytearray(id_bytes),
+                                         dtype=torch.uint8).to(device=f"{device_type}:{device_index}")
     dist.broadcast(id_tensor, src=0)
     id_bytes = id_tensor.cpu().numpy().tobytes()
 

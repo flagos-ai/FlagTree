@@ -61,7 +61,8 @@ static bool functionHasDot(Operation *op) {
 }
 
 struct TleDistributedToHIVMPass
-    : public mlir::triton::impl::TleDistributedToHIVMBase<TleDistributedToHIVMPass> {
+    : public mlir::triton::impl::TleDistributedToHIVMBase<
+          TleDistributedToHIVMPass> {
   TleDistributedToHIVMPass() = default;
   explicit TleDistributedToHIVMPass(const std::string &path)
       : mlir::triton::impl::TleDistributedToHIVMBase<TleDistributedToHIVMPass>(
@@ -73,8 +74,7 @@ struct TleDistributedToHIVMPass
     Location loc = srcOp->getLoc();
     std::string opName = ("dist." + symbol).str();
     auto customOp = rewriter.create<hivm::CustomOp>(
-        loc, resultTypes, opName, operands, ValueRange{}, ValueRange{},
-        isPure);
+        loc, resultTypes, opName, operands, ValueRange{}, ValueRange{}, isPure);
     auto *ctx = rewriter.getContext();
     customOp.setCoreType(functionHasDot(srcOp)
                              ? hivm::TCoreType::CUBE_AND_VECTOR
@@ -157,19 +157,22 @@ struct TleDistributedToHIVMPass
     } else if (groupKind == "block") {
       coopKind = static_cast<int32_t>(tle::FlagCXCoopKind::BLOCK);
     } else {
-      return op.emitError() << "unsupported TLE distributed_barrier group_kind '"
-                            << groupKind << "'";
+      return op.emitError()
+             << "unsupported TLE distributed_barrier group_kind '" << groupKind
+             << "'";
     }
 
-    int32_t barrierIndex = static_cast<int32_t>(op.getBarrierIndex().value_or(0));
+    int32_t barrierIndex =
+        static_cast<int32_t>(op.getBarrierIndex().value_or(0));
     int32_t contextId = static_cast<int32_t>(op.getContextId().value_or(0));
-    int32_t order = static_cast<int32_t>(
-        op.getOrder().value_or(tle::MemoryOrder::ACQ_REL));
+    int32_t order =
+        static_cast<int32_t>(op.getOrder().value_or(tle::MemoryOrder::ACQ_REL));
     int32_t scope = static_cast<int32_t>(
         op.getMemoryScope().value_or(tle::SyncScope::SYSTEM));
 
     Location loc = op.getLoc();
-    SmallVector<Value> operands{comm, createI32Const(rewriter, loc, teamKind),
+    SmallVector<Value> operands{comm,
+                                createI32Const(rewriter, loc, teamKind),
                                 createI32Const(rewriter, loc, barrierIndex),
                                 createI32Const(rewriter, loc, contextId),
                                 createI32Const(rewriter, loc, coopKind),
@@ -251,28 +254,28 @@ struct TleDistributedFftsPass
 
       DictionaryAttr fftsArgAttrs = DictionaryAttr::get(
           ctx,
-          {NamedAttribute(
-              StringAttr::get(ctx, hacc::KernelArgTypeAttr::name),
-              hacc::KernelArgTypeAttr::get(
-                  ctx, hacc::KernelArgType::kFFTSBaseAddr))});
-      if (failed(func.insertArgument(0, IntegerType::get(ctx, 64),
-                                     fftsArgAttrs, func.getLoc()))) {
+          {NamedAttribute(StringAttr::get(ctx, hacc::KernelArgTypeAttr::name),
+                          hacc::KernelArgTypeAttr::get(
+                              ctx, hacc::KernelArgType::kFFTSBaseAddr))});
+      if (failed(func.insertArgument(0, IntegerType::get(ctx, 64), fftsArgAttrs,
+                                     func.getLoc()))) {
         signalPassFailure();
         return;
       }
 
       for (StringRef key : {"SyncBlockLockArgIdx", "WorkspaceArgIdx"}) {
         if (auto idxAttr = func->getAttrOfType<IntegerAttr>(key)) {
-          func->setAttr(key, IntegerAttr::get(idxAttr.getType(), idxAttr.getInt() + 1));
+          func->setAttr(
+              key, IntegerAttr::get(idxAttr.getType(), idxAttr.getInt() + 1));
         }
       }
 
       Block &entry = func.getBody().front();
       OpBuilder builder(&entry, entry.begin());
-      builder.create<hivm::SetFFTSBaseAddrOp>(func.getLoc(), func.getArgument(0));
+      builder.create<hivm::SetFFTSBaseAddrOp>(func.getLoc(),
+                                              func.getArgument(0));
       builder.create<hivm::PipeBarrierOp>(
-          func.getLoc(),
-          hivm::PipeAttr::get(ctx, hivm::PIPE::PIPE_ALL));
+          func.getLoc(), hivm::PipeAttr::get(ctx, hivm::PIPE::PIPE_ALL));
     });
   }
 };
