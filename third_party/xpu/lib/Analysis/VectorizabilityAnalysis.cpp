@@ -432,6 +432,20 @@ bool VectorizabilityAnalysis::vectorize(Operation *op, OperationTree &visited,
 
           if (!reduceCombineIsVectorizable(reduceOp))
             isVectorized = false;
+
+          // A multi-operand reduce is all-or-nothing under
+          // SameOperandsEncoding, so this answer has to match what Vectorize
+          // decides. The checks above only look at operand types: answering
+          // yes for a reduce whose index chain has no vector form lets the walk
+          // retype a producer it shares with another consumer, leaving one
+          // vector and one scalar operand. Multi-operand only, so
+          // single-operand reduces stay byte-identical.
+          unsigned numData = reduceOp.getOperands().size() - 1;
+          if (isVectorized && numData >= 2) {
+            for (unsigned i = 0; i < numData; ++i)
+              if (auto *defOp = reduceOp.getOperands()[i].getDefiningOp())
+                isVectorized &= vectorize(defOp, visited, vectorizedOps);
+          }
         } else {
           isVectorized = false;
         }

@@ -23,8 +23,10 @@
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonXPU/IR/Dialect.h"
 #include "triton/Dialect/TritonXPU/Transforms/Passes.h"
+#include "triton/Tools/Sys/GetEnv.hpp"
 #include "llvm/Support/Debug.h"
 
+#include <limits>
 #include <set>
 #include <string>
 
@@ -159,21 +161,113 @@ LogicalResult collectAddressSlice(ArrayRef<Value> roots, Block *body, Value iv,
 /// True if anything other than the staged fill writes `buf`, or if its contents
 /// leave through a copy-out. Rotating a buffer that is also a destination would
 /// silently send the write to the wrong half.
-bool bufferIsWrittenOrCopiedOut(Value buf) {
+///
+/// [in-place rotation relaxation, allowInPlace =
+/// TRITONXPU_TLE_PIPELINE_INPLACE] Two writer shapes are in fact safe under
+/// rewriteLoop and may be admitted:
+///   * `tt.store` through an out-of-loop `tle_local_ptr` (C8 rematerializes the
+///     local_ptr per slot, so the store, cloned with the compute half, lands in
+///     the correct slot);
+///   * `tle_copy_l2g` (descriptor-form LM->GM) reading buf -- the clone goes
+///     through IRMapping so buf->slot[h] is already mapped, and the l2g keeps
+///     is_sync=true, i.e. it carries its own mfence, so the slot is drained
+///     before the next prefetch overwrites it -- no race.
+/// Any other (unrecognized) writer is rejected as before.
+///
+/// The in/out fold asks with allowInPlace=false: the input slot it aliases onto
+/// must be a pure input, or the write-back would be ordered against its own
+/// reads (see findInPlaceAlias).
+bool bufferIsWrittenOrCopiedOut(Value buf, bool allowInPlace) {
   for (Operation *user : buf.getUsers()) {
     if (isa<TLENormCopyGlobalToLocalOp, TLECopyGlobalToLocalOp>(user))
       continue; // the fill itself
     if (auto lp = dyn_cast<TLELocalPtrOp>(user)) {
-      for (Operation *u : lp.getResult().getUsers())
-        if (!isa<triton::LoadOp>(u))
-          return true;
+      for (Operation *u : lp.getResult().getUsers()) {
+        if (isa<triton::LoadOp>(u))
+          continue;
+        if (allowInPlace && (isa<TLEVStoreOp>(u) || isa<triton::StoreOp>(u)))
+          continue; // in-place store (tt.store / tle_vstore): C8 remaps the
+                    // local_ptr per half
+        return true;
+      }
       continue;
     }
     if (isa<TLEVLoadOp, triton::gpu::LocalLoadOp>(user))
       continue;
+    if (allowInPlace && isa<TLEVStoreOp>(user))
+      continue; // in-place tle_vstore reading the memdesc directly
+    if (allowInPlace && isa<TLECopyLocalToGlobalOp>(user) &&
+        llvm::is_contained(user->getOperands(), buf))
+      continue; // sync copy-out reading the staged buffer: self-draining
     return true;
   }
   return false;
+}
+
+/// Where `op` sits in `body` when it is a direct child, else -1. The in/out
+/// fold orders reads against the write-back through these indices; a nested op
+/// (inside an scf.if, say) has no position in that order, and callers treat -1
+/// as "cannot reason about this use" rather than guessing.
+int64_t bodyIndex(Operation *op, Block *body) {
+  if (op->getBlock() != body)
+    return -1;
+  int64_t idx = 0;
+  for (Operation &o : *body) {
+    if (&o == op)
+      return idx;
+    ++idx;
+  }
+  return -1;
+}
+
+/// Every op that reads or writes a staged buffer, in no particular order.
+/// `unsupported` marks a use this pass cannot place: a nested op, a local_ptr
+/// with a use other than load/store, or an op kind the pipeline does not model.
+/// The in/out fold refuses to fold on an unsupported use -- a write-back that
+/// overwrites a live input is silent miscompilation, not a missed optimization.
+struct BufferUses {
+  SmallVector<Operation *, 4> reads;  // tt.load / tle_vload / local_load
+  SmallVector<Operation *, 4> writes; // tt.store / tle_vstore / copy-out
+  bool unsupported = false;
+};
+
+BufferUses summarizeBufferUses(Value buf, Block *body) {
+  BufferUses uses;
+  auto add = [&](Operation *op, bool isWrite) {
+    if (op->getBlock() != body) {
+      uses.unsupported = true;
+      return;
+    }
+    (isWrite ? uses.writes : uses.reads).push_back(op);
+  };
+  for (Operation *user : buf.getUsers()) {
+    if (isa<TLENormCopyGlobalToLocalOp, TLECopyGlobalToLocalOp>(user))
+      continue; // the staged fill: producer, not ordered against the compute
+    if (auto lp = dyn_cast<TLELocalPtrOp>(user)) {
+      for (Operation *u : lp.getResult().getUsers())
+        if (isa<triton::LoadOp>(u))
+          add(u, false);
+        else if (isa<triton::StoreOp, TLEVStoreOp>(u))
+          add(u, true);
+        else
+          uses.unsupported = true;
+      continue;
+    }
+    if (isa<TLEVLoadOp, triton::gpu::LocalLoadOp>(user)) {
+      add(user, false);
+      continue;
+    }
+    if (isa<TLEVStoreOp>(user)) {
+      add(user, true);
+      continue;
+    }
+    if (isa<TLECopyLocalToGlobalOp, TLENormCopyLocalToGlobalOp>(user)) {
+      add(user, true); // the copy-out consumes the tile as its result
+      continue;
+    }
+    uses.unsupported = true;
+  }
+  return uses;
 }
 
 /// The GM address inputs of a staged fill: the pointer tensor for a gather
@@ -225,6 +319,18 @@ struct Candidate {
   SmallVector<Operation *> outerPtrOps;
   /// `2H` buffer handles: `[cur_0..cur_{H-1}, nxt_0..nxt_{H-1}]`.
   SmallVector<Value> slots;
+  /// [output staging, TRITONXPU_TLE_PIPELINE_OUT=1] This candidate is a
+  /// copy-OUT (l2g), not an input fill (g2l). The output l2g is not prefetched
+  /// in the prologue and has no emitHalf prefetch; compute writes the result
+  /// into the cur slot, the l2g copies it out and, staying is_sync=true, drains
+  /// the slot before the next round reuses it.
+  bool isOutput = false;
+  /// The rotated LM buffer: the g2l's dst / the l2g's src. Used uniformly for
+  /// the per-slot remapping.
+  Value stagedBuffer;
+  /// For output reuse, the index of the input candidate it aliases onto (the
+  /// slot of cands[aliasIdx]).
+  unsigned aliasIdx = 0;
 };
 
 } // namespace
@@ -235,6 +341,19 @@ struct TritonXPUTLEPipelinePass
       TritonXPUTLEPipelinePass>::TritonXPUTLEPipelineBase;
 
   TritonXPUTLEPipelinePass() = default;
+
+  /// Everything pipelineLoop decides about a loop, in one place: whether it can
+  /// be pipelined at all, at what depth, and whether its copy-out folds into an
+  /// input rotation slot. Defined here because collectBaseFootprint (the budget
+  /// pre-pass) replays the same decisions; keep the two in lockstep by going
+  /// through planLoop, never by re-deriving a criterion.
+  struct LoopPlan {
+    SmallVector<Candidate> cands;
+    int64_t step = 0;
+    unsigned H = 1;
+    bool hasOutReuse = false;
+    Candidate outReuse;
+  };
 
   void runOnOperation() override {
     ModuleOp mod = getOperation();
@@ -286,23 +405,131 @@ struct TritonXPUTLEPipelinePass
   /// KB staging window above the reduce/scan scratch), and they are never
   /// pipeline candidates, so skip them.
   ///
-  /// Consistency: `collectCandidates` must exclude these buffers the same way
-  /// (not only skip them here while they still reach `fitBudget`'s
-  /// `sm -= perCoreBytes` -- `sm` is `unsigned`, so subtracting from 0 would
-  /// underflow); see the explicit `return` in `collectCandidates`.
-  void collectBaseFootprint(triton::FuncOp func, unsigned groupSize,
-                            unsigned &lmBytes, unsigned &smPerCoreBytes) {
+  /// WARNING consistency: `collectCandidates` must exclude these buffers too
+  /// (it cannot skip them only here while still letting them reach
+  /// `fitBudget`'s `sm -= perCoreBytes` -- `sm` is `unsigned`, so subtracting
+  /// from 0 underflows); see the explicit `return` in `collectCandidates`.
+  ///
+  /// [in/out reuse, seed] Structurally fold-shaped output alloc: the loop has a
+  /// single copy-out whose src is an out-of-loop LM buffer, and some staged
+  /// input candidate shares that l2g's GM descriptor (in-place write-back of
+  /// the same tensor). This is only the SEED for the budget discount below --
+  /// every pipelineLoop early exit, including fitBudget, is replayed by
+  /// planLoop in collectBaseFootprint, which drops the seed again unless the
+  /// loop really pipelines with the fold. Deliberately budget-free: the seed
+  /// must not depend on the footprint it feeds.
+  LocalAllocOp foldShapedOutputAlloc(scf::ForOp forOp, unsigned groupSize) {
+    static const bool reuseEn =
+        mlir::triton::tools::getBoolEnv("TRITONXPU_TLE_PIPELINE_OUT");
+    if (!reuseEn)
+      return nullptr;
+    Candidate oc;
+    if (!findOutputCandidate(forOp, groupSize, oc))
+      return nullptr;
+    SmallVector<Candidate> cands;
+    if (failed(collectCandidates(forOp, groupSize, cands,
+                                 /*emitRemarks=*/false)))
+      return nullptr;
+    Value odesc = oc.copyOp->getOperand(0);
+    for (const Candidate &c : cands)
+      if (c.copyOp->getOperand(0) == odesc && c.allocOp != oc.allocOp)
+        return oc.allocOp;
+    return nullptr;
+  }
+
+  /// One full-function footprint walk, charging every alloc except the ones in
+  /// `folded` (which rewriteLoop will erase).
+  ///
+  /// A `scope=smem` weight buffer is ONE cluster-wide copy of the whole array
+  /// (`TLESharedMemAlloc` sizes it `align64(numElems * elemBytes)` and stacks
+  /// it down from the top of SM), so it belongs in NEITHER accumulator here:
+  /// this pass's `lmBytes` / `smPerCoreBytes` are *per-core slice* units --
+  /// note the `sm * kCoresPerCluster` in `fitBudget` -- because they describe
+  /// the staged slots the pipeline itself creates.  Charging a whole-array
+  /// buffer into `smPerCoreBytes` and then multiplying by 64 over-counts it by
+  /// ~64x (measured: the 32768x2544 kernel's two `[4096] fp32` weights, 32 KB
+  /// per cluster in reality, were reported as `per-cluster shared memory 524288
+  /// bytes (8192 per core x 64 cores)`).  These buffers already have their own
+  /// authoritative check at the end of `TLESharedMemAlloc` (the 128 KB staging
+  /// window above the reduce/scan scratch), and they are never pipeline
+  /// candidates, so skip them.
+  ///
+  /// WARNING consistency: `collectCandidates` must exclude these buffers too
+  /// (it cannot skip them only here while still letting them reach
+  /// `fitBudget`'s `sm -= perCoreBytes` -- `sm` is `unsigned`, so subtracting
+  /// from 0 underflows); see the explicit `return` in `collectCandidates`.
+  static void computeBaseFootprint(triton::FuncOp func, unsigned groupSize,
+                                   const DenseSet<Operation *> &folded,
+                                   unsigned &lmBytes,
+                                   unsigned &smPerCoreBytes) {
     lmBytes = 0;
     smPerCoreBytes = 0;
     func.walk([&](LocalAllocOp alloc) {
       if (allocIsShared(alloc) && !isSharedMemDesc(alloc.getType()))
         return; // cluster-wide `scope=smem` buffer -- different unit, see above
+      if (folded.contains(alloc.getOperation()))
+        return; // folded into an input slot: no separate LM, not budgeted
       unsigned bytes = getPerCoreBytes(alloc, groupSize);
       if (isSharedMemDesc(alloc.getType()))
         smPerCoreBytes += bytes;
       else
         lmBytes += bytes;
     });
+  }
+
+  /// Baseline footprint of `func`, split by space, used by the hard gate in
+  /// runOnFunc and threaded into every fitBudget.
+  ///
+  /// [in/out reuse] A folded output alloc is erased by rewriteLoop, so charging
+  /// it would reject kernels that only fit after the fold -- but the discount
+  /// is only valid for a loop that actually pipelines AND folds, and that
+  /// decision
+  /// (`planLoop`) needs the footprint being computed. Iterate to a fixed point:
+  /// seed with every fold-shaped output (the widest possible set) and drop the
+  /// loops the planner rejects. Dropping a discount only raises the footprint,
+  /// which can only make other loops fail, so the iteration is monotone and
+  /// terminates. The surviving set is exactly the folds the rewrite applies --
+  /// every early exit (pipelined attr, `enable`, stages, step, nested, raw,
+  /// candidate collection, depth fallback, fitBudget) is replayed by planLoop
+  /// -- so the hard gate in runOnFunc never under-counts a buffer that will
+  /// still be allocated at runtime.
+  void collectBaseFootprint(triton::FuncOp func, unsigned groupSize,
+                            unsigned &lmBytes, unsigned &smPerCoreBytes) {
+    static const bool reuseEn =
+        mlir::triton::tools::getBoolEnv("TRITONXPU_TLE_PIPELINE_OUT");
+    if (!enable || !reuseEn) {
+      // No rewrite runs (or no fold is enabled), so every alloc is real.
+      DenseSet<Operation *> none;
+      computeBaseFootprint(func, groupSize, none, lmBytes, smPerCoreBytes);
+      return;
+    }
+
+    SmallVector<std::pair<scf::ForOp, Operation *>> foldCandidates;
+    func.walk([&](scf::ForOp forOp) {
+      if (LocalAllocOp a = foldShapedOutputAlloc(forOp, groupSize))
+        foldCandidates.emplace_back(forOp, a.getOperation());
+    });
+    DenseSet<Operation *> folded;
+    for (auto &p : foldCandidates)
+      folded.insert(p.second);
+
+    while (true) {
+      computeBaseFootprint(func, groupSize, folded, lmBytes, smPerCoreBytes);
+      bool dropped = false;
+      for (auto &p : foldCandidates) {
+        if (!folded.contains(p.second))
+          continue;
+        std::optional<LoopPlan> plan = planLoop(
+            p.first, groupSize, lmBytes, smPerCoreBytes, /*emitRemarks=*/false);
+        if (!plan || !plan->hasOutReuse ||
+            plan->outReuse.allocOp.getOperation() != p.second) {
+          folded.erase(p.second);
+          dropped = true;
+        }
+      }
+      if (!dropped)
+        return;
+    }
   }
 
   void runOnFunc(triton::FuncOp func, unsigned groupSize) {
@@ -336,21 +563,30 @@ struct TritonXPUTLEPipelinePass
       pipelineLoop(forOp, groupSize, lmBase, smBase);
   }
 
-  void pipelineLoop(scf::ForOp forOp, unsigned groupSize, unsigned lmBase,
-                    unsigned smBase) {
+  /// All of pipelineLoop's decisions, without touching the IR. `emitRemarks`
+  /// keeps the budget pre-pass in collectBaseFootprint quiet; the real run
+  /// emits the remarks exactly once. Returns nullopt when the loop is left
+  /// alone.
+  std::optional<LoopPlan> planLoop(scf::ForOp forOp, unsigned groupSize,
+                                   unsigned lmBase, unsigned smBase,
+                                   bool emitRemarks) {
+    if (!enable)
+      return std::nullopt;
     if (forOp->hasAttr(kPipelinedAttrName))
-      return;
+      return std::nullopt;
 
     unsigned stages = numStages;
     if (auto attr = forOp->getAttrOfType<IntegerAttr>(kNumStagesAttrName))
       stages = attr.getInt();
     if (stages < 2)
-      return; // pipelining off for this loop, and that is not worth a remark
+      return std::nullopt; // pipelining off for this loop, and that is not
+                           // worth a remark
 
     std::optional<int64_t> step = getConstantIntValue(forOp.getStep());
     if (!step || *step <= 0) {
-      forOp.emitRemark() << "loop step is not a positive constant";
-      return;
+      if (emitRemarks)
+        forOp.emitRemark() << "loop step is not a positive constant";
+      return std::nullopt;
     }
 
     Block *body = forOp.getBody();
@@ -362,57 +598,238 @@ struct TritonXPUTLEPipelinePass
         hasRaw = true;
     });
     if (nested) {
-      forOp.emitRemark() << "loop body contains a nested loop";
-      return;
+      if (emitRemarks)
+        forOp.emitRemark() << "loop body contains a nested loop";
+      return std::nullopt;
     }
     if (hasRaw) {
-      forOp.emitRemark() << "loop body contains triton_xpu.raw, whose memory "
-                            "effects are unknown (C21)";
-      return;
+      if (emitRemarks)
+        forOp.emitRemark() << "loop body contains triton_xpu.raw, whose memory "
+                              "effects are unknown (C21)";
+      return std::nullopt;
     }
 
     if (stages > kMaxStages) {
-      forOp.emitRemark() << "num_stages " << stages << " exceeds the "
-                         << kMaxStages
-                         << " stages this pass can honour: mfence is a bulk "
-                            "drain, so each of the "
-                         << kNumStagedSpaces
-                         << " staged memory space(s) supports depth 1; "
-                            "clamping to "
-                         << kMaxStages;
+      if (emitRemarks)
+        forOp.emitRemark() << "num_stages " << stages << " exceeds the "
+                           << kMaxStages
+                           << " stages this pass can honour: mfence is a bulk "
+                              "drain, so each of the "
+                           << kNumStagedSpaces
+                           << " staged memory space(s) supports depth 1; "
+                              "clamping to "
+                           << kMaxStages;
       stages = kMaxStages;
     }
 
-    SmallVector<Candidate> cands;
-    if (failed(collectCandidates(forOp, groupSize, cands)))
-      return;
+    LoopPlan plan;
+    plan.step = *step;
+    if (failed(collectCandidates(forOp, groupSize, plan.cands, emitRemarks)))
+      return std::nullopt;
 
     unsigned H = stages - 1;
-    if (H >= 2 && llvm::any_of(cands, [](const Candidate &c) {
+    if (H >= 2 && llvm::any_of(plan.cands, [](const Candidate &c) {
           return c.originIsShared;
         })) {
-      forOp.emitRemark()
-          << "depth 2 alternates memory spaces, so every staged "
-             "buffer must start in lm; this loop stages one from "
-             "sm, falling back to depth 1";
+      if (emitRemarks)
+        forOp.emitRemark()
+            << "depth 2 alternates memory spaces, so every "
+               "staged buffer must start in lm; this loop stages "
+               "one from sm, falling back to depth 1";
       H = 1;
     }
 
-    if (failed(fitBudget(forOp, cands, H, lmBase, smBase)))
-      return;
+    // [in/out reuse, TRITONXPU_TLE_PIPELINE_OUT=1, off by default] Alias the
+    // output l2g's source buffer onto the rotation slot of the input it writes
+    // back in place, so no separate output LM is allocated; the store and the
+    // l2g are redirected onto that slot and the now-dead output alloc is
+    // erased. findInPlaceAlias owns the full eligibility rule (desc match,
+    // LM-only, input dead before the write-back).
+    plan.hasOutReuse =
+        findInPlaceAlias(forOp, groupSize, plan.cands, plan.outReuse);
+    if (plan.hasOutReuse && H > 1) {
+      // Depth 2 alternates halves through SM, but the write-back is an LM->GM
+      // copy through the aliased input slot -- the fold's eligibility check and
+      // the l2g assume LM. A folded loop therefore runs at depth 1, where every
+      // slot stays in its origin space (LM). This costs no LM: depth 1 and
+      // depth 2 both keep two LM slots per candidate.
+      if (emitRemarks)
+        forOp.emitRemark() << "in/out reuse writes back through an lm slot, so "
+                              "the folded loop runs at depth 1";
+      H = 1;
+    }
 
-    rewriteLoop(forOp, cands, H, *step);
-    LLVM_DEBUG(llvm::dbgs()
-               << "[tle-pipeline] pipelined loop @" << forOp << ": H=" << H
-               << ", staged=" << cands.size() << "\n");
+    if (failed(fitBudget(forOp, plan.cands, H, lmBase, smBase, emitRemarks)))
+      return std::nullopt;
+    plan.H = H;
+    return plan;
+  }
+
+  void pipelineLoop(scf::ForOp forOp, unsigned groupSize, unsigned lmBase,
+                    unsigned smBase) {
+    std::optional<LoopPlan> plan =
+        planLoop(forOp, groupSize, lmBase, smBase, /*emitRemarks=*/true);
+    if (!plan)
+      return;
+    rewriteLoop(forOp, plan->cands, plan->H, plan->step,
+                plan->hasOutReuse ? &plan->outReuse : nullptr);
+    LLVM_DEBUG(llvm::dbgs() << "[tle-pipeline] pipelined loop @" << forOp
+                            << ": H=" << plan->H
+                            << ", staged=" << plan->cands.size() << "\n");
+  }
+
+  /// Find the loop body's single copy-out (l2g) whose src buffer is an
+  /// out-of-loop LM alloc used only by an out-of-loop local_ptr (for the store)
+  /// plus this l2g. Builds an isOutput Candidate. Returns false when that does
+  /// not hold (more than one l2g / src is not an out-of-loop LM alloc / some
+  /// other user / the buffer is not write-only in the loop).
+  bool findOutputCandidate(scf::ForOp forOp, unsigned groupSize,
+                           Candidate &oc) {
+    Block *body = forOp.getBody();
+    TLECopyLocalToGlobalOp l2g;
+    unsigned n = 0;
+    body->walk([&](TLECopyLocalToGlobalOp op) {
+      if (op->getBlock() == body) {
+        l2g = op;
+        ++n;
+      }
+    });
+    if (!l2g || n != 1)
+      return false;
+    Value src = l2g.getSrcBuffer();
+    auto alloc = src.getDefiningOp<LocalAllocOp>();
+    if (!alloc || forOp->isAncestor(alloc))
+      return false;
+    if (isSharedMemDesc(alloc.getType()))
+      return false; // the output slot must live in LM
+    for (Operation *user : src.getUsers()) {
+      if (user == l2g.getOperation())
+        continue;
+      if (forOp->isAncestor(user)) {
+        // A second fill into the staging buffer would be redirected onto the
+        // alias slot along with the store and the l2g (the fold remaps the
+        // buffer wholesale), so the loop would load the wrong tensor into the
+        // input slot. Only result stores may touch the buffer in the loop.
+        if (isa<TLENormCopyGlobalToLocalOp, TLECopyGlobalToLocalOp>(user))
+          return false;
+        continue;
+      }
+      auto lp = dyn_cast<TLELocalPtrOp>(user);
+      if (!lp)
+        return false;
+      for (Operation *u : lp.getResult().getUsers())
+        if (!forOp->isAncestor(u))
+          return false; // local_ptr may only be used by stores inside the loop
+      oc.outerPtrOps.push_back(lp);
+    }
+    // The staging buffer is write-only inside the loop: result stores and then
+    // the one copy-out. A load would observe whatever the previous iteration
+    // left in the buffer, and a store after the copy-out would be copied out a
+    // round late (or never) -- the fold would change what the l2g reads in both
+    // cases because the slot carries this iteration's input tile. Reject.
+    BufferUses uses = summarizeBufferUses(src, body);
+    if (uses.unsupported || !uses.reads.empty())
+      return false;
+    int64_t l2gIdx = bodyIndex(l2g.getOperation(), body);
+    int64_t firstStoreIdx = -1;
+    int64_t lastStoreIdx = -1;
+    unsigned copiesOut = 0;
+    for (Operation *w : uses.writes) {
+      int64_t idx = bodyIndex(w, body);
+      if (idx < 0)
+        return false;
+      if (isa<TLECopyLocalToGlobalOp, TLENormCopyLocalToGlobalOp>(w)) {
+        ++copiesOut;
+        continue;
+      }
+      if (firstStoreIdx < 0)
+        firstStoreIdx = idx;
+      lastStoreIdx = idx;
+    }
+    // Exactly the one l2g, at least one store, and the copy-out after all of
+    // them: the l2g must carry this iteration's result.
+    if (copiesOut != 1 || firstStoreIdx < 0 || lastStoreIdx > l2gIdx)
+      return false;
+    oc.isOutput = true;
+    oc.copyOp =
+        l2g.getOperation(); // in an output candidate, copyOp holds the l2g
+    oc.allocOp = alloc;
+    oc.stagedBuffer = src;
+    oc.originIsShared = false;
+    oc.perCoreBytes = getPerCoreBytes(alloc, groupSize);
+    return true;
+  }
+
+  /// [in/out reuse, TRITONXPU_TLE_PIPELINE_OUT] Whether this loop's copy-out
+  /// can be folded into an input rotation slot. Owns the whole eligibility rule
+  /// so that pipelineLoop (which rewrites) and collectBaseFootprint (which
+  /// discounts the erased output alloc) cannot drift apart:
+  ///   * one write-only output buffer whose stores all precede the copy-out
+  ///     (findOutputCandidate);
+  ///   * a staged input candidate on the same GM descriptor, a distinct buffer,
+  ///     and LM-origin: depth-1 slots keep the origin space, and the write-back
+  ///     store/l2g is only defined for LM;
+  ///   * every read of that input precedes the first redirected write. The slot
+  ///     is dead as an input the moment compute writes the result into it; a
+  ///     read after that point would observe the result instead of the input
+  ///     tile, so a fold with a live input slot is rejected outright (silent
+  ///     miscompilation, not a missed optimization).
+  bool findInPlaceAlias(scf::ForOp forOp, unsigned groupSize,
+                        ArrayRef<Candidate> cands, Candidate &outReuse) {
+    static const bool reuseEn =
+        mlir::triton::tools::getBoolEnv("TRITONXPU_TLE_PIPELINE_OUT");
+    if (!reuseEn || cands.empty())
+      return false;
+    if (!findOutputCandidate(forOp, groupSize, outReuse))
+      return false;
+    Block *body = forOp.getBody();
+    BufferUses outUses = summarizeBufferUses(outReuse.stagedBuffer, body);
+    if (outUses.unsupported || !outUses.reads.empty())
+      return false;
+    int64_t firstWrite = std::numeric_limits<int64_t>::max();
+    for (Operation *w : outUses.writes) {
+      int64_t idx = bodyIndex(w, body);
+      if (idx < 0)
+        return false;
+      firstWrite = std::min(firstWrite, idx);
+    }
+    Value odesc = outReuse.copyOp->getOperand(0);
+    for (unsigned i = 0; i < cands.size(); ++i) {
+      const Candidate &in = cands[i];
+      if (in.copyOp->getOperand(0) != odesc || in.allocOp == outReuse.allocOp)
+        continue; // not an in-place write-back of the same tensor
+      if (in.originIsShared)
+        continue; // the write-back slot must stay in LM
+      BufferUses inUses = summarizeBufferUses(in.stagedBuffer, body);
+      if (inUses.unsupported || !inUses.writes.empty())
+        continue; // the alias slot must be a pure input buffer
+      int64_t lastRead = -1;
+      bool ordered = true;
+      for (Operation *r : inUses.reads) {
+        int64_t idx = bodyIndex(r, body);
+        if (idx < 0) {
+          ordered = false;
+          break;
+        }
+        lastRead = std::max(lastRead, idx);
+      }
+      if (!ordered || lastRead >= firstWrite)
+        continue; // a read would observe the write-back
+      outReuse.aliasIdx = i;
+      return true;
+    }
+    return false;
   }
 
   /// Every GM->LM/SM fill in `forOp` that can be moved an iteration early, with
   /// a remark on each one that cannot. Fails only when nothing is stageable.
   LogicalResult collectCandidates(scf::ForOp forOp, unsigned groupSize,
-                                  SmallVectorImpl<Candidate> &cands) {
+                                  SmallVectorImpl<Candidate> &cands,
+                                  bool emitRemarks = true) {
     Block *body = forOp.getBody();
     Value iv = forOp.getInductionVar();
+    static const bool inplaceAllowed =
+        mlir::triton::tools::getBoolEnv("TRITONXPU_TLE_PIPELINE_INPLACE");
 
     auto isStagedFill = [](Operation *op) {
       return isa<TLENormCopyGlobalToLocalOp, TLECopyGlobalToLocalOp>(op);
@@ -420,23 +837,26 @@ struct TritonXPUTLEPipelinePass
 
     DenseMap<Value, unsigned> fillCount;
     body->walk([&](Operation *op) {
-      if (isStagedFill(op))
+      if (isStagedFill(op)) {
         ++fillCount[copyDstBuffer(op)];
+      }
     });
 
     body->walk([&](Operation *op) {
       if (!isStagedFill(op))
         return;
       if (op->getBlock() != body) {
-        op->emitRemark() << "copy is nested inside a region (predicated copies "
-                            "are not staged)";
+        if (emitRemarks)
+          op->emitRemark() << "copy is nested inside a region (predicated "
+                              "copies are not staged)";
         return;
       }
       Value dst = copyDstBuffer(op);
       auto alloc = dst.getDefiningOp<LocalAllocOp>();
       if (!alloc || forOp->isAncestor(alloc)) {
-        op->emitRemark()
-            << "destination buffer is not a ttg.local_alloc outside the loop";
+        if (emitRemarks)
+          op->emitRemark()
+              << "destination buffer is not a ttg.local_alloc outside the loop";
         return;
       }
       // A cluster-wide `scope=smem` buffer (see `allocIsShared`) is ONE copy of
@@ -447,24 +867,30 @@ struct TritonXPUTLEPipelinePass
       // underflows (both are `unsigned`).  Exclude it explicitly rather than
       // relying on the current shapes never staging an SM fill.
       if (allocIsShared(alloc) && !isSharedMemDesc(alloc.getType())) {
-        op->emitRemark() << "cluster-wide scope=smem buffer is not a pipeline "
-                            "candidate";
+        if (emitRemarks)
+          op->emitRemark()
+              << "cluster-wide scope=smem buffer is not a pipeline "
+                 "candidate";
         return;
       }
       if (fillCount.lookup(dst) > 1) {
-        op->emitRemark()
-            << "destination buffer is filled more than once in the loop body";
+        if (emitRemarks)
+          op->emitRemark()
+              << "destination buffer is filled more than once in the loop body";
         return;
       }
-      if (bufferIsWrittenOrCopiedOut(dst)) {
-        op->emitRemark() << "destination buffer is also written or copied out";
+      if (bufferIsWrittenOrCopiedOut(dst, inplaceAllowed)) {
+        if (emitRemarks)
+          op->emitRemark()
+              << "destination buffer is also written or copied out";
         return;
       }
       Candidate c;
       if (failed(collectAddressSlice(copyAddressRoots(op), body, iv,
                                      c.addressSlice))) {
-        op->emitRemark() << "copy address does not depend only on the "
-                            "induction variable and loop invariants";
+        if (emitRemarks)
+          op->emitRemark() << "copy address does not depend only on the "
+                              "induction variable and loop invariants";
         return;
       }
       for (Operation *user : dst.getUsers()) {
@@ -474,25 +900,27 @@ struct TritonXPUTLEPipelinePass
         if (!lp || llvm::any_of(lp.getResult().getUsers(), [&](Operation *u) {
               return !forOp->isAncestor(u);
             })) {
-          op->emitRemark() << "destination buffer is used outside the loop";
+          if (emitRemarks)
+            op->emitRemark() << "destination buffer is used outside the loop";
           return;
         }
         c.outerPtrOps.push_back(lp);
       }
       c.copyOp = op;
       c.allocOp = alloc;
-      // Only accept descs whose space has been rewritten to `#triton_xpu.smem`
-      // (i.e. real per-core slices, in the same unit as `fitBudget`). A
-      // cluster-wide buffer that only carries the `xpu.mem_scope` attribute has
-      // already returned in the explicit exclusion above, so it never reaches
-      // this line.
+      c.stagedBuffer = dst;
+      // Only count buffers whose space has been rewritten to `#triton_xpu.smem`
+      // (= a true per-core slice, in the same unit as `fitBudget`). A
+      // cluster-wide buffer carrying only the `xpu.mem_scope` attribute already
+      // returned at the explicit exclusion above and never reaches this line.
       c.originIsShared = isSharedMemDesc(alloc.getType());
       c.perCoreBytes = getPerCoreBytes(alloc, groupSize);
       cands.push_back(std::move(c));
     });
 
     if (cands.empty()) {
-      forOp.emitRemark() << "no stageable GM->LM copy in the loop";
+      if (emitRemarks)
+        forOp.emitRemark() << "no stageable GM->LM copy in the loop";
       return failure();
     }
     return success();
@@ -502,7 +930,8 @@ struct TritonXPUTLEPipelinePass
   /// 1 does not fit, in which case the loop is left alone. `lmBase`/`smBase`
   /// are the function's baseline footprint, computed once in runOnFunc.
   LogicalResult fitBudget(scf::ForOp forOp, ArrayRef<Candidate> cands,
-                          unsigned &H, unsigned lmBase, unsigned smBase) {
+                          unsigned &H, unsigned lmBase, unsigned smBase,
+                          bool emitRemarks) {
     while (true) {
       unsigned lm = lmBase, sm = smBase;
       for (const Candidate &c : cands) {
@@ -521,7 +950,8 @@ struct TritonXPUTLEPipelinePass
       msg += " after double buffering";
       if (canDowngrade)
         msg += "; falling back to depth " + std::to_string(H - 1);
-      forOp.emitRemark() << msg;
+      if (emitRemarks)
+        forOp.emitRemark() << msg;
       if (!canDowngrade)
         return failure();
       --H;
@@ -529,7 +959,7 @@ struct TritonXPUTLEPipelinePass
   }
 
   void rewriteLoop(scf::ForOp forOp, SmallVectorImpl<Candidate> &cands,
-                   unsigned H, int64_t stepConst) {
+                   unsigned H, int64_t stepConst, Candidate *outReuse) {
     MLIRContext *ctx = forOp.getContext();
     Location loc = forOp.getLoc();
     Value lb = forOp.getLowerBound(), ub = forOp.getUpperBound();
@@ -573,7 +1003,9 @@ struct TritonXPUTLEPipelinePass
     // half as dead code; the prefetch clones them itself with a shifted offset.
     DenseSet<Operation *> skipInCompute;
     for (Candidate &c : cands)
-      skipInCompute.insert(c.copyOp);
+      if (!c.isOutput)
+        skipInCompute.insert(
+            c.copyOp); // the output l2g must stay in the body to be cloned
     for (Operation &op : llvm::reverse(*body)) {
       if (skipInCompute.contains(&op) || op.getNumResults() == 0 ||
           op.use_empty() || !isMemoryEffectFree(&op))
@@ -588,6 +1020,9 @@ struct TritonXPUTLEPipelinePass
       IRMapping map;
       map.map(origIV, off);
       for (unsigned ci = 0; ci < cands.size(); ++ci) {
+        if (cands[ci].isOutput)
+          continue; // outputs are not prefetched: compute writes them, then
+                    // they copy out asynchronously
         for (Operation *op : cands[ci].addressSlice)
           if (!map.lookupOrNull(op->getResult(0)))
             ib.clone(*op, map);
@@ -649,10 +1084,14 @@ struct TritonXPUTLEPipelinePass
     auto emitHalf = [&](OpBuilder &hb, unsigned h, Value computeOff,
                         ArrayRef<Value> in) -> SmallVector<Value> {
       std::set<unsigned> masks;
-      for (Candidate &c : cands)
+      for (Candidate &c : cands) {
+        if (c.isOutput)
+          continue; // the output's drain is on GM and sits before the l2g, not
+                    // in the top-of-body input drain
         masks.insert(slotIsShared(h, H, c.originIsShared)
                          ? kSharedMemWaitMask
                          : static_cast<unsigned>(waitMask));
+      }
       for (unsigned m : masks)
         hb.create<TLEWaitOp>(loc, hb.getI32IntegerAttr(m));
 
@@ -671,12 +1110,29 @@ struct TritonXPUTLEPipelinePass
       for (unsigned i = 0; i < in.size(); ++i)
         map.map(body->getArgument(1 + i), in[i]);
       for (unsigned ci = 0; ci < cands.size(); ++ci)
-        map.map(copyDstBuffer(cands[ci].copyOp), slotArgs[ci][h]);
+        map.map(cands[ci].stagedBuffer, slotArgs[ci][h]);
+      // in/out reuse: the output buffer aliases onto the input's current slot
+      // (in-place write-back). The store and the l2g (both in the body) are
+      // redirected to the input slot through this map; the l2g stays sync and
+      // opens no separate output LM. planLoop keeps a folded loop at depth 1
+      // and only aliases an LM-origin input, so every slot this can land on is
+      // LM
+      // -- which is what the write-back's store/l2g lowering requires.
+      if (outReuse) {
+        assert(!slotIsShared(h, H, cands[outReuse->aliasIdx].originIsShared) &&
+               "in/out reuse assumes the aliased slot stays in lm");
+        map.map(outReuse->stagedBuffer, slotArgs[outReuse->aliasIdx][h]);
+      }
       // C8: `tle_local_ptr` discards its indices and lowers to a constant gep,
       // so there is one per slot and the loop-invariant ones must come back in.
       for (Candidate &c : cands)
         for (Operation *lp : c.outerPtrOps)
           retypeLocalPtr(lp, hb.clone(*lp, map));
+      if (outReuse)
+        for (Operation *lp : outReuse->outerPtrOps)
+          retypeLocalPtr(
+              lp,
+              hb.clone(*lp, map)); // the output's local_ptr -> the input slot
       for (Operation &op : body->without_terminator())
         if (!skipInCompute.contains(&op))
           retypeLocalPtr(&op, hb.clone(op, map));
@@ -735,6 +1191,17 @@ struct TritonXPUTLEPipelinePass
       for (Operation *lp : c.outerPtrOps)
         if (lp->use_empty())
           lp->erase();
+    // in/out reuse: the output's local_ptr and alloc are now dead (the
+    // store/l2g were redirected to the input slot), so erase them to actually
+    // reclaim that output LM -- this is where the post-reuse budget reduction
+    // comes from.
+    if (outReuse) {
+      for (Operation *lp : outReuse->outerPtrOps)
+        if (lp->use_empty())
+          lp->erase();
+      if (outReuse->allocOp->use_empty())
+        outReuse->allocOp->erase();
+    }
   }
 };
 
