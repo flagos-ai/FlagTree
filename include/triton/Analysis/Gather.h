@@ -1,0 +1,65 @@
+/*
+ * Copyright 2026 FlagOS Contributors
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining
+ * a copy of this software and associated documentation files
+ * (the "Software"), to deal in the Software without restriction,
+ * including without limitation the rights to use, copy, modify, merge,
+ * publish, distribute, sublicense, and/or sell copies of the Software,
+ * and to permit persons to whom the Software is furnished to do so,
+ * subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be
+ * included in all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+ * EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+ * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+ * IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+ * CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+ * TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+ * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+ */
+
+#ifndef TRITON_ANALYSIS_GATHER_H
+#define TRITON_ANALYSIS_GATHER_H
+
+#include "llvm/ADT/DenseMap.h"
+#include <optional>
+
+namespace mlir {
+class Operation;
+class RankedTensorType;
+namespace triton {
+class GatherOp;
+
+enum class GatherScope { Shared, Thread, Warp };
+
+// A register path names all possible sources for a fixed result register.
+// With aligned columns only the index varies. Otherwise the querying lane
+// and warp can change the source register too, even for a constant index.
+struct GatherPlan {
+  GatherScope scope = GatherScope::Shared;
+  std::optional<unsigned> registerMask;
+  unsigned pack = 1;
+};
+
+using GatherPlans = llvm::DenseMap<Operation *, GatherPlan>;
+
+struct GatherAccess {
+  GatherScope scope;
+  bool distributedIndices;
+};
+
+GatherAccess getGatherAccess(RankedTensorType src, RankedTensorType indices,
+                             unsigned axis);
+
+// Find a local copy in the querying warp by composing the column map with
+// the source inverse. Failure to prove ownership requires scratch.
+GatherPlan remapGather(RankedTensorType src, RankedTensorType indices,
+                       unsigned axis);
+
+unsigned getGatherScratchSize(RankedTensorType src);
+} // namespace triton
+} // namespace mlir
+#endif

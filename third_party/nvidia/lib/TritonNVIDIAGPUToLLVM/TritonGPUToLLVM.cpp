@@ -126,9 +126,12 @@ struct ConvertTritonGPUToLLVM
     TargetInfo targetInfo(computeCapability, ptxVersion);
 
     // Allocate shared memory and set barrier
+    // Keep final gather decisions across dialect conversion. Operand
+    // producers may already have been rewritten when a pattern fires.
+    mlir::triton::GatherPlans gatherPlans;
     ModuleAllocation allocation(
         mod, mlir::triton::nvidia_gpu::getNvidiaAllocationAnalysisScratchSizeFn(
-                 targetInfo));
+                 targetInfo, &gatherPlans));
     ModuleMembarAnalysis membarPass(&allocation, NVIDIA::canSkipBarSync);
     membarPass.run();
 
@@ -228,8 +231,8 @@ struct ConvertTritonGPUToLLVM
                                                  targetInfo, benefit);
     mlir::triton::populateScanOpToLLVMPatterns(typeConverter, patterns,
                                                targetInfo, benefit);
-    mlir::triton::populateGatherOpToLLVMPatterns(typeConverter, patterns,
-                                                 targetInfo, benefit);
+    mlir::triton::populateGatherOpToLLVMPatternsWithPlans(
+        typeConverter, patterns, targetInfo, benefit, gatherPlans);
     populateBarrierOpToLLVMPatterns(typeConverter, patterns, benefit,
                                     targetInfo);
     populateTensorPtrOpsToLLVMPatterns(typeConverter, patterns, benefit);

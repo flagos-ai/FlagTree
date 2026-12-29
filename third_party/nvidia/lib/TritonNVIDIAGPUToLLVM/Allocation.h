@@ -2,6 +2,7 @@
 #define TRITON_CONVERSION_TRITONNVIDIAGPU_TO_LLVM_ALLOCATION_H
 
 #include "mlir/IR/Operation.h"
+#include "triton/Analysis/Gather.h"
 
 #include <functional>
 
@@ -10,8 +11,12 @@ namespace triton {
 class TargetInfoBase;
 
 namespace nvidia_gpu {
+GatherPlan planGather(GatherOp op, RankedTensorType src,
+                      RankedTensorType indices);
+
 std::function<unsigned(Operation *)>
-getNvidiaAllocationAnalysisScratchSizeFn(TargetInfoBase &targetInfo);
+getNvidiaAllocationAnalysisScratchSizeFn(TargetInfoBase &targetInfo,
+                                         GatherPlans *plans = nullptr);
 
 } // namespace nvidia_gpu
 } // namespace triton
