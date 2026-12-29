@@ -636,6 +636,26 @@ class HggcLauncher(object):
         )
 
         self.num_ctas = getattr(metadata, "num_ctas", 1)
+        self.signature = signature
+        self.dispatch = getattr(metadata, "ppu_aiu_dispatch", None)
+        self.generic_function = None
+        # Maps a kernel function argument index (excluding constexprs) to its
+        # position in the bound arguments passed to the launcher.
+        self.arg_positions = [i for i, (_k, v) in enumerate(signature.items()) if v != "constexpr"]
+        self.dispatch_checks = None
+        if isinstance(self.dispatch, dict):
+            checks = []
+            valid = True
+            for check in self.dispatch.get("checks", ()):
+                if len(check) != 2:
+                    continue
+                lhs_i, rhs_i = check
+                if lhs_i >= len(self.arg_positions) or rhs_i >= len(self.arg_positions):
+                    valid = False
+                    break
+                checks.append((self.arg_positions[lhs_i], self.arg_positions[rhs_i]))
+            if valid:
+                self.dispatch_checks = checks
         self.launch = wrap_handle_tensordesc(mod.launch, signature, tensordesc_meta)
         self.global_scratch_size = metadata.global_scratch_size
         self.global_scratch_align = metadata.global_scratch_align
@@ -644,7 +664,32 @@ class HggcLauncher(object):
         self.launch_cooperative_grid = metadata.launch_cooperative_grid
         self.launch_pdl = metadata.launch_pdl
 
+    def set_generic_function(self, function):
+        self.generic_function = function
+
+    def _use_generic(self, args):
+        if self.generic_function is None:
+            return False
+        if self.dispatch_checks is None:
+            return True
+        base = len(args) - len(self.signature)
+        if base < 0:
+            return True
+        for lhs_i, rhs_i in self.dispatch_checks:
+            lhs = args[base + lhs_i]
+            rhs = args[base + rhs_i]
+            lhs = getattr(lhs, "value", lhs)
+            rhs = getattr(rhs, "value", rhs)
+            try:
+                if bool(lhs != rhs):
+                    return True
+            except Exception:
+                return True
+        return False
+
     def __call__(self, gridX, gridY, gridZ, stream, function, *args):
+        if self._use_generic(args):
+            function = self.generic_function
 
         def allocate_scratch(size, align, allocator):
             if size > 0:

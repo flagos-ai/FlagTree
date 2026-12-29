@@ -508,6 +508,15 @@ class CompiledKernel:
         # TODO: n_regs, n_spills should be metadata generated when calling `ptxas`
         self.module, self.function, self.n_regs, self.n_spills, self.n_max_threads = kernel_driver.utils.load_binary(
             self.name, self.kernel, self.metadata.shared, device)
+        set_generic = getattr(self._run, "set_generic_function", None)
+        dispatch = getattr(self.metadata, "ppu_aiu_dispatch", None)
+        if set_generic is not None and dispatch:
+            generic_name = dispatch.get("generic") if isinstance(dispatch, dict) else None
+            if generic_name:
+                _gmod, generic_fn, _gr, _gs, _gmt = kernel_driver.utils.load_binary(generic_name, self.kernel,
+                                                                                    self.metadata.shared, device)
+                self._ppu_generic_module = _gmod
+                set_generic(generic_fn)
         warp_size = self.metadata.target.warp_size
         if self.metadata.num_warps * warp_size > self.n_max_threads:
             raise_(OutOfResources(self.metadata.num_warps * warp_size, self.n_max_threads, "threads"))

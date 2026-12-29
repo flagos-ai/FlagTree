@@ -9,6 +9,7 @@ endif()
 
 add_triton_library(TritonPPUGPUTransforms
   AcceleratePPUMatmul.cpp
+  AIRowStrideKernelDispatch.cpp
   AIULowering.cpp
   TlePromoteAsyncLoadToAIU.cpp
   TleLowerPipe.cpp

@@ -323,6 +323,10 @@ def _aiu_partitions_kernel(x, y, rows, cols, row_stride, BT: tl.constexpr, BV: t
 @pytest.mark.parametrize("worker_warps", [4, 8])
 @pytest.mark.parametrize("rows,cols,row_stride", [
     (256, 128, 128),
+    (256, 128, 256),
+    # a column check with a stride that is not a multiple of the row length is
+    # copied by the threads of the warp group, not by the AIU
+    (200, 100, 128),
 ])
 def test_aiu_load_in_default_and_worker_partitions(rows, cols, row_stride, worker_warps):
     """The default warps and a worker group each promote their own block-pointer
