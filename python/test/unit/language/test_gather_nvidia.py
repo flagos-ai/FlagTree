@@ -1,11 +1,10 @@
 import pytest
 import torch
-
 import triton
 import triton.language as tl
+from triton._internal_testing import is_cuda, is_interpreter
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
-from triton._internal_testing import is_cuda, is_interpreter
 
 pytestmark = pytest.mark.skipif(not is_cuda() or is_interpreter(), reason="NVIDIA gather lowering")
 
@@ -46,6 +45,37 @@ def test_warp_rows(device, dtype, axis, cross):
     if not cross:
         assert kernel.metadata.shared == 0
         assert "shfl.sync.idx" in kernel.asm["ptx"]
+
+
+@triton.jit
+def _long_index(x, keys, y, CROSS: tl.constexpr):
+    i = tl.arange(0, 64)
+    # The value graph exceeds the bit proof's visit budget. A fresh
+    # unknown at the frontier suffices for the masked relative offset.
+    value = tl.full((64, ), 0, tl.int32)
+    for k in tl.static_range(128):
+        value = value ^ tl.load(keys + k * 64 + i)
+    j = i + ((value & 31) - (i & 31))
+    if CROSS:
+        j = j ^ tl.where(value == 17, 32, 0)
+    tl.store(y + i, tl.gather(tl.load(x + i), j, axis=0))
+
+
+@pytest.mark.parametrize("cross", [False, True])
+def test_long_index_frontier(device, cross):
+    x = torch.arange(64, dtype=torch.int32, device=device)
+    # The first 126 rows cancel in pairs. Exactly one lane requests
+    # the other warp in the negative case.
+    keys = x.repeat(128, 1)
+    keys[-2].zero_()
+    keys[-1].bitwise_xor_(7)
+    y = torch.empty_like(x)
+    kernel = _long_index[(1, )](x, keys, y, cross, num_warps=2)
+    ref = x ^ 7
+    if cross:
+        ref[22] = 49
+    torch.testing.assert_close(y, ref, rtol=0, atol=0)
+    assert (kernel.metadata.shared == 0) == (not cross)
 
 
 @triton.jit
