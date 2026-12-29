@@ -22,11 +22,13 @@
  */
 
 #include "Allocation.h"
+#include "TritonNVIDIAGPUToLLVM/Passes.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "triton/Analysis/ValueBounds.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
+#include "triton/Dialect/TritonGPU/Transforms/Passes.h"
 #include "llvm/Support/MathExtras.h"
 
 namespace mlir::triton::nvidia_gpu {
@@ -315,3 +317,25 @@ void pruneGatherSlots(GatherOp op, GatherPlan &plan) {
 }
 
 } // namespace mlir::triton::nvidia_gpu
+
+namespace mlir::triton {
+#define GEN_PASS_DEF_OPTIMIZEGATHERROWSNV
+#include "TritonNVIDIAGPUToLLVM/Passes.h.inc"
+
+namespace {
+GatherPolicy getGatherPolicy() {
+  return {nvidia_gpu::planGather, nvidia_gpu::useWarpRows};
+}
+
+struct OptimizeGatherRowsNv
+    : public impl::OptimizeGatherRowsNvBase<OptimizeGatherRowsNv> {
+  void runOnOperation() override {
+    gpu::optimizeGatherRows(getOperation(), getGatherPolicy());
+  }
+};
+} // namespace
+
+std::unique_ptr<OperationPass<ModuleOp>> createOptimizeThreadLocalityNvPass() {
+  return gpu::createOptimizeThreadLocalityWithGatherPolicy(getGatherPolicy());
+}
+} // namespace mlir::triton

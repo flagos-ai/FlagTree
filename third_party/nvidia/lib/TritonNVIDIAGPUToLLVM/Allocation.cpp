@@ -12,7 +12,6 @@
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
-#include "triton/Dialect/TritonGPU/Transforms/Passes.h"
 #include "triton/Tools/GenericSwizzling.h"
 #include "triton/Tools/LayoutUtils.h"
 #ifdef __TLE__
@@ -171,11 +170,6 @@ getNvidiaAllocationAnalysisScratchSizeFn(TargetInfoBase &targetInfo,
 } // namespace mlir::triton::nvidia_gpu
 
 namespace mlir::triton {
-std::unique_ptr<OperationPass<ModuleOp>> createOptimizeThreadLocalityNvPass() {
-  return gpu::createOptimizeThreadLocalityWithGatherPolicy(
-      {nvidia_gpu::planGather, nvidia_gpu::useWarpRows});
-}
-
 std::unique_ptr<OperationPass<ModuleOp>>
 createAllocateSharedMemoryNvPass(int32_t computeCapability,
                                  int32_t ptxVersion) {

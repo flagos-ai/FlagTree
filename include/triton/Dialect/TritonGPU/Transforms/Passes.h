@@ -44,6 +44,9 @@ namespace gpu {
 std::unique_ptr<OperationPass<ModuleOp>>
 createOptimizeThreadLocalityWithGatherPolicy(GatherPolicy policy);
 
+// Materialize proven row views at the end of TTGIR layout optimization.
+void optimizeGatherRows(ModuleOp mod, GatherPolicy policy);
+
 /// Generate the code for registering passes.
 #define GEN_PASS_REGISTRATION
 #include "triton/Dialect/TritonGPU/Transforms/Passes.h.inc"

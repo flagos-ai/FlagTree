@@ -32,6 +32,7 @@ void init_triton_nvidia_passes_ttgpuir(py::module &&m) {
   using namespace mlir::triton;
   ADD_PASS_WRAPPER_0("add_optimize_thread_locality",
                      createOptimizeThreadLocalityNvPass);
+  ADD_PASS_WRAPPER_0("add_optimize_gather_rows", createOptimizeGatherRowsNv);
   // TODO: it is weird to pass mlir::triton::NVVM here since the conversion is
   // nvidia-specificontext
   m.def("add_allocate_shared_memory_nv",

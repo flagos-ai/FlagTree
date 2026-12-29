@@ -44,6 +44,7 @@
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Tools/LayoutUtils.h"
 #include "llvm/ADT/MapVector.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/Support/MathExtras.h"
 #ifdef __TLE__
 #include "tle/dialect/include/Analysis/GatherLayout.h"
@@ -151,8 +152,9 @@ static bool canChangeGatherLayout(GatherOp op) {
 // [warp, position]. There must be no data movement in either view. Compare
 // physical bases before rewriting, without relying on dimension order or
 // the encoding kind chosen for a preceding reshape.
-static LogicalResult exposeWarpRows(GatherOp op, PatternRewriter &rewriter,
-                                    GatherPolicy policy) {
+static LogicalResult
+exposeWarpRows(GatherOp op, RewriterBase &rewriter, GatherPolicy policy,
+               llvm::SetVector<Operation *> *pending = nullptr) {
   auto src = op.getSrc().getType();
   auto idx = op.getIndices().getType();
   auto axis = op.getAxis();
@@ -222,6 +224,8 @@ static LogicalResult exposeWarpRows(GatherOp op, PatternRewriter &rewriter,
   SmallVector<int64_t> shape{rows, width};
   Value indices = ReshapeOp::create(rewriter, loc, shape, offsets);
   for (GatherOp item : group) {
+    if (pending && item != op)
+      pending->remove(item.getOperation());
     rewriter.setInsertionPoint(item);
     auto where = item.getLoc();
     Value data = ReshapeOp::create(rewriter, where, shape, item.getSrc());
@@ -413,6 +417,10 @@ struct OptimizeGatherLayoutPattern : public mlir::OpRewritePattern<GatherOp> {
     if (policy.plan) {
       auto src = op.getSrc().getType();
       auto idx = op.getIndices().getType();
+      // A rank-one gather has no competing column layout to choose.
+      // Avoid carrying the equivalent row views through the whole pipeline.
+      if (src.getRank() == 1)
+        return failure();
       if (src.getNumElements() == src.getDimSize(op.getAxis()) &&
           succeeded(exposeWarpRows(op, rewriter, policy)))
         return success();
@@ -528,8 +536,6 @@ private:
       signalPassFailure();
     }
 
-    if (policy.plan)
-      reuseGatherSources(mod);
     DenseSet<triton::ReduceOp> reduceOps;
     mod.walk([&](triton::ReduceOp reduce) -> void {
       auto srcType = cast<RankedTensorType>(reduce.getOperands()[0].getType());
@@ -861,6 +867,25 @@ private:
   }
 };
 } // namespace
+
+// This walk only touches rank-one gathers. Singleton wrappers are
+// handled earlier, before the multi-dimensional layout search can
+// introduce a conversion. Sibling rewrites remove their own work items.
+void optimizeGatherRows(ModuleOp mod, GatherPolicy policy) {
+  llvm::SetVector<Operation *> pending;
+  mod.walk([&](GatherOp op) {
+    if (op.getSrc().getType().getRank() == 1 && canChangeGatherLayout(op))
+      pending.insert(op.getOperation());
+  });
+  if (pending.empty())
+    return;
+  IRRewriter rewriter(mod.getContext());
+  while (!pending.empty()) {
+    auto op = cast<GatherOp>(pending.pop_back_val());
+    (void)exposeWarpRows(op, rewriter, policy, &pending);
+  }
+  reuseGatherSources(mod);
+}
 
 std::unique_ptr<OperationPass<ModuleOp>>
 createOptimizeThreadLocalityWithGatherPolicy(GatherPolicy policy) {
