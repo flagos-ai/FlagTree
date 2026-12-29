@@ -113,7 +113,8 @@ static bool isConstantAlong(Value index, unsigned axis) {
 // Budget only the newly eligible routes. An aligned, undistributed
 // gather already avoided scratch before the NVIDIA optimization.
 static bool fitsRegisterBudget(RankedTensorType src, RankedTensorType idx,
-                               unsigned candidates, bool local, bool uniform) {
+                               unsigned candidates, bool local, bool uniform,
+                               ArrayRef<RegisterChoices> choices = {}) {
   auto reg = StringAttr::get(src.getContext(), "register");
   auto layout = gpu::toLinearLayout(src);
   unsigned sourceSlots = layout.removeZeroBasesAlongDim(reg).getInDimSize(reg);
@@ -135,6 +136,14 @@ static bool fitsRegisterBudget(RankedTensorType src, RankedTensorType idx,
     return true;
   uint64_t selects = resultWords * (candidates - 1);
   uint64_t shuffles = local ? 0 : resultWords * (uniform ? 1 : candidates);
+  if (!choices.empty()) {
+    assert(choices.size() == queries);
+    shuffles = selects = 0;
+    for (auto choice : choices) {
+      selects += words * (llvm::popcount(choice.possible) - 1);
+      shuffles += words * llvm::popcount(choice.remote);
+    }
+  }
   // Local selects pay no cross-lane cost. Bound them in words so larger
   // single-query columns need not be staged just because they have many slots.
   bool localColumn = local && candidates * resultWords <= registersPerThread;
@@ -236,8 +245,42 @@ static Value getRowIndices(Value index, unsigned axis) {
 }
 
 // The physical register bits need not be the low bits of the row.
-// Read them from the final encoding and require an actual bijection:
-// a missing, duplicated or mixed basis would invalidate the proof.
+// Estimate using the current layout, then prove again just before lowering.
+// Never carry a reachability mask through layout propagation.
+static SmallVector<RegisterChoices>
+getSlotChoices(Value index, const LinearLayout &layout, unsigned axis) {
+  Builder b(index.getContext());
+  auto reg = b.getStringAttr("register");
+  auto lane = b.getStringAttr("lane");
+  auto dim = b.getStringAttr("dim" + Twine(axis));
+  SmallVector<unsigned> order;
+  for (StringAttr physical : {reg, lane})
+    for (int i = 0; i < layout.getInDimSizeLog2(physical); ++i) {
+      unsigned basis = layout.getBasis(physical, i, dim);
+      if (!llvm::isPowerOf2_32(basis))
+        return {};
+      order.push_back(llvm::Log2_32(basis));
+    }
+  return getRegisterChoices(index, layout.getInDimSize(reg),
+                            layout.getInDimSize(lane), order);
+}
+
+bool useWarpRows(GatherOp op, unsigned slots) {
+  if (slots == 1)
+    return true;
+  auto src = op.getSrc().getType();
+  auto idx = op.getIndices().getType();
+  // A dynamic position is not necessarily expensive: it may change only
+  // the source lane. Try the worst-case expansion first and pay for the
+  // bit proof only when it can turn a rejected plan into a cheaper one.
+  if (fitsRegisterBudget(src, idx, slots, false, false))
+    return true;
+  auto choices =
+      getSlotChoices(op.getIndices(), gpu::toLinearLayout(src), op.getAxis());
+  return !choices.empty() &&
+         fitsRegisterBudget(src, idx, slots, false, false, choices);
+}
+
 void pruneGatherSlots(GatherOp op, GatherPlan &plan) {
   if (plan.scope != GatherScope::Warp || plan.selectAtSource || plan.pack > 1)
     return;
@@ -268,15 +311,7 @@ void pruneGatherSlots(GatherOp op, GatherPlan &plan) {
       !layout.sublayoutIsZero(warp, dim) ||
       !layout.sublayoutIsZero({reg, lane}, otherDims))
     return;
-  SmallVector<unsigned> order;
-  for (StringAttr physical : {reg, lane})
-    for (int i = 0; i < layout.getInDimSizeLog2(physical); ++i) {
-      unsigned basis = layout.getBasis(physical, i, dim);
-      if (!llvm::isPowerOf2_32(basis))
-        return;
-      order.push_back(llvm::Log2_32(basis));
-    }
-  plan.slots = getRegisterChoices(logical, slots, lanes, order);
+  plan.slots = getSlotChoices(logical, layout, op.getAxis());
 }
 
 } // namespace mlir::triton::nvidia_gpu

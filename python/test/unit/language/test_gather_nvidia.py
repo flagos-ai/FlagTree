@@ -148,3 +148,28 @@ def test_shared_source(device, intervening_store):
     kernel = _read_twice[(1, )](x, indices, y, intervening_store, num_warps=4)
     torch.testing.assert_close(y, x[indices.long()], rtol=0, atol=0)
     assert kernel.asm["ttgir"].count("tt.gather ") == (2 if intervening_store else 1)
+
+
+@triton.jit
+def _dynamic_slots(x, indices, y, FIX_SLOT: tl.constexpr):
+    i = tl.arange(0, 256)
+    j = tl.load(indices + i)
+    if FIX_SLOT:
+        j = (j & 124) | (i & 3)
+    else:
+        j = j & 127
+    y_i = tl.gather(tl.load(x + i), (i & -128) | j, axis=0)
+    tl.store(y + i, y_i)
+
+
+@pytest.mark.parametrize("fix_slot", [False, True])
+def test_dynamic_register_budget(device, fix_slot):
+    # Both queries stay in the warp. Keeping the register bit pair fixed
+    # reduces the upper bound from sixteen shuffles to four.
+    x = torch.arange(256, dtype=torch.int32, device=device)
+    indices = x * 13 + 37
+    y = torch.empty_like(x)
+    kernel = _dynamic_slots[(1, )](x, indices, y, fix_slot, num_warps=2)
+    j = ((indices & 124) | (x & 3)) if fix_slot else (indices & 127)
+    torch.testing.assert_close(y, x[((x & -128) | j).long()], rtol=0, atol=0)
+    assert (kernel.metadata.shared == 0) == fix_slot

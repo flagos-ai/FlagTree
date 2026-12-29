@@ -14,6 +14,7 @@ namespace nvidia_gpu {
 GatherPlan planGather(GatherOp op, RankedTensorType src,
                       RankedTensorType indices);
 
+bool useWarpRows(GatherOp op, unsigned slots);
 void pruneGatherSlots(GatherOp op, GatherPlan &plan);
 
 std::function<unsigned(Operation *)>

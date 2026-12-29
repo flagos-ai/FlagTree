@@ -35,10 +35,6 @@ namespace mlir::triton {
 // about whether the property holds.
 std::optional<llvm::APInt> getBitwiseUpperBound(Value value);
 
-// True if every result bit depends only on the logical coordinate.
-// The index may still cross groups; this is not a locality proof.
-bool isStaticPositionFunction(Value value);
-
 // Masks of possible source slots and of those that might require another
 // lane, conditioned on the destination slot. The permutation maps
 // physical bits (register then lane) to logical coordinate bits in a row.
@@ -55,7 +51,7 @@ SmallVector<RegisterChoices> getRegisterChoices(Value index, unsigned slots,
 // only where it is enabled. On success also report static position dependence
 // when requested.
 bool preservesAlignedGroup(Value index, unsigned width, Value predicate = {},
-                           bool enabled = true, bool *staticPosition = nullptr);
+                           bool enabled = true);
 
 } // namespace mlir::triton
 #endif

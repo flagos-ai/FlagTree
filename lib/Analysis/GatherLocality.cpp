@@ -95,43 +95,27 @@ static Offset boundedBy(uint32_t limit) {
   return {uint32_t(llvm::PowerOf2Ceil(uint64_t(limit) + 1) - 1), limit};
 }
 
-static std::optional<Offset> offsetBound(Value value, bool staticSlot) {
+static std::optional<Offset> offsetBound(Value value) {
   if (auto c = getIndexConstant(value))
     return Offset{*c, *c};
-  Operation *op = value.getDefiningOp();
+  auto *op = value.getDefiningOp();
   Value arg;
   uint32_t bits;
   if (op && isa<arith::AndIOp, arith::RemUIOp, arith::RemSIOp>(op) &&
       splitConstant(op, arg, bits)) {
-    if (!isa<arith::AndIOp>(op)) {
-      // The identity x - (x % n) == x & -n needs a power of two.
-      // A stand-alone offset only needs a positive divisor and unsigned
-      // semantics, or a proven non-negative dividend.
-      if (!bits || (staticSlot && !llvm::isPowerOf2_32(bits)))
-        return std::nullopt;
-      if (isa<arith::RemSIOp>(op) && !isNonnegativeRange(arg)) {
-        auto range = getElementRange(arg);
-        if (staticSlot || !range || range->smin().isNegative())
-          return std::nullopt;
-      }
-      if (!staticSlot)
-        return boundedBy(bits - 1);
-      --bits;
-    }
-    if (staticSlot) {
-      while (auto mask = arg.getDefiningOp<arith::AndIOp>()) {
-        uint32_t ignored;
-        if (!splitConstant(mask, arg, ignored))
-          return std::nullopt;
-      }
-      if (!isNonnegativeRange(arg))
+    if (isa<arith::AndIOp>(op))
+      return Offset{bits, bits};
+    if (!bits)
+      return std::nullopt;
+    if (isa<arith::RemSIOp>(op) && !isNonnegativeRange(arg)) {
+      auto range = getElementRange(arg);
+      if (!range || range->smin().isNegative())
         return std::nullopt;
     }
-    return Offset{bits, bits};
+    return boundedBy(bits - 1);
   }
-  if (!staticSlot)
-    if (auto range = getElementRange(value))
-      return boundedBy(range->umax().getZExtValue());
+  if (auto range = getElementRange(value))
+    return boundedBy(range->umax().getZExtValue());
   return std::nullopt;
 }
 
@@ -149,9 +133,14 @@ static std::optional<uint32_t> rangeMask(Value base) {
     // x - (x & m) == x & ~m, even for nonconsecutive masks.
     if (part && isa<arith::AndIOp, arith::RemSIOp, arith::RemUIOp>(part) &&
         isLaneRange(sub.getLhs()) && splitConstant(part, arg, c) &&
-        arg == sub.getLhs())
-      if (auto bits = offsetBound(sub.getRhs(), true))
-        return ~bits->mask;
+        arg == sub.getLhs()) {
+      if (isa<arith::AndIOp>(part))
+        return ~c;
+      // Here x is a nonnegative range. x - x % c clears low bits
+      // exactly when c is a power of two.
+      if (llvm::isPowerOf2_32(c))
+        return ~(c - 1);
+    }
   } else if (auto mul = base.getDefiningOp<arith::MulIOp>()) {
     if (!splitConstant(mul, arg, c) || !llvm::isPowerOf2_32(c))
       return std::nullopt;
@@ -184,7 +173,6 @@ struct WarpOffsets {
   bool keepsOwner(unsigned mask) const {
     return (mask & ownerBits) == ownerBits;
   }
-  bool staticSlot = false;
   DenseMap<Value, std::optional<Offset>> cache;
 
   unsigned depth = 0;
@@ -211,26 +199,24 @@ struct WarpOffsets {
           return Offset{known->mask & bits,
                         std::min(known->limit, bits & warpMask)};
     }
-    if (!staticSlot) {
-      if (auto edge = getForwardedValue(value))
-        return get(edge->source);
-      if (auto loop = getLoopValues(value)) {
-        if (value != loop->argument)
-          return get(loop->argument);
-        auto entry = get(loop->initial);
-        if (!entry)
-          return std::nullopt;
-        // The step may assume the same owner, but no particular lane. Do
-        // not leak speculative facts into the enclosing proof on failure.
-        WarpOffsets step = *this;
-        step.cache[loop->argument] = Offset{warpMask, warpMask};
-        if (auto next = step.get(loop->update))
-          return Offset{entry->mask | next->mask,
-                        std::max(entry->limit, next->limit)};
+    if (auto edge = getForwardedValue(value))
+      return get(edge->source);
+    if (auto loop = getLoopValues(value)) {
+      if (value != loop->argument)
+        return get(loop->argument);
+      auto entry = get(loop->initial);
+      if (!entry)
         return std::nullopt;
-      }
+      // The step may assume the same owner, but no particular lane. Do
+      // not leak speculative facts into the enclosing proof on failure.
+      WarpOffsets step = *this;
+      step.cache[loop->argument] = Offset{warpMask, warpMask};
+      if (auto next = step.get(loop->update))
+        return Offset{entry->mask | next->mask,
+                      std::max(entry->limit, next->limit)};
+      return std::nullopt;
     }
-    if (auto choice = getConditionalValues(value); choice && !staticSlot) {
+    if (auto choice = getConditionalValues(value)) {
       auto x = get(choice->onTrue), y = get(choice->onFalse);
       if (x && y)
         return Offset{x->mask | y->mask, std::max(x->limit, y->limit)};
@@ -242,7 +228,7 @@ struct WarpOffsets {
       auto base = get(op->getOperand(i));
       if (!base)
         continue;
-      auto offset = offsetBound(op->getOperand(1 - i), staticSlot);
+      auto offset = offsetBound(op->getOperand(1 - i));
       if (!offset || offset->limit > warpMask)
         continue;
       if (isa<arith::AddIOp>(op)) {
@@ -536,23 +522,14 @@ static bool discardsBoundary(GatherOp op, unsigned width, unsigned size) {
 
 // This decision depends only on the index and the layout. Consumer-side
 // masking, on the other hand, is a property of one particular gather.
-static bool canExposeIndexRow(Value index, unsigned vec, unsigned width,
-                              unsigned size) {
-  WarpOffsets proof(width, size);
-  bool structural =
-      getElementTypeOrSelf(index).isInteger(32) &&
-      (proof.get(index) || guardedIndex(index, proof, width, size) ||
-       clampedIndex(index, proof, width, size));
-  bool fixed = false;
-  if (!structural && !preservesAlignedGroup(index, width, {}, true,
-                                            vec == 1 ? nullptr : &fixed))
-    return false;
-  if (vec == 1 || fixed)
-    return true;
-  proof.cache.clear();
-  proof.staticSlot = true;
-  return structural &&
-         (proof.get(index).has_value() || isStaticPositionFunction(index));
+static bool canExposeIndexRow(Value index, unsigned width, unsigned size) {
+  if (getElementTypeOrSelf(index).isInteger(32)) {
+    WarpOffsets proof(width, size);
+    if (proof.get(index) || guardedIndex(index, proof, width, size) ||
+        clampedIndex(index, proof, width, size))
+      return true;
+  }
+  return preservesAlignedGroup(index, width);
 }
 
 } // namespace
@@ -561,7 +538,7 @@ GatherRowProof proveGatherRows(GatherOp op, unsigned width, unsigned vec) {
   if (!hasUniformControlFlow(op))
     return GatherRowProof::Unknown;
   unsigned size = op.getIndices().getType().getNumElements();
-  if (canExposeIndexRow(op.getIndices(), vec, width, size))
+  if (canExposeIndexRow(op.getIndices(), width, size))
     return GatherRowProof::WholeIndex;
   if (vec == 1 && discardsBoundary(op, width, size))
     return GatherRowProof::GuardedUse;

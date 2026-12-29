@@ -173,7 +173,7 @@ getNvidiaAllocationAnalysisScratchSizeFn(TargetInfoBase &targetInfo,
 namespace mlir::triton {
 std::unique_ptr<OperationPass<ModuleOp>> createOptimizeThreadLocalityNvPass() {
   return gpu::createOptimizeThreadLocalityWithGatherPolicy(
-      nvidia_gpu::planGather);
+      {nvidia_gpu::planGather, nvidia_gpu::useWarpRows});
 }
 
 std::unique_ptr<OperationPass<ModuleOp>>

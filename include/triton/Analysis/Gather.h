@@ -55,8 +55,13 @@ struct GatherPlan {
   SmallVector<RegisterChoices, 0> slots = {};
 };
 
-using GatherPolicy = GatherPlan (*)(GatherOp, RankedTensorType,
-                                    RankedTensorType);
+// Only the target selects a cost model. Row locality is a separate,
+// layout-independent proof and cannot be overridden by this policy.
+struct GatherPolicy {
+  GatherPlan (*plan)(GatherOp, RankedTensorType, RankedTensorType) = nullptr;
+  bool (*useWarpRows)(GatherOp, unsigned) = nullptr;
+};
+
 using GatherPlans = llvm::DenseMap<Operation *, GatherPlan>;
 
 struct GatherAccess {

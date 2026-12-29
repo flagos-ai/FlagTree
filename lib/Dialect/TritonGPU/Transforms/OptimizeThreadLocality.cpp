@@ -151,7 +151,8 @@ static bool canChangeGatherLayout(GatherOp op) {
 // [warp, position]. There must be no data movement in either view. Compare
 // physical bases before rewriting, without relying on dimension order or
 // the encoding kind chosen for a preceding reshape.
-static LogicalResult exposeWarpRows(GatherOp op, PatternRewriter &rewriter) {
+static LogicalResult exposeWarpRows(GatherOp op, PatternRewriter &rewriter,
+                                    GatherPolicy policy) {
   auto src = op.getSrc().getType();
   auto idx = op.getIndices().getType();
   auto axis = op.getAxis();
@@ -181,7 +182,8 @@ static LogicalResult exposeWarpRows(GatherOp op, PatternRewriter &rewriter) {
       !view.sublayoutIsZero(warp, col))
     return failure();
   auto proof = proveGatherRows(op, width, vec);
-  if (proof == GatherRowProof::Unknown)
+  if (proof == GatherRowProof::Unknown ||
+      (policy.useWarpRows && !policy.useWarpRows(op, vec)))
     return failure();
 
   // Reuse this proof and the masked offsets only within the current
@@ -276,7 +278,8 @@ static LogicalResult setOptimizedGatherLayout(GatherOp op, RewriterBase &b,
   unsigned rank = srcType.getRank();
   // This transformation only redistributes values within a CTA. It cannot
   // make the whole source column local if the cluster splits that column.
-  if (rank == 1 || (policy && getCTASplitNum(srcType.getEncoding())[axis] != 1))
+  if (rank == 1 ||
+      (policy.plan && getCTASplitNum(srcType.getEncoding())[axis] != 1))
     return failure();
   SmallVector<unsigned> threadsPerWarp(rank);
   SmallVector<unsigned> warpsPerCTA(rank);
@@ -350,9 +353,10 @@ static LogicalResult setOptimizedGatherLayout(GatherOp op, RewriterBase &b,
   bool distributed =
       warpsPerCTA[axis] > 1 &&
       idxType.getDimSize(axis) > sizePerThread[axis] * threadsPerWarp[axis];
-  if (policy && distributed) {
-    keepIndices = policy(op, newSrc, idxType).scope != GatherScope::Shared;
-    if (!keepIndices && policy(op, newSrc, newIdx).scope == GatherScope::Shared)
+  if (policy.plan && distributed) {
+    keepIndices = policy.plan(op, newSrc, idxType).scope != GatherScope::Shared;
+    if (!keepIndices &&
+        policy.plan(op, newSrc, newIdx).scope == GatherScope::Shared)
       return failure();
   }
 
@@ -381,10 +385,11 @@ static LogicalResult setOptimizedGatherLayout(GatherOp op, RewriterBase &b,
   // The generic pass may distribute queries even when the default backend
   // still needs scratch. Only promise a register path for a policy that
   // actually accepted that candidate.
-  assert((distributed && !policy) || GatherLoweringHelper(op).isWarpLocal() ||
-         (policy &&
-          policy(op, op.getSrc().getType(), op.getIndices().getType()).scope !=
-              GatherScope::Shared));
+  assert((distributed && !policy.plan) ||
+         GatherLoweringHelper(op).isWarpLocal() ||
+         (policy.plan &&
+          policy.plan(op, op.getSrc().getType(), op.getIndices().getType())
+                  .scope != GatherScope::Shared));
 
   return success();
 }
@@ -405,14 +410,14 @@ struct OptimizeGatherLayoutPattern : public mlir::OpRewritePattern<GatherOp> {
       return success();
     }
 #endif
-    if (policy) {
+    if (policy.plan) {
       auto src = op.getSrc().getType();
       auto idx = op.getIndices().getType();
       if (src.getNumElements() == src.getDimSize(op.getAxis()) &&
-          succeeded(exposeWarpRows(op, rewriter)))
+          succeeded(exposeWarpRows(op, rewriter, policy)))
         return success();
       // Repacking a register-only gather would introduce communication.
-      if (policy(op, src, idx).scope == GatherScope::Thread)
+      if (policy.plan(op, src, idx).scope == GatherScope::Thread)
         return failure();
     }
     return setOptimizedGatherLayout(op, rewriter, policy);
@@ -507,7 +512,7 @@ class TritonGPUOptimizeThreadLocalityPass
     : public impl::TritonGPUOptimizeThreadLocalityBase<
           TritonGPUOptimizeThreadLocalityPass> {
 public:
-  explicit TritonGPUOptimizeThreadLocalityPass(GatherPolicy policy = nullptr)
+  explicit TritonGPUOptimizeThreadLocalityPass(GatherPolicy policy = {})
       : policy(policy) {}
 
 private:
@@ -523,7 +528,7 @@ private:
       signalPassFailure();
     }
 
-    if (policy)
+    if (policy.plan)
       reuseGatherSources(mod);
     DenseSet<triton::ReduceOp> reduceOps;
     mod.walk([&](triton::ReduceOp reduce) -> void {

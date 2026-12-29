@@ -47,7 +47,6 @@ struct Relations {
   struct Node {
     unsigned var;
     Bit lo, hi;
-    bool readsData = false;
   };
   SmallVector<Node> nodes{{terminal, 0, 0}, {terminal, 1, 1}};
   DenseMap<Triple, Bit> unique, cache;
@@ -71,9 +70,7 @@ struct Relations {
     }
     auto [it, added] = unique.try_emplace(Triple{var, lo, hi}, nodes.size());
     if (added)
-      nodes.push_back({var, lo, hi,
-                       var % (maxValues + 1) != 0 || nodes[lo].readsData ||
-                           nodes[hi].readsData});
+      nodes.push_back({var, lo, hi});
     return it->second;
   }
 
@@ -184,10 +181,6 @@ struct Relations {
   }
 
   std::optional<Word> remainder(Value value, Value divisor, bool signedOp);
-  bool isStatic(const Word &bits) const {
-    return !exhausted &&
-           llvm::none_of(bits, [&](Bit b) { return nodes[b].readsData; });
-  }
   Word infer(Value v, unsigned width);
 };
 
@@ -419,14 +412,6 @@ std::optional<APInt> getBitwiseUpperBound(Value value) {
   return limit;
 }
 
-bool isStaticPositionFunction(Value value) {
-  if (!supported(value.getType()))
-    return false;
-  Relations q;
-  auto bits = q.get(value);
-  return q.isStatic(bits);
-}
-
 SmallVector<RegisterChoices> getRegisterChoices(Value index, unsigned slots,
                                                 unsigned lanes,
                                                 ArrayRef<unsigned> order) {
@@ -493,7 +478,7 @@ SmallVector<RegisterChoices> getRegisterChoices(Value index, unsigned slots,
 }
 
 bool preservesAlignedGroup(Value index, unsigned width, Value predicate,
-                           bool enabled, bool *staticPosition) {
+                           bool enabled) {
   auto ty = dyn_cast<RankedTensorType>(index.getType());
   if (!ty || !supported(ty) || !llvm::isPowerOf2_32(width) ||
       ty.getNumElements() <= 0 || ty.getNumElements() > INT32_MAX ||
@@ -512,8 +497,6 @@ bool preservesAlignedGroup(Value index, unsigned width, Value predicate,
     for (unsigned i = llvm::Log2_32(width); i < bits.size(); ++i)
       if (q.choose(live, q.different(bits[i], pos[i]), 0))
         return false;
-    if (staticPosition)
-      *staticPosition = q.isStatic(bits);
     return !q.exhausted;
   };
   Relations full;
