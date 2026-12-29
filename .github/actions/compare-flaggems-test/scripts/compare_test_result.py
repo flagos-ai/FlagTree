@@ -383,8 +383,34 @@ class TestComparator:
             return "ERROR"
         return "NOT_FOUND"
 
+    @staticmethod
+    def _side_statistics(summary: TestSummary) -> Dict[str, int]:
+        """Per-status case counts for one side, from its own operator results.
+
+        Deliberately not derived from the comparison loop. That loop walks a
+        set of case *names*, and a name is not unique: FlagGems has test
+        functions of the same name in two files (tests/test_uniform.py and
+        tests/test_uniform_.py both define test_uniform_), so two real cases
+        collapse into one and every count below it comes out short. Counting
+        each side separately keeps the report's "Baseline"/"Candidate" columns
+        equal to that side's summary.json.
+        """
+        stats = {k: 0 for k in ("passed", "failed", "skipped", "errors", "total")}
+        for op in summary.operators.values():
+            stats["passed"] += op.passed
+            stats["failed"] += op.failed
+            stats["skipped"] += op.skipped
+            stats["errors"] += op.errors
+            stats["total"] += op.total
+        return stats
+
     def _get_all_test_cases(self, operator: str) -> Set[str]:
-        """Get all test cases for an operator from both baseline and candidate"""
+        """Get all test cases for an operator from both baseline and candidate.
+
+        Returns names, so same-named cases in different files are one entry.
+        That is a limitation of comparing by name, and it is why the statistics
+        come from _side_statistics instead of from the loop over this set.
+        """
         cases = set()
 
         # From baseline
@@ -428,17 +454,11 @@ class TestComparator:
             totals={},
         )
 
-        # Track statistics
-        baseline_total_cases = 0
-        candidate_total_cases = 0
-        baseline_passed = 0
-        candidate_passed = 0
-        baseline_failed = 0
-        candidate_failed = 0
-        baseline_skipped = 0
-        candidate_skipped = 0
-        baseline_errors = 0
-        candidate_errors = 0
+        # Each side's totals come from its own summary, so they match the
+        # numbers that run reported. See _side_statistics for why they are not
+        # accumulated in the comparison loop below.
+        base_stats = self._side_statistics(self.baseline)
+        cand_stats = self._side_statistics(self.candidate)
 
         # Compare each operator
         for op in sorted(all_operators):
@@ -457,27 +477,6 @@ class TestComparator:
             for test_case in all_cases:
                 baseline_status = self._get_test_status(baseline_op, test_case)
                 candidate_status = self._get_test_status(candidate_op, test_case)
-
-                # Update statistics
-                if baseline_status == "PASSED":
-                    baseline_passed += 1
-                elif baseline_status == "FAILED":
-                    baseline_failed += 1
-                elif baseline_status == "SKIPPED":
-                    baseline_skipped += 1
-                elif baseline_status == "ERROR":
-                    baseline_errors += 1
-                baseline_total_cases += 1
-
-                if candidate_status == "PASSED":
-                    candidate_passed += 1
-                elif candidate_status == "FAILED":
-                    candidate_failed += 1
-                elif candidate_status == "SKIPPED":
-                    candidate_skipped += 1
-                elif candidate_status == "ERROR":
-                    candidate_errors += 1
-                candidate_total_cases += 1
 
                 # Skip unchanged
                 if baseline_status == candidate_status:
@@ -515,29 +514,29 @@ class TestComparator:
                 "delta": len(self.candidate.operators) - len(self.baseline.operators),
             },
             "test_cases": {
-                "baseline": baseline_total_cases,
-                "candidate": candidate_total_cases,
-                "delta": candidate_total_cases - baseline_total_cases,
+                "baseline": base_stats["total"],
+                "candidate": cand_stats["total"],
+                "delta": cand_stats["total"] - base_stats["total"],
             },
             "passed": {
-                "baseline": baseline_passed,
-                "candidate": candidate_passed,
-                "delta": candidate_passed - baseline_passed,
+                "baseline": base_stats["passed"],
+                "candidate": cand_stats["passed"],
+                "delta": cand_stats["passed"] - base_stats["passed"],
             },
             "failed": {
-                "baseline": baseline_failed,
-                "candidate": candidate_failed,
-                "delta": candidate_failed - baseline_failed,
+                "baseline": base_stats["failed"],
+                "candidate": cand_stats["failed"],
+                "delta": cand_stats["failed"] - base_stats["failed"],
             },
             "skipped": {
-                "baseline": baseline_skipped,
-                "candidate": candidate_skipped,
-                "delta": candidate_skipped - baseline_skipped,
+                "baseline": base_stats["skipped"],
+                "candidate": cand_stats["skipped"],
+                "delta": cand_stats["skipped"] - base_stats["skipped"],
             },
             "errors": {
-                "baseline": baseline_errors,
-                "candidate": candidate_errors,
-                "delta": candidate_errors - baseline_errors,
+                "baseline": base_stats["errors"],
+                "candidate": cand_stats["errors"],
+                "delta": cand_stats["errors"] - base_stats["errors"],
             },
         }
 
