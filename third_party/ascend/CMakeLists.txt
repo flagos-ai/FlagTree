@@ -232,6 +232,15 @@ if(ASCEND_CCEC_EXECUTABLE AND ASCEND_LLVM_LINK_EXECUTABLE AND EXISTS "${_ASCEND_
       "mask_ops/compare_scalar.cpp::dav-${family}-vec"
       "cast_ops/cast_int4_to_fp16.cpp::dav-${family}-vec"
     )
+    if(family STREQUAL "c220")
+      list(APPEND _family_ops
+        "mem_ops/copy_gm_to_l1.cpp::dav-${family}-cube"
+        "cube_ops/load3d_l1_to_l0.cpp::dav-${family}-cube"
+        "cube_ops/load2d_l1_to_l0.cpp::dav-${family}-cube"
+        "cube_ops/mmad_l0.cpp::dav-${family}-cube"
+        "cube_ops/fixpipe_l0c.cpp::dav-${family}-cube"
+      )
+    endif()
 
     set(_ASCEND_SORT_OPS_DIR "${ASCEND_CUSTOM_OPS_DIR}/sort_ops")
     set(OP_BITCODES "")

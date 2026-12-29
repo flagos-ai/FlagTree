@@ -107,6 +107,15 @@ CUSTOM_OPS=(
   "mask_ops/compare_scalar.cpp:dav-${ARCH_FAMILY}-vec"
   "cast_ops/cast_int4_to_fp16.cpp:dav-${ARCH_FAMILY}-vec"
 )
+if [[ "${ARCH_FAMILY}" == "c220" ]]; then
+  CUSTOM_OPS+=(
+    "mem_ops/copy_gm_to_l1.cpp:dav-${ARCH_FAMILY}-cube"
+    "cube_ops/load3d_l1_to_l0.cpp:dav-${ARCH_FAMILY}-cube"
+    "cube_ops/load2d_l1_to_l0.cpp:dav-${ARCH_FAMILY}-cube"
+    "cube_ops/mmad_l0.cpp:dav-${ARCH_FAMILY}-cube"
+    "cube_ops/fixpipe_l0c.cpp:dav-${ARCH_FAMILY}-cube"
+  )
+fi
 
 if [[ ! -d "${TEMPLATE_INCLUDE}" ]]; then
   echo "error: Ascend Template include directory not found: ${TEMPLATE_INCLUDE}" >&2

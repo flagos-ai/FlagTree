@@ -650,3 +650,380 @@ class cast_int4_to_fp16:
         self.arg_type["count"] = tl.int32
         self.symbol = "custom_cast_int4_to_fp16"
         self.bitcode = custom_ops_bitcode()
+
+
+_CUBE_SUFFIX_BY_DTYPE = {
+    tl.float16: "half",
+    tl.bfloat16: "bf16",
+    tl.float32: "float",
+}
+
+_CUBE_16BIT_SUFFIX_BY_DTYPE = {
+    tl.float16: "half",
+    tl.bfloat16: "bf16",
+}
+
+_LOAD3D_COMMON_I32_ARGS = (
+    "src_elem_off",
+    "l1_h",
+    "l1_w",
+    "channel_size",
+    "pad_left",
+    "pad_right",
+    "pad_top",
+    "pad_bot",
+    "kh",
+    "kw",
+    "sh",
+    "sw",
+    "dh",
+    "dw",
+    "m_start",
+    "k_start",
+    "m_ext",
+    "k_ext",
+)
+
+_LOAD2D_COMMON_I32_ARGS = (
+    "src_elem_off",
+    "repeat_times",
+    "src_stride_512b",
+    "transpose",
+)
+
+_FIXPIPE_COMMON_I32_ARGS = (
+    "m_size",
+    "n_size",
+    "src_stride_rows",
+    "dst_stride_elems",
+    "relu_mode",
+    "nz2nd_en",
+)
+
+
+def _cube_dtype_suffix(value, op_name, suffix_map=_CUBE_SUFFIX_BY_DTYPE):
+    dtype = _element_dtype(value)
+    suffix = suffix_map.get(dtype)
+    allowed = "/".join(suffix_map.values())
+    assert suffix is not None, f"{op_name} only supports {allowed}, got {dtype}"
+    return suffix
+
+
+def _set_i32_args(arg_type, names):
+    for name in names:
+        arg_type[name] = tl.int32
+
+
+def _assert_same_dtype(lhs, rhs, op_name, lhs_name, rhs_name):
+    assert _element_dtype(lhs) == _element_dtype(rhs), (f"{op_name} requires {lhs_name} dtype ({_element_dtype(lhs)}) "
+                                                        f"to match {rhs_name} dtype ({_element_dtype(rhs)})")
+
+
+def _init_load3d_op(op, op_name, byte_off_arg, src_l1, out):
+    assert out is not None, "out token buffer is required"
+    _assert_same_dtype(out, src_l1, op_name, "out", "src_l1")
+    op.arg_type[byte_off_arg] = tl.int32
+    _set_i32_args(op.arg_type, _LOAD3D_COMMON_I32_ARGS)
+    op.symbol = f"custom_{op_name}_" + _cube_dtype_suffix(src_l1, op_name)
+    op.bitcode = custom_ops_bitcode()
+
+
+def _init_load2d_op(op, op_name, byte_off_arg, src_l1, transpose, out):
+    assert out is not None, "out token buffer is required"
+    _assert_same_dtype(out, src_l1, op_name, "out", "src_l1")
+    transpose_val = transpose.value if isinstance(transpose, tl.constexpr) else transpose
+    if _element_dtype(src_l1) == tl.float32 and isinstance(transpose_val, (bool, int)):
+        assert transpose_val == 0, f"{op_name} does not support transpose=True for fp32 on dav-c220"
+    op.arg_type[byte_off_arg] = tl.int32
+    _set_i32_args(op.arg_type, _LOAD2D_COMMON_I32_ARGS)
+    op.symbol = f"custom_{op_name}_" + _cube_dtype_suffix(src_l1, op_name)
+    op.bitcode = custom_ops_bitcode()
+
+
+@al.register_custom_op
+class copy_gm_to_l1:
+    """
+    /*
+     * Function:
+     *   Linear burst DMA from GM to L1/CBUF (copy_gm_to_cbuf) in units of
+     *   32-byte blocks on the CUBE core. Complements `gather_gm_to_l1` in
+     *   `mem_ops/` for contiguous/strided burst transfers across Conv1D/2D/3D,
+     *   GEMM, Attention, and Pool kernels.
+     *
+     * Inputs:
+     *   src_gm: 1D fp16/bf16/fp32 source block pointer in GM.
+     *   src_elem_off: int64 starting element offset in src_gm.
+     *   dst_elem_off: int32 starting element offset in dst_l1.
+     *   n_burst: int32 number of bursts.
+     *   len_burst_32b: int32 burst length in 32-byte blocks.
+     *   src_gap_32b: int32 source gap between bursts in 32-byte blocks.
+     *   dst_gap_32b: int32 destination gap between bursts in 32-byte blocks.
+     *
+     * Outputs:
+     *   out: required 1D L1/CBUF fp16/bf16/fp32 destination tensor (same dtype
+     *     as src_gm).
+     */
+    """
+
+    core = al.CORE.CUBE
+    pipe = al.PIPE.PIPE_MTE2
+    mode = al.MODE.SIMD
+
+    def __init__(self, src_gm, src_elem_off, dst_elem_off, n_burst, len_burst_32b, src_gap_32b, dst_gap_32b, out=None):
+        assert out is not None, "out buffer is required"
+        _assert_same_dtype(out, src_gm, "copy_gm_to_l1", "out", "src_gm")
+        self.arg_type["src_elem_off"] = tl.int64
+        _set_i32_args(self.arg_type, ("dst_elem_off", "n_burst", "len_burst_32b", "src_gap_32b", "dst_gap_32b"))
+        self.symbol = "custom_copy_gm_to_l1_" + _cube_dtype_suffix(out, "copy_gm_to_l1")
+        self.bitcode = custom_ops_bitcode()
+
+
+@al.register_custom_op
+class load3d_l1_to_l0a:
+    """
+    /*
+     * Function:
+     *   Execute hardware LoadData3Dv2 from L1/CBUF to L0A (set_fmatrix +
+     *   set_padding(0) + img2colv2_cbuf_to_ca) on the CUBE core. Used by
+     *   Conv1D/2D/3D forward, Group/Dilated/Transposed Conv, and Im2Col.
+     *
+     * Inputs:
+     *   src_l1: 1D L1/CBUF fp16/bf16/fp32 5HD feature-map buffer
+     *     (C0=16 for fp16/bf16, C0=8 for fp32).
+     *   src_elem_off: int32 element offset into src_l1.
+     *   l0a_byte_off: int32 hardware L0A destination byte offset (e.g. 0 or
+     *     32768 for pure-Python double buffering).
+     *   l1_h, l1_w, channel_size: int32 L1 feature-map height, width, channels.
+     *   pad_left, pad_right, pad_top, pad_bot: int32 hardware zero-padding.
+     *   kh, kw, sh, sw, dh, dw: int32 kernel size, stride, and dilation.
+     *   m_start, k_start, m_ext, k_ext: int32 im2col tile start and extents.
+     *
+     * Outputs:
+     *   out: required 1D L1 SSA dependency token (same dtype as src_l1) used
+     *     by GraphSyncSolver to track PIPE_MTE1 -> PIPE_M hazards.
+     */
+    """
+
+    core = al.CORE.CUBE
+    pipe = al.PIPE.PIPE_MTE1
+    mode = al.MODE.SIMD
+
+    def __init__(self, src_l1, src_elem_off, l0a_byte_off, l1_h, l1_w, channel_size, pad_left, pad_right, pad_top,
+                 pad_bot, kh, kw, sh, sw, dh, dw, m_start, k_start, m_ext, k_ext, out=None):
+        _init_load3d_op(self, "load3d_l1_to_l0a", "l0a_byte_off", src_l1, out)
+
+
+@al.register_custom_op
+class load3d_l1_to_l0b:
+    """
+    /*
+     * Function:
+     *   Execute hardware LoadData3Dv2 from L1/CBUF to L0B (set_fmatrix_b +
+     *   set_padding(0) + img2colv2_cbuf_to_cb) on the CUBE core. Used by
+     *   Conv2D/Conv3D backward-weight (dW) kernels.
+     *
+     * Inputs:
+     *   src_l1: 1D L1/CBUF fp16/bf16/fp32 5HD feature-map buffer.
+     *   src_elem_off: int32 element offset into src_l1.
+     *   l0b_byte_off: int32 hardware L0B destination byte offset.
+     *   l1_h, l1_w, channel_size: int32 L1 feature-map height, width, channels.
+     *   pad_left, pad_right, pad_top, pad_bot: int32 hardware zero-padding.
+     *   kh, kw, sh, sw, dh, dw: int32 kernel size, stride, and dilation.
+     *   m_start, k_start, m_ext, k_ext: int32 im2col tile start and extents.
+     *
+     * Outputs:
+     *   out: required 1D L1 SSA dependency token (same dtype as src_l1) used
+     *     by GraphSyncSolver to track PIPE_MTE1 -> PIPE_M hazards.
+     */
+    """
+
+    core = al.CORE.CUBE
+    pipe = al.PIPE.PIPE_MTE1
+    mode = al.MODE.SIMD
+
+    def __init__(self, src_l1, src_elem_off, l0b_byte_off, l1_h, l1_w, channel_size, pad_left, pad_right, pad_top,
+                 pad_bot, kh, kw, sh, sw, dh, dw, m_start, k_start, m_ext, k_ext, out=None):
+        _init_load3d_op(self, "load3d_l1_to_l0b", "l0b_byte_off", src_l1, out)
+
+
+@al.register_custom_op
+class load2d_l1_to_l0a:
+    """
+    /*
+     * Function:
+     *   Execute hardware LoadData2D from L1/CBUF to L0A (load_cbuf_to_ca) in
+     *   512-byte fractal blocks on the CUBE core. Used by GEMM, Attention,
+     *   Conv backward dW, and multi-stage fused Cube pipelines.
+     *
+     * Inputs:
+     *   src_l1: 1D L1/CBUF fp16/bf16/fp32 fractal matrix buffer.
+     *   src_elem_off: int32 element offset into src_l1.
+     *   l0a_byte_off: int32 hardware L0A destination byte offset.
+     *   repeat_times: int32 number of 512-byte fractal blocks to load.
+     *   src_stride_512b: int32 stride between consecutive blocks (in 512B).
+     *   transpose: int32 non-zero for hardware 16x16 transpose (fp16/bf16
+     *     only; pass 0 for fp32 16x8 blocks).
+     *
+     * Outputs:
+     *   out: required 1D L1 SSA dependency token (same dtype as src_l1).
+     */
+    """
+
+    core = al.CORE.CUBE
+    pipe = al.PIPE.PIPE_MTE1
+    mode = al.MODE.SIMD
+
+    def __init__(self, src_l1, src_elem_off, l0a_byte_off, repeat_times, src_stride_512b, transpose, out=None):
+        _init_load2d_op(self, "load2d_l1_to_l0a", "l0a_byte_off", src_l1, transpose, out)
+
+
+@al.register_custom_op
+class load2d_l1_to_l0b:
+    """
+    /*
+     * Function:
+     *   Execute hardware LoadData2D from L1/CBUF to L0B (load_cbuf_to_cb) in
+     *   512-byte fractal blocks on the CUBE core. Used for Conv weights, GEMM
+     *   RHS tiles, and Attention K/V tiles.
+     *
+     * Inputs:
+     *   src_l1: 1D L1/CBUF fp16/bf16/fp32 fractal matrix buffer.
+     *   src_elem_off: int32 element offset into src_l1.
+     *   l0b_byte_off: int32 hardware L0B destination byte offset.
+     *   repeat_times: int32 number of 512-byte fractal blocks to load.
+     *   src_stride_512b: int32 stride between consecutive blocks (in 512B).
+     *   transpose: int32 non-zero for hardware 16x16 transpose (fp16/bf16
+     *     only; pass 0 for fp32 [N0=16, K0=8] blocks).
+     *
+     * Outputs:
+     *   out: required 1D L1 SSA dependency token (same dtype as src_l1).
+     */
+    """
+
+    core = al.CORE.CUBE
+    pipe = al.PIPE.PIPE_MTE1
+    mode = al.MODE.SIMD
+
+    def __init__(self, src_l1, src_elem_off, l0b_byte_off, repeat_times, src_stride_512b, transpose, out=None):
+        _init_load2d_op(self, "load2d_l1_to_l0b", "l0b_byte_off", src_l1, transpose, out)
+
+
+@al.register_custom_op
+class mmad_l0:
+    """
+    /*
+     * Function:
+     *   Execute Cube matrix multiply-accumulate (mad): L0C[M, N] (+)=
+     *   L0A[M, K] @ L0B[K, N] with fp32 accumulation. For fp32 inputs on
+     *   Ascend 910B (dav-c220), Cube executes HF32 (10-bit mantissa) with
+     *   C0=8 fractal blocks, matching torch_npu default.
+     *
+     * Inputs:
+     *   a_tok: 1D L1 fp16/bf16/fp32 SSA token produced by load3d/load2d to L0A.
+     *   b_tok: 1D L1 fp16/bf16/fp32 SSA token produced by load3d/load2d to L0B.
+     *   l0a_byte_off, l0b_byte_off, l0c_byte_off: int32 L0A/L0B/L0C byte
+     *     offsets (enabling pure-Python double buffering).
+     *   m, k, n: int32 matrix dimensions.
+     *   init_c: int32 non-zero to overwrite L0C, zero to accumulate in place.
+     *
+     * Outputs:
+     *   out: required 1D L1 fp32 SSA dependency token for L0C.
+     */
+    """
+
+    core = al.CORE.CUBE
+    pipe = al.PIPE.PIPE_M
+    mode = al.MODE.SIMD
+
+    def __init__(self, a_tok, b_tok, l0a_byte_off, l0b_byte_off, l0c_byte_off, m, k, n, init_c, out=None):
+        assert out is not None, "out token buffer is required"
+        _assert_same_dtype(a_tok, b_tok, "mmad_l0", "a_tok", "b_tok")
+        assert _element_dtype(out) == tl.float32, f"mmad_l0 requires fp32 out token, got {_element_dtype(out)}"
+        _set_i32_args(self.arg_type, ("l0a_byte_off", "l0b_byte_off", "l0c_byte_off", "m", "k", "n", "init_c"))
+        self.symbol = "custom_mmad_l0_" + _cube_dtype_suffix(a_tok, "mmad_l0")
+        self.bitcode = custom_ops_bitcode()
+
+
+@al.register_custom_op
+class fixpipe_l0c_to_gm:
+    """
+    /*
+     * Function:
+     *   Store fp32 Cube accumulator from L0C to GM (copy_matrix_cc_to_gm) with
+     *   optional fp32->fp16/bf16 cast, hardware ReLU, and NZ2ND conversion.
+     *
+     * Inputs:
+     *   c_tok: 1D L1 fp32 SSA token produced by mmad_l0.
+     *   dst_gm: 1D GM destination block pointer (fp16, bf16, or fp32).
+     *   l0c_byte_off: int32 byte offset into L0C.
+     *   dst_elem_off: int64 element offset into dst_gm.
+     *   m_size, n_size: int32 tile height and width.
+     *   src_stride_rows: int32 L0C N1-slice stride in rows.
+     *   dst_stride_elems: int32 GM destination stride (elements for NZ2ND,
+     *     32-byte blocks for NZ).
+     *   relu_mode: int32 hardware Fixpipe ReLU mode (FIXPIPE_RELU_NONE=0,
+     *     FIXPIPE_RELU_ENABLE=1).
+     *   nz2nd_en: int32 non-zero to enable NZ-to-ND conversion.
+     *
+     * Outputs:
+     *   out: required 2D L1/CBUF completion token tensor (e.g. shape (16, 16)).
+     */
+    """
+
+    core = al.CORE.CUBE
+    pipe = al.PIPE.PIPE_FIX
+    mode = al.MODE.SIMD
+
+    def __init__(self, c_tok, dst_gm, l0c_byte_off, dst_elem_off, m_size, n_size, src_stride_rows, dst_stride_elems,
+                 relu_mode, nz2nd_en, out=None):
+        assert out is not None, "out buffer is required"
+        assert _element_dtype(c_tok) == tl.float32, (
+            f"fixpipe_l0c_to_gm requires fp32 c_tok, got {_element_dtype(c_tok)}")
+        self.arg_type["l0c_byte_off"] = tl.int32
+        self.arg_type["dst_elem_off"] = tl.int64
+        _set_i32_args(self.arg_type, _FIXPIPE_COMMON_I32_ARGS)
+        self.symbol = "custom_fixpipe_l0c_to_gm_" + _cube_dtype_suffix(dst_gm, "fixpipe_l0c_to_gm")
+        self.bitcode = custom_ops_bitcode()
+
+
+@al.register_custom_op
+class fixpipe_l0c_to_l1:
+    """
+    /*
+     * Function:
+     *   Store fp32 Cube accumulator from L0C back into L1/CBUF
+     *   (copy_matrix_cc_to_cbuf) with fp32->fp16/bf16 cast and optional
+     *   hardware ReLU. Enables multi-stage on-chip fused Cube pipelines (e.g.
+     *   FlashAttention QK^T -> L1, fused 2-layer MLP/Conv) without GM traffic.
+     *
+     * Inputs:
+     *   c_tok: 1D L1 fp32 SSA token produced by mmad_l0.
+     *   l0c_byte_off: int32 byte offset into L0C.
+     *   dst_elem_off: int32 element offset into out L1 buffer.
+     *   m_size, n_size: int32 tile height and width.
+     *   src_stride_rows: int32 L0C N1-slice stride in rows.
+     *   dst_stride_elems: int32 L1 destination stride (elements for NZ2ND,
+     *     32-byte blocks for NZ).
+     *   relu_mode: int32 hardware Fixpipe ReLU mode (FIXPIPE_RELU_NONE=0,
+     *     FIXPIPE_RELU_ENABLE=1).
+     *   nz2nd_en: int32 non-zero to enable NZ-to-ND conversion.
+     *
+     * Outputs:
+     *   out: required 1D L1/CBUF fp16/bf16 destination tensor (dav-c220
+     *     copy_matrix_cc_to_cbuf narrows fp32 L0C to 16-bit L1).
+     */
+    """
+
+    core = al.CORE.CUBE
+    pipe = al.PIPE.PIPE_FIX
+    mode = al.MODE.SIMD
+
+    def __init__(self, c_tok, l0c_byte_off, dst_elem_off, m_size, n_size, src_stride_rows, dst_stride_elems, relu_mode,
+                 nz2nd_en, out=None):
+        assert out is not None, "out buffer is required"
+        assert _element_dtype(c_tok) == tl.float32, (
+            f"fixpipe_l0c_to_l1 requires fp32 c_tok, got {_element_dtype(c_tok)}")
+        self.symbol = "custom_fixpipe_l0c_to_l1_" + _cube_dtype_suffix(out, "fixpipe_l0c_to_l1",
+                                                                       _CUBE_16BIT_SUFFIX_BY_DTYPE)
+        _set_i32_args(self.arg_type, ("l0c_byte_off", "dst_elem_off") + _FIXPIPE_COMMON_I32_ARGS)
+        self.bitcode = custom_ops_bitcode()
