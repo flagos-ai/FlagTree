@@ -46,20 +46,33 @@ struct VerifyEvasFLIRInputPass
             "SDK lowering preserving memory semantics and scope is required");
         return WalkResult::interrupt();
       }
-      Type scalar;
+      Type accessType;
       if (auto load = dyn_cast<triton::LoadOp>(op))
-        scalar = load.getType();
+        accessType = load.getType();
       if (auto store = dyn_cast<triton::StoreOp>(op))
-        scalar = store.getValue().getType();
-      if (scalar && scalar.isInteger(64)) {
-        op->emitError("EVAS SDK does not preserve i64 scalar memory values; "
-                      "its scalar type conversion narrows them to i32");
-        return WalkResult::interrupt();
-      }
-      if (scalar && scalar.isInteger(1)) {
-        op->emitError("EVAS FLIR does not support scalar i1 pointer storage; "
-                      "use byte storage with an explicit boolean comparison");
-        return WalkResult::interrupt();
+        accessType = store.getValue().getType();
+      if (accessType) {
+        if (auto tensor = dyn_cast<RankedTensorType>(accessType)) {
+          if (tensor.getElementType().isInteger(64)) {
+            op->emitError("EVAS SDK does not preserve i64 tensor memory "
+                          "values; its type conversion narrows memref<...xi64> "
+                          "to 32-bit element strides");
+            return WalkResult::interrupt();
+          }
+        } else {
+          if (accessType.isInteger(64)) {
+            op->emitError("EVAS SDK does not preserve i64 scalar memory "
+                          "values; its scalar type conversion narrows them to "
+                          "i32");
+            return WalkResult::interrupt();
+          }
+          if (accessType.isInteger(1)) {
+            op->emitError(
+                "EVAS FLIR does not support scalar i1 pointer storage; "
+                "use byte storage with an explicit boolean comparison");
+            return WalkResult::interrupt();
+          }
+        }
       }
       return WalkResult::advance();
     });
@@ -70,7 +83,7 @@ struct VerifyEvasFLIRInputPass
 
 static PassRegistration<VerifyEvasFLIRInputPass> verifyFLIRInput;
 
-// FLIR 4ad96efa rewrites ptr_to_int's operand while iterating its source's
+// FLIR e64025a rewrites ptr_to_int's operand while iterating its source's
 // use-list. Give each such cast an equivalent, private zero-offset pointer so
 // that rewriting that use cannot skip other users of the original pointer.
 // This must immediately precede TritonToUnstructured: CSE/canonicalization

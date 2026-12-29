@@ -5,6 +5,7 @@
 #include "mlir/Support/LogicalResult.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "mlir/Transforms/Passes.h"
+#include "triton/Analysis/AxisInfo.h"
 #include "triton/Analysis/Utility.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Attributes.h"
@@ -13,6 +14,7 @@
 #include "triton/Tools/LayoutUtils.h"
 #include "triton/Tools/LinearLayout.h"
 #include <memory>
+#include <optional>
 
 #define DEBUG_TYPE "tritonhcugpu-optimize-dot-operands"
 #define DBGS() (llvm::dbgs() << "[" DEBUG_TYPE "]: ")
@@ -107,6 +109,89 @@ public:
 private:
   triton::HCU::ISAFamily isaFamily;
 };
+
+// A global load that feeds a dot operand is staged through shared memory only
+// to change its register layout, which a global load gets for free.
+//
+// It matches
+// tt.load : #blocked -> ttg.convert_layout -> #ttg.dot_op<opIdx = 0>
+//
+// And rewrites it to
+// tt.load in the dot operand's own linear layout, whose conversion folds away.
+//
+// Only operand 0 qualifies: its K dimension is the one a lane reads in
+// kWidth-sized contiguous runs. Opt-in, because a wider K extent (a rope tail
+// block) makes the operand's layout unreadable and the fold a net loss.
+class FoldLoadIntoDotOperand : public OpRewritePattern<ttg::ConvertLayoutOp> {
+public:
+  FoldLoadIntoDotOperand(MLIRContext *context,
+                         tt::ModuleAxisInfoAnalysis &axisInfo)
+      : OpRewritePattern<ttg::ConvertLayoutOp>(context), axisInfo(axisInfo) {}
+
+  LogicalResult matchAndRewrite(ttg::ConvertLayoutOp cvt,
+                                PatternRewriter &rewriter) const override {
+    auto dstTy = dyn_cast<RankedTensorType>(cvt.getType());
+    if (!dstTy)
+      return failure();
+    auto dstEnc =
+        dyn_cast_or_null<ttg::DotOperandEncodingAttr>(dstTy.getEncoding());
+    if (!dstEnc || dstEnc.getOpIdx() != 0)
+      return failure();
+
+    auto load = cvt.getSrc().getDefiningOp<tt::LoadOp>();
+    if (!load)
+      return failure();
+    auto srcTy = dyn_cast<RankedTensorType>(load.getType());
+    if (!srcTy || !isa<ttg::BlockedEncodingAttr>(srcTy.getEncoding()))
+      return failure();
+    // 16-bit is the only width whose dot operand keeps a contiguous lane read.
+    if (srcTy.getElementTypeBitWidth() != 16)
+      return failure();
+    // The source layout's order says nothing about the addresses the load
+    // actually computes: a stride or a gather keeps order [1, 0] and still
+    // leaves K non-contiguous. Ask the axis analysis instead, and require a
+    // run long enough for a lane to keep its kWidth-wide read.
+    auto *ptrInfo = axisInfo.getAxisInfo(load.getPtr());
+    if (!ptrInfo || ptrInfo->getContiguity(srcTy.getRank() - 1) <
+                        static_cast<int64_t>(dstEnc.getKWidth()))
+      return failure();
+    // Otherwise the blocked form is still needed somewhere and nothing is
+    // saved.
+    if (!load->hasOneUse())
+      return failure();
+
+    auto linearEnc = ttg::LinearEncodingAttr::get(
+        rewriter.getContext(), triton::gpu::toLinearLayout(dstTy));
+    auto newTy = RankedTensorType::get(srcTy.getShape(), srcTy.getElementType(),
+                                       linearEnc);
+
+    rewriter.setInsertionPoint(load);
+    // tt.load requires its result to carry the pointee's exact type, so the
+    // address operands are re-typed too; the conversion folds into per-lane
+    // offset arithmetic rather than staging through shared memory.
+    SmallVector<Value, 4> newArgs;
+    for (Value operand : load->getOperands()) {
+      auto ty = dyn_cast<RankedTensorType>(operand.getType());
+      if (!ty) {
+        newArgs.push_back(operand);
+        continue;
+      }
+      auto retyped =
+          RankedTensorType::get(ty.getShape(), ty.getElementType(), linearEnc);
+      newArgs.push_back(ttg::ConvertLayoutOp::create(rewriter, load.getLoc(),
+                                                     retyped, operand));
+    }
+    auto newLoad = tt::LoadOp::create(rewriter, load.getLoc(), newTy, newArgs,
+                                      load->getAttrs());
+    rewriter.replaceOpWithNewOp<ttg::ConvertLayoutOp>(cvt, dstTy,
+                                                      newLoad.getResult());
+    rewriter.eraseOp(load);
+    return success();
+  }
+
+private:
+  tt::ModuleAxisInfoAnalysis &axisInfo;
+};
 } // namespace
 
 #define GEN_PASS_DEF_TRITONHCUGPUOPTIMIZEDOTOPERANDS
@@ -128,6 +213,13 @@ public:
         .add<AllocSharedMemForUpcastedScales<tt::hcugpu::ScaledUpcastFp8Op>,
              AllocSharedMemForUpcastedScales<tt::hcugpu::ScaledUpcastFp4Op>>(
             context, isaFamily);
+    // Only pay for the analysis when the fold is enabled; the pattern holds a
+    // reference, so it has to outlive applyPatternsGreedily either way.
+    std::optional<tt::ModuleAxisInfoAnalysis> axisInfo;
+    if (foldLoadToDotOperand) {
+      axisInfo.emplace(m);
+      patterns.add<FoldLoadIntoDotOperand>(context, *axisInfo);
+    }
     ttg::ConvertLayoutOp::getCanonicalizationPatterns(patterns, context);
     if (failed(applyPatternsGreedily(m, std::move(patterns))))
       signalPassFailure();

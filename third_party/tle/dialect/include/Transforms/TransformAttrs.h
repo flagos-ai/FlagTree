@@ -53,6 +53,11 @@ inline constexpr llvm::StringLiteral
 inline constexpr llvm::StringLiteral
     kTlePipeCommitCpAsyncAttr("tle.pipe_commit_cp_async");
 
+// Marks a PPU wait inserted by CommonIR for an ordinary synchronous copy.
+// The PPU pipe lowering may hand off completion of a stage copy to its commit.
+inline constexpr llvm::StringLiteral
+    kPPUCommonIRCopyWaitAttr("ppu.commonir_copy_wait");
+
 // A reusable TLE pipe acquires the empty phase collectively in its writer role.
 inline constexpr llvm::StringLiteral
     kTlePipeCollectiveAcquireAttr("tle.pipe_collective_acquire");
@@ -75,6 +80,10 @@ inline constexpr llvm::StringLiteral kTleEnableEncodingRematerializationAttr(
 // reorder-loop-loads hook in the upstream LoopUnroll pass. The name matches the
 // frontend attribute set in code_generator.py.
 inline constexpr llvm::StringLiteral kTleReorderLoopLoadsAttr("tt.reorder");
+
+// Marks an async_wait whose distance a pipe lowering already chose. Pipeline
+// and barrier analyses must not recompute or move it.
+inline constexpr llvm::StringLiteral kTlePipeWaitAttr("tle.pipe_wait");
 
 // Marks a gpu.barrier that TleInsertLocalPointerBarriers emitted to order the
 // shared-memory accesses of tle.gpu.local_ptr. A backend whose plain barrier

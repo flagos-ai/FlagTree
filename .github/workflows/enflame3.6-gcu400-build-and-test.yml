@@ -128,6 +128,14 @@ jobs:
           python3 -m pytest \
               third_party/enflame/python/test/tle/unit/test_tle_warp_specialize_constexpr_mesh.py
 
+          ## enflame tle unit test: alloc cluster sharding
+          python3 -m pytest -v \
+              third_party/enflame/python/test/tle/unit/test_tle.py::TestAllocSharding
+
+          ## enflame tle distributed gcu test
+          python3 -m pytest -v \
+              third_party/enflame/python/test/tle/unit/test_tle_distributed_gcu.py
+
           ## tle raw test
           python3 -m pytest -v third_party/enflame/python/test/tle/raw/tops/test_tops_scripts.py
 

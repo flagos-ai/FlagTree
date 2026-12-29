@@ -86,6 +86,7 @@ private:
   LogicalResult transformTwoClusterWithAsyncAndAll(OpBuilder &builder,
                                                    Location loc);
   LogicalResult transformChainedDotSchedule(OpBuilder &builder, Location loc);
+  void waitForOwnPreviousAsyncGroups(ArrayRef<Operation *> memoryClusterStarts);
   void addAsymmetricSyncToLoop(OpBuilder &builder, Location loc);
   void updateOpInsertion(Operation *Op);
   void appendOp(Operation *Op);
@@ -741,6 +742,45 @@ LogicalResult Pingponger::transformTwoClusterWithAsyncAndAll(OpBuilder &builder,
 // MFMA and VALU operations. Keeping `s_waitcnt lgkmcnt(0)` at the cluster
 // boundary enforces data dependency correctness while preserving the clean
 // separation between memory and compute phases.
+// In the chained-dot schedule each memory cluster waits for the copies it is
+// about to read and then issues the copies of the next stage. The two warp
+// groups run one barrier apart (see addAsymmetricSyncToLoop), so a group that
+// reads a buffer right after a barrier can be paired with a barrier of the
+// other group that precedes that group's own async_wait. The other group's
+// copies into that buffer are then not known to be complete, although every
+// wait in the loop is correct for the issuing warp itself. This lets a
+// warp read LDS that another warp's global-to-LDS copy has not yet written.
+//
+// Make each wait also cover the copies its own cluster issued in the previous
+// iteration. Those are the groups the other warp group will read before it
+// reaches its next wait; only the most recently committed group stays in
+// flight. The extra tokens are the iter_args that carry the commit tokens of
+// this cluster around the loop; if a token is not carried that way the wait is
+// left unchanged.
+void Pingponger::waitForOwnPreviousAsyncGroups(
+    ArrayRef<Operation *> memoryClusterStarts) {
+  for (Operation *start : memoryClusterStarts) {
+    auto waitOp = dyn_cast_or_null<ttg::AsyncWaitOp>(start);
+    if (!waitOp)
+      continue;
+    for (Operation *op = waitOp->getNextNode();
+         op && !op->hasTrait<OpTrait::IsTerminator>() && !isa<tt::DotOp>(op);
+         op = op->getNextNode()) {
+      auto commit = dyn_cast<ttg::AsyncCommitGroupOp>(op);
+      if (!commit)
+        continue;
+      for (OpOperand &use : commit.getAsyncToken().getUses()) {
+        auto yield = dyn_cast<scf::YieldOp>(use.getOwner());
+        if (!yield || yield->getParentOp() != forOp)
+          continue;
+        Value carried = forOp.getRegionIterArg(use.getOperandNumber());
+        if (!llvm::is_contained(waitOp.getAsyncToken(), carried))
+          waitOp.getAsyncTokenMutable().append(carried);
+      }
+    }
+  }
+}
+
 LogicalResult Pingponger::transformChainedDotSchedule(OpBuilder &builder,
                                                       Location loc) {
   assert(dotOps.size() == 2);
@@ -838,6 +878,14 @@ LogicalResult Pingponger::transformChainedDotSchedule(OpBuilder &builder,
                 builder, loc, /* load= */ nullptr, /* store= */ nullptr,
                 /* ds= */ dsAttr),
             false);
+
+  // With 8 warps addAsymmetricSyncToLoop() offsets the two warp groups by one
+  // barrier, so a barrier that follows a wait in one group pairs with a barrier
+  // that does not follow a wait in the other. The wait of a group therefore
+  // orders the copies of the other group only against the barrier that comes
+  // one cluster later.
+  if (numWarps == 8)
+    waitForOwnPreviousAsyncGroups(memoryClusterStartOps);
 
   return success();
 }
