@@ -108,6 +108,7 @@ ttg::MemDescIndexOp getExclusiveInputBufferSlot(tle::DSLRegionOp raw,
     return {};
 
   auto ring = slot.getSrc().getDefiningOp<ttg::LocalAllocOp>();
+  // flagtree tle raw
   if (!ring || !ring->hasAttr(triton::kPipelineLoadBufferAttrName))
     return {};
 

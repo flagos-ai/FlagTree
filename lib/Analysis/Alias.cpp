@@ -121,6 +121,7 @@ LogicalResult SharedMemoryAliasAnalysis::visitOperation(
   }
 
 #ifdef __TLE__
+  // flagtree tle raw
   // A raw result aliases its declared output operand, which need not be
   // operand zero. Keep that allocation live through the output snapshot.
   if (op->getName().getStringRef() == "tle.dsl_region") {

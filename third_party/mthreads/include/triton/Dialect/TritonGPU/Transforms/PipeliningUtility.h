@@ -1,7 +1,6 @@
 #ifndef TRITON_TRITONGPU_TRANSFORMS_PIPELINER_PIPELINING_UTILITY_H_
 #define TRITON_TRITONGPU_TRANSFORMS_PIPELINER_PIPELINING_UTILITY_H_
 
-#include "include/triton/Dialect/TritonGPU/Transforms/PipelineAttributes.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include <optional>
@@ -13,6 +12,15 @@ class DominanceInfo;
 class ImplicitLocOpBuilder;
 namespace triton {
 
+static const char *kNumStagesAttrName = "tt.num_stages";
+static const char *kDisallowAccMultiBufferAttrName =
+    "tt.disallow_acc_multi_buffer";
+static const char *kWarpSpecializeAttrName = "tt.warp_specialize";
+static const char *kLoopStageAttrName = "loop.stage";
+static const char *kLoopClusterAttrName = "loop.cluster";
+static const char *kScheduledMaxStageAttrName = "tt.scheduled_max_stage";
+// flagtree tle raw
+static const char *kPipelineLoadBufferAttrName = "ttg.pipeline_load_buffer";
 class CoarseSchedule;
 class ModuleAxisInfoAnalysis;
 //===----------------------------------------------------------------------===//

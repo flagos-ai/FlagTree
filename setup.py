@@ -506,7 +506,7 @@ class CMakeBuild(build_ext):
         # with an actionable message otherwise. Done here (build_ext) rather than at
         # import so non-build commands don't run the check.
         helper.check_pybind11_abi()
-        if active_backend not in ("xpu", "spacemit", "evas"):
+        if active_backend not in ("ascend", "xpu", "spacemit", "evas"):
             download_and_copy_dependencies()
 
         try:
@@ -738,6 +738,7 @@ backends = helper.init_backends(BackendInstaller)  # flagtree
 
 def get_package_dirs():
     yield ("", "python")
+    yield ("triton.experimental.tle.raw.include", "third_party/tle/raw_headers")
     # FlagPrism: keep top-level packages anchored to the main Python tree when
     # a backend overrides the default package root.
     for package in find_packages(where="python", include=["flagtree", "flagtree.*"]):
@@ -778,6 +779,8 @@ def get_packages():
     yield from find_packages(where="python", include=["flagtree", "flagtree.*"])
     yield from FLAGPRISM_SETUP.packages()  # FlagPrism
     yield from helper.get_spec_packages()
+    yield "triton.experimental.tle.raw.include"
+    yield "triton.experimental.tle.raw.include.tle_raw"
 
     for backend in backends:
         # yield f"triton.backends.{backend.name}"

@@ -185,6 +185,7 @@ static Value createAlloc(scf::ForOp &forOp, Operation *loadOp,
   Value alloc = triton::createAlloc(
       forOp, cast<RankedTensorType>(loadOp->getResultTypes().front()),
       loadOp->getLoc(), sharedEnc, distance);
+  // flagtree tle raw
   alloc.getDefiningOp()->setAttr(tt::kPipelineLoadBufferAttrName,
                                  UnitAttr::get(loadOp->getContext()));
   return alloc;

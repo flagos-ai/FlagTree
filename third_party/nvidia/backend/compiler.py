@@ -319,6 +319,7 @@ class CUDABackend(BaseBackend):
         passes.ttir.add_reorder_broadcast(pm)
         passes.common.add_cse(pm)
         passes.common.add_symbol_dce(pm)
+        passes.ttir.add_loop_vectorize(pm)
         passes.ttir.add_loop_unroll(pm)
         # flagtree: Plan logical roots after TTIR cleanup and before assigning register layouts.
         if hasattr(tle.passes, "add_plan_logical_domains"):
@@ -449,7 +450,7 @@ class CUDABackend(BaseBackend):
             nvidia.passes.ttnvgpuir.add_remove_tmem_tokens(pm)
         else:
             passes.ttir.add_triton_licm(pm)
-        # Keep raw tensor dependencies visible through pipeline passes.
+        # flagtree tle raw: keep raw tensor dependencies visible through pipeline passes.
         tle.raw_passes.add_tle_convert_arg_to_memdesc(pm)
         tle.raw_passes.add_tle_remove_redundant_copy(pm)
         passes.common.add_canonicalizer(pm)
@@ -493,6 +494,8 @@ class CUDABackend(BaseBackend):
             passes.ttgpuir.add_expand_concat_dot_operand(pm)
 
         pm.run(mod, 'make_ttgir')
+        if hasattr(nvidia.passes.ttnvgpuir, "fold_identity_layout_conversions"):
+            nvidia.passes.ttnvgpuir.fold_identity_layout_conversions(mod)
         # flagtree pipeline enhance: whether a loop keeps its wgmma accumulator
         # in flight across the iterations (see _make_cubin_with_carry_guard).
         metadata["pipeline_wgmma_carry_applied"] = bool(

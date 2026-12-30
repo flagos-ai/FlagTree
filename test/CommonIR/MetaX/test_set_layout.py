@@ -23,6 +23,32 @@ def _explicit_dot(A, B, D, LAYOUTS: tl.constexpr):
     tl.store(D + m[:, None] * 64 + m[None, :], tle.gpu.set_layout(d, LAYOUTS[2]))
 
 
+@triton.jit
+def _shared_linear_arena(output, LAYOUT: tl.constexpr, ALIGNMENT: tl.constexpr):
+    arena = tle.gpu.alloc((16, 16), tl.int32, layout=LAYOUT, scope=tle.gpu.smem, nv_mma_shared_layout=False,
+                          alignment_bytes=ALIGNMENT)
+    rows = tl.broadcast_to(tl.arange(0, 16)[:, None], (16, 16))
+    cols = tl.broadcast_to(tl.arange(0, 16)[None, :], (16, 16))
+    pointers = tle.gpu.local_ptr(arena, (rows, cols))
+    values = rows * 16 + cols
+    tl.store(pointers, values)
+    tl.debug_barrier()
+    tl.store(output + values, tl.load(pointers))
+
+
+@pytest.mark.parametrize("layout_alignment,requested_alignment,expected_alignment", [(16, 1024, 1024), (256, 16, 256)])
+def test_shared_linear_alloc_preserves_effective_alignment(layout_alignment, requested_alignment, expected_alignment):
+    offset_bases = [[0, 1], [0, 2], [0, 4], [0, 8], [1, 0], [2, 0], [4, 0], [8, 0]]
+    layout = tle.gpu.shared_linear_layout(offset_bases, alignment=layout_alignment)
+    out = torch.empty((256, ), device="cuda", dtype=torch.int32)
+    kernel = _shared_linear_arena[(1, )](out, layout, requested_alignment, num_warps=4)
+    torch.testing.assert_close(out, torch.arange(256, device="cuda", dtype=torch.int32), rtol=0, atol=0)
+
+    ttgir = kernel.asm["ttgir"]
+    alloc = next(line for line in ttgir.splitlines() if "ttg.local_alloc" in line)
+    assert f"alignment = {expected_alignment} : i32" in alloc, alloc
+
+
 def test_fp16_matmul_with_explicit_layout():
     from triton.experimental.tle.language.gpu.metax import DotOperandEncoding, MmaEncoding
 
