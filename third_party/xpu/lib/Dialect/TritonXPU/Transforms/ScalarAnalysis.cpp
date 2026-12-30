@@ -99,6 +99,142 @@ struct TritonXPUScalarAnalysisPass
       return order.size() == 2 && order[0] == 1 && order[1] == 0;
     };
 
+    // Whether `v` has one value for every lane: a scalar, or a splat of one.
+    auto isLaneUniform = [&](Value v) -> bool {
+      if (!isa<RankedTensorType>(v.getType()))
+        return true;
+      if (auto splat = v.getDefiningOp<triton::SplatOp>())
+        return !isa<RankedTensorType>(splat.getSrc().getType());
+      if (auto cst = v.getDefiningOp<arith::ConstantOp>())
+        if (auto dense = dyn_cast<DenseElementsAttr>(cst.getValue()))
+          return dense.isSplat();
+      return false;
+    };
+    auto isCast = [](Operation *def) {
+      return isa<arith::ExtSIOp, arith::ExtUIOp, arith::TruncIOp,
+                 arith::IndexCastOp, triton::xpu::ConvertLayoutOp>(def);
+    };
+    auto stripCasts = [&](Value v) -> Value {
+      while (v.getDefiningOp() && isCast(v.getDefiningOp()))
+        v = v.getDefiningOp()->getOperand(0);
+      return v;
+    };
+
+    // The index tensor behind the runs of a gather, i.e. of `x % N`.
+    auto runIndexOf = [&](Value v) -> Value {
+      Operation *rem = stripCasts(v).getDefiningOp();
+      if (!isa<arith::RemSIOp, arith::RemUIOp>(rem) ||
+          !isLaneUniform(rem->getOperand(1)))
+        return Value();
+      return stripCasts(rem->getOperand(0));
+    };
+
+    // The tensor an index is cut from: `y // c` and `y % c` with a
+    // lane-uniform `c` are both cut from `y`.
+    auto baseIndexOf = [&](Value v) -> Value {
+      if (!v)
+        return Value();
+      v = stripCasts(v);
+      while (auto *def = v.getDefiningOp()) {
+        if (!isa<arith::RemSIOp, arith::RemUIOp, arith::DivSIOp,
+                 arith::DivUIOp>(def) ||
+            !isLaneUniform(def->getOperand(1)))
+          break;
+        v = stripCasts(def->getOperand(0));
+      }
+      return v;
+    };
+
+    // The index tensor behind the row number of a gather. From the row term
+    // it follows integer arithmetic between operands cut from one index
+    // tensor, the negative-index wrap of the loaded row, the load and the
+    // gm2lm that read it, up to the division `y // c` that indexes the row
+    // table; divisions and remainders on the loaded value are stepped
+    // through. Null when the row number is not of that form.
+    std::function<Value(Value)> rowIndexOf = [&](Value v) -> Value {
+      v = stripCasts(v);
+      Operation *def = v.getDefiningOp();
+      if (!def)
+        return Value();
+      if (isa<arith::RemSIOp, arith::RemUIOp, arith::DivSIOp, arith::DivUIOp>(
+              def)) {
+        if (Value inner = rowIndexOf(def->getOperand(0)))
+          return inner; // a division or remainder on the loaded value
+        bool isDiv = isa<arith::DivSIOp, arith::DivUIOp>(def);
+        if (isDiv && isLaneUniform(def->getOperand(1)))
+          return stripCasts(def->getOperand(0)); // `y // c`
+        return Value();
+      }
+      if (auto sel = dyn_cast<arith::SelectOp>(def)) {
+        // `select(row < 0, row + size, row)` is a function of the loaded row.
+        if (!isLoadedRowWrap(sel))
+          return Value();
+        return rowIndexOf(sel.getFalseValue());
+      }
+      if (auto load = dyn_cast<triton::xpu::LoadOp>(def))
+        return rowIndexOf(load.getPtr());
+      if (auto gm2lm = dyn_cast<triton::xpu::GM2LMOp>(def))
+        return rowIndexOf(gm2lm.getPtr());
+      if (auto mask = dyn_cast<triton::xpu::GM2LMMaskOp>(def))
+        return rowIndexOf(mask.getPtr());
+      if (auto addPtr = dyn_cast<triton::AddPtrOp>(def)) {
+        if (!isLaneUniform(addPtr.getPtr()))
+          return Value();
+        return rowIndexOf(addPtr.getOffset());
+      }
+      if (isa<arith::AddIOp, arith::SubIOp, arith::MulIOp>(def)) {
+        // Every lane-varying operand is cut from the same index tensor. A row
+        // term can have two, e.g. the column block `16 * ((x // 128) % 33)`
+        // next to the rows `N * row` of a gather fused with a transposed
+        // read, and a row table read through `8 * (x // 4224) + (x % 128) //
+        // 16`.
+        Value index;
+        for (Value operand : def->getOperands()) {
+          if (isLaneUniform(stripCasts(operand)))
+            continue;
+          Value inner = rowIndexOf(operand);
+          if (!inner)
+            return Value();
+          inner = baseIndexOf(inner);
+          if (index && index != inner)
+            return Value(); // cut from two index tensors
+          index = inner;
+        }
+        return index;
+      }
+      return Value();
+    };
+
+    // Whether the runs and the rows of the gather behind `pointer` come from
+    // the same index tensor: the pointer is `base + (x % N + row term)` and
+    // the row term is a row index `x // c` read from memory.
+    auto cutFromSameIndex = [&](Value pointer) -> bool {
+      auto addPtr = stripCasts(pointer).getDefiningOp<triton::AddPtrOp>();
+      if (!addPtr)
+        return false;
+      Operation *sum = stripCasts(addPtr.getOffset()).getDefiningOp();
+      if (!isa<arith::AddIOp, arith::SubIOp>(sum))
+        return false;
+      for (Value runTerm : {sum->getOperand(0), sum->getOperand(1)}) {
+        Value rowTerm = sum->getOperand(1) == runTerm ? sum->getOperand(0)
+                                                      : sum->getOperand(1);
+        auto *runState =
+            solver.lookupState<dataflow::Lattice<ScalarValueState>>(runTerm);
+        auto *rowState =
+            solver.lookupState<dataflow::Lattice<ScalarValueState>>(rowTerm);
+        if (!runState || !rowState || !runState->getValue().isBlockContig() ||
+            !rowState->getValue().isBlockScalar())
+          continue;
+        Value run = runIndexOf(runTerm), row = rowIndexOf(rowTerm);
+        if (!run || !row)
+          return false;
+        run = baseIndexOf(run);
+        row = baseIndexOf(row);
+        return run == row;
+      }
+      return false;
+    };
+
     // Returns rowLen (>= 2) when the pointer-tensor is BlockContig with
     // stride=1 AND it is a *genuine runtime gather* (its inter-row base comes
     // from a `triton_xpu.load`, the k89 embedding case) AND it is *not
@@ -143,6 +279,39 @@ struct TritonXPUScalarAnalysisPass
         return 0; // not a genuine runtime gather (e.g. cat strided copy)
       if (v.blockStrideKnown && v.blockStride != v.rowLen)
         return 0; // provably unsafe (e.g. flip's -R)
+      // The row term of a genuine gather is read from memory. The address is
+      // `x % N + N * f(table[y // c])`, and the lattice keeps the N-lane runs
+      // of `x % N` whenever N divides c, also when y is a shifted copy of x:
+      // the rows then restart inside the runs, and a run copied from one
+      // address would read the wrong row. So the runs and the rows have to be
+      // cut from the same index tensor.
+      if (v.blockFromLoad && !cutFromSameIndex(ptrTensor))
+        return 0;
+      if (!v.blockStrideKnown) {
+        // Without an inter-row stride the lowering locates the runs on the lane
+        // grid of a core: it takes lane i * rowLen as the start of run i when
+        // rowLen divides the lanes of a core, and copies the whole core window
+        // as one run when the lanes of a core divide rowLen. Either way the
+        // runs have to restart on that grid. The restart granularity is the
+        // baseAlign, e.g. 8 for `(x + 8) % 32`, whose runs start between the
+        // lanes the lowering would read; baseAlign 0 is an exactly-zero base,
+        // which restarts on every grid.
+        auto enc = dyn_cast_or_null<triton::xpu::ClusterLayoutAttr>(
+            cast<RankedTensorType>(ptrTensor.getType()).getEncoding());
+        if (!enc)
+          return 0;
+        int64_t lanes = 1;
+        for (int64_t n : enc.getSizePerCore())
+          lanes *= n;
+        if (lanes <= 0)
+          return 0;
+        auto covers = [&](int64_t unit) {
+          return v.baseAlign == 0 || (v.baseAlign % unit) == 0;
+        };
+        if ((lanes % v.rowLen == 0 && !covers(v.rowLen)) ||
+            (v.rowLen % lanes == 0 && !covers(lanes)))
+          return 0;
+      }
       return v.rowLen;
     };
 
@@ -206,6 +375,17 @@ struct TritonXPUScalarAnalysisPass
       int64_t sizePerCore = enc.getSizePerCore()[0];
       if (sizePerCore <= 0 || v.rowLen % sizePerCore != 0)
         return 0;
+      // When rowLen is not trusted, it is not the number of lanes that share
+      // a value (see ScalarValueState::constancy): a core that starts between
+      // two multiples of rowLen sees the value change inside its lane window.
+      // The core is uniform only when a constancy group covers all its lanes.
+      if (!v.rowLenTrusted) {
+        int64_t lanes = 1;
+        for (int64_t n : enc.getSizePerCore())
+          lanes *= n;
+        if (v.constancy == 0 || v.constancy % lanes != 0)
+          return 0;
+      }
       return v.rowLen;
     };
 
@@ -222,25 +402,134 @@ struct TritonXPUScalarAnalysisPass
           b.getIntegerAttr(b.getIntegerType(64, /*isSigned=*/true), -1));
     };
 
-    // Returns rowLen when the pointer-tensor is BlockScalar and the per-core
-    // lane window can be cut into row-aligned groups, i.e. the gm2lm can issue
-    // one scalar DMA per group instead of falling back to the per-element
-    // Unknown gather.
+    // Calls `visit(user, v)` for every user `user` of a value `v` that the
+    // gm2lm feeds, directly or through the ops that only pass an integer value
+    // on (the load, casts, integer arithmetic, reshape-free layout changes).
+    // Stops when `visit` returns true, and returns that value.
+    auto forEachValueUser =
+        [&](triton::xpu::GM2LMOp gm2lm,
+            llvm::function_ref<bool(Operation *, Value)> visit) -> bool {
+      llvm::SmallPtrSet<Operation *, 16> visited;
+      llvm::SmallVector<Value> worklist{gm2lm.getResult()};
+      while (!worklist.empty()) {
+        Value v = worklist.pop_back_val();
+        for (Operation *user : v.getUsers()) {
+          if (visit(user, v))
+            return true;
+          if (isa<triton::xpu::LoadOp, triton::xpu::ConvertLayoutOp,
+                  triton::ExpandDimsOp, triton::BroadcastOp,
+                  triton::xpu::BroadcastOp, arith::AddIOp, arith::SubIOp,
+                  arith::MulIOp, arith::DivSIOp, arith::DivUIOp, arith::RemSIOp,
+                  arith::RemUIOp, arith::ExtSIOp, arith::ExtUIOp,
+                  arith::TruncIOp, arith::IndexCastOp, arith::SelectOp,
+                  arith::AndIOp, arith::OrIOp, arith::XOrIOp, arith::ShLIOp,
+                  arith::ShRUIOp, arith::ShRSIOp>(user)) {
+            if (visited.insert(user).second)
+              for (Value res : user->getResults())
+                worklist.push_back(res);
+          }
+        }
+      }
+      return false;
+    };
+
+    // Whether the value the gm2lm loads indexes another load, i.e. is the row
+    // number of a gather `x % N + N * row`.
+    auto indexesAnotherLoad = [&](triton::xpu::GM2LMOp gm2lm) -> bool {
+      return forEachValueUser(gm2lm, [](Operation *user, Value v) {
+        auto addPtr = dyn_cast<triton::AddPtrOp>(user);
+        return addPtr && addPtr.getOffset() == v;
+      });
+    };
+
+    // Whether a load the value of the gm2lm indexes carries a mask, i.e. is
+    // read from its live lanes only.
+    auto indexesMaskedLoad = [&](triton::xpu::GM2LMOp gm2lm) -> bool {
+      return forEachValueUser(gm2lm, [&](Operation *user, Value v) {
+        auto addPtr = dyn_cast<triton::AddPtrOp>(user);
+        if (!addPtr || addPtr.getOffset() != v)
+          return false;
+        // The pointer may reach the load through layout bridges.
+        llvm::SmallVector<Value> pointers{addPtr.getResult()};
+        while (!pointers.empty()) {
+          Value pointer = pointers.pop_back_val();
+          for (Operation *u : pointer.getUsers()) {
+            if (auto load = dyn_cast<triton::xpu::GM2LMOp>(u)) {
+              if (load.getLen())
+                return true;
+            } else if (isa<triton::xpu::GM2LMMaskOp>(u)) {
+              return true;
+            } else if (isa<triton::xpu::ConvertLayoutOp>(u)) {
+              pointers.push_back(u->getResult(0));
+            }
+          }
+        }
+        return false;
+      });
+    };
+
+    // The gathers whose LocallyContinuous mark the aggressive run takes back
+    // (markUndetermined). The main walk of that run leaves them undetermined.
+    llvm::SetVector<Operation *> undeterminedGathers;
+
+    // Row loads of the gathers that carry restartAlign (see
+    // undoGathersOfMaskedRowLoad). Such a gather only reads the address of
+    // lanes that are live, and a live lane carries its own row number however
+    // its row load is lowered. So the row load may be grouped in the
+    // aggressive run, which saves the per-lane read when OffsetAnalysis cannot
+    // classify its index.
+    llvm::SetVector<Operation *> rowLoadsOfCopiedRuns;
+
+    // Smallest number of lanes over which a gm2lm is grouped by the constancy
+    // of its pointer. A core then issues lanes / constancy scalar DMAs instead
+    // of one wide DMA plus per-lane re-indexing, so the gain shrinks with the
+    // group size. Measured on XPU3 with 128 lanes per core
+    // (third_party/xpu/test/bench_divsi_uniform_group.py): with 8 and 16
+    // lanes the load is 1.6-2.1x faster than with the wide DMA, 4 lanes gain
+    // 5% on the one case above 1 ms, and for 2 lanes the difference changes
+    // sign between runs. Indices with 528 / 1232 / 1584 rows all give 16.
+    constexpr int64_t minUniformGroup = 8;
+
+    // Returns the number of lanes over which the pointer-tensor is uniform
+    // when the per-core lane window can be cut into aligned groups of that
+    // many lanes, i.e. the gm2lm can issue one scalar DMA per group instead
+    // of falling back to the per-element Unknown gather.
     //
     // DiscreteSame (getBlockScalarRowLen, tried first) covers the case where a
     // whole core is uniform: rowLen % sizePerCore == 0. The group size used by
     // the lowering is
     //
-    //     g = gcd(rowLen, lanesPerCore)
+    //     g = gcd(len, lanesPerCore)
     //
-    // which is always row-aligned: a core's lane window starts at a multiple of
-    // its lane count and row boundaries are multiples of rowLen, so both are
-    // multiples of g and no g-lane group can straddle a row boundary.
+    // where `len` is the number returned here. A core's lane window starts at
+    // a multiple of its lane count and the pointer is uniform on every group
+    // of `len` lanes counted from lane 0 of the tensor, so both are multiples
+    // of g and no g-lane group straddles a change of the pointer.
+    //
+    // `len` is the rowLen of the BlockScalar, unless the state tracks a
+    // constancy. That is the case for a quotient `x // c` whose index base is
+    // not a multiple of c, and for arithmetic on it: a core that starts
+    // between two multiples of c sees the value change at any lane, so
+    // rowLen (= c) is more than a core can rely on, while the value is
+    // constant on every group of constancy lanes wherever the core starts.
+    // Such a pointer is grouped by its constancy when those groups are long
+    // enough, and left to OffsetAnalysis otherwise; grouping it by rowLen
+    // would read lanes that do not share an address.
+    //
+    // A load whose value indexes another load is left to OffsetAnalysis when
+    // its rowLen cannot be relied on: a gather reads a few of the row values
+    // per core only, and the block read OffsetAnalysis picks for such a load
+    // is then cheaper than one scalar DMA per group. A row index whose base is
+    // a multiple of c keeps the rules it had before. Two exceptions. A row
+    // load of a gather that carries restartAlign, see rowLoadsOfCopiedRuns.
+    // And an unmasked one that indexes unmasked loads only and that
+    // OffsetAnalysis leaves undetermined: in the aggressive run it would be
+    // read per lane, which the groups beat.
     //
     // Two tiers:
-    //   * rowLen < sizePerCore && sizePerCore % rowLen == 0 (g == rowLen) is
-    //     claimed in both runs -- the long-standing behaviour.
-    //   * any other rowLen with g >= 2 is claimed only in aggressive mode, i.e.
+    //   * len < sizePerCore && sizePerCore % len == 0 (g == len) is claimed
+    //     in both runs -- the long-standing behaviour.
+    //   * any other len with g >= 2 is claimed only in aggressive mode, i.e.
     //     only when OffsetAnalysis already gave up (offsetState == -1). This is
     //     the case the old code rejected outright, e.g. the MoE gate gather
     //     with rowLen=1232 / sizePerCore=128, which degenerated into one scalar
@@ -251,27 +540,9 @@ struct TritonXPUScalarAnalysisPass
     //
     // The lowering recomputes the gcd against its own numElems (which may be a
     // sub-multiple of sizePerCore after unrolling) rather than trusting a group
-    // size stamped here, so the attribute keeps the true rowLen.
-    auto getLocalScalarRowLen = [&](Value ptrTensor) -> int64_t {
-      // Parked on the FlagTree cluster layouts.
-      //
-      // With those layouts the state is claimed for shapes the lowering cannot
-      // handle: beam_search_score's `offs // V` gather comes out as
-      // rowLen=1024 over a 2048-element core (two groups), and
-      // ConvertTritonXPUToLLVM then fails with
-      //   block with no terminator, has llvm.bitcast (!llvm.ptr) -> !llvm.ptr
-      // The same sources built from triton_3.6 (frozen leg f9c5517c) give
-      // 1024-element cores there, so the pointer stays Continuous and is never
-      // claimed. The 64-group cap below covers the pointwise_dynamic copy
-      // kernels but not this one, which is why the cap alone is not enough.
-      //
-      // Until the lowering is shown to be safe for these layouts, keep the
-      // pre-LocallyScalar behaviour (Unknown gather) for every pointer. The
-      // rules below are kept intact so the state can be re-enabled here once
-      // that is established.
-      constexpr bool kEnableLocalScalar = false;
-      if (!kEnableLocalScalar)
-        return 0;
+    // size stamped here, so the attribute keeps `len`.
+    auto getLocalScalarRowLen = [&](triton::xpu::GM2LMOp gm2lm) -> int64_t {
+      Value ptrTensor = gm2lm.getPtr();
       auto *lattice =
           solver.lookupState<dataflow::Lattice<ScalarValueState>>(ptrTensor);
       if (!lattice)
@@ -328,12 +599,38 @@ struct TritonXPUScalarAnalysisPass
           return false;
         return sizePerCore / g <= kMaxScalarDmaGroupsPerCore;
       };
-      if (v.rowLen < sizePerCore && sizePerCore % v.rowLen == 0)
-        return withinGroupCap(v.rowLen) ? v.rowLen
-                                        : 0; // whole blocks within a core
-      if (aggressive && gcd(v.rowLen, sizePerCore) >= 2)
-        return withinGroupCap(v.rowLen)
-                   ? v.rowLen
+      if (!v.rowLenTrusted) {
+        // rowLen is not the number of lanes that share a value: the constancy
+        // is (see ScalarValueState::constancy). The group is cut to fit the
+        // lanes of a core, so the threshold applies to that length.
+        // The constancy is 0 when the state does not say how many lanes
+        // share a value: nothing is grouped then.
+        if (v.constancy == 0 || gcd(v.constancy, sizePerCore) < minUniformGroup)
+          return 0;
+        // In the aggressive run an unmasked row load that OffsetAnalysis left
+        // undetermined would be read per lane when every load it indexes is
+        // unmasked too, and the groups are faster than that.
+        bool perLaneOtherwise =
+            aggressive && !gm2lm.getLen() && !indexesMaskedLoad(gm2lm);
+        if (indexesAnotherLoad(gm2lm) &&
+            !rowLoadsOfCopiedRuns.contains(gm2lm.getOperation()) &&
+            !perLaneOtherwise)
+          return 0;
+        int64_t len = v.constancy;
+        if (len < sizePerCore && sizePerCore % len == 0)
+          return withinGroupCap(len) ? len : 0; // whole groups within a core
+        if (aggressive)
+          return withinGroupCap(len)
+                     ? len
+                     : 0; // groups of gcd(len, sizePerCore) lanes
+        return 0;
+      }
+      int64_t len = v.rowLen;
+      if (len < sizePerCore && sizePerCore % len == 0)
+        return withinGroupCap(len) ? len : 0; // whole blocks within a core
+      if (aggressive && gcd(len, sizePerCore) >= 2)
+        return withinGroupCap(len)
+                   ? len
                    : 0; // row-aligned groups, better than the Unknown gather
       return 0;
     };
@@ -367,6 +664,173 @@ struct TritonXPUScalarAnalysisPass
       }
     };
 
+    // Take back the LocallyContinuous mark of a gather: it is lowered like any
+    // op OffsetAnalysis did not determine, i.e. per lane. A gather whose state
+    // was forced from the source carries a fixed stride of 1 after
+    // OffsetAnalysis; left in place it would turn the per-lane copy into one
+    // contiguous block from the address of lane 0.
+    auto markUndetermined = [&](triton::xpu::GM2LMOp op) {
+      OpBuilder b(op);
+      undeterminedGathers.insert(op);
+      op->setAttr("offsetState",
+                  b.getSI32IntegerAttr(static_cast<int32_t>(-1)));
+      op->setAttr("handwrittenOffsetState", b.getBoolAttr(false));
+      op->setAttr("fixedStride", b.getSI32IntegerAttr(INT32_MIN));
+      auto i64 = b.getIntegerType(64, /*isSigned=*/true);
+      op->setAttr("rowLen", b.getIntegerAttr(i64, -1));
+      op->setAttr("rowStride", b.getIntegerAttr(i64, -1));
+    };
+
+    // The lanes of a gather's core and the length of its runs.
+    auto lanesAndRunLen =
+        [&](triton::xpu::GM2LMOp gather) -> std::pair<int64_t, int64_t> {
+      int64_t runLen = getBlockContigRowLen(gather.getPtr());
+      auto ptrTy = dyn_cast<RankedTensorType>(gather.getPtr().getType());
+      auto enc = dyn_cast_or_null<triton::xpu::ClusterLayoutAttr>(
+          ptrTy ? ptrTy.getEncoding() : Attribute());
+      if (!enc || runLen <= 0)
+        return {0, 0};
+      int64_t lanes = 1;
+      for (int64_t n : enc.getSizePerCore())
+        lanes *= n;
+      return {lanes, runLen};
+    };
+
+    // The distance in lanes between the points where the runs of a gather can
+    // restart inside a core: gcd(rowLen, baseAlign, lanes). The runs of `x % N`
+    // restart only at multiples of the restart granularity baseAlign, which
+    // are multiples of gcd(baseAlign, lanes) on the lane grid of a core.
+    auto restartAlignOf = [&](triton::xpu::GM2LMOp gather) -> int64_t {
+      auto [lanes, runLen] = lanesAndRunLen(gather);
+      auto *lattice = solver.lookupState<dataflow::Lattice<ScalarValueState>>(
+          gather.getPtr());
+      uint64_t baseAlign =
+          lattice ? lattice->getValue().baseAlign : uint64_t(1);
+      int64_t group =
+          baseAlign == 0 ? lanes : std::gcd<int64_t>(baseAlign, lanes);
+      return std::gcd(group, runLen);
+    };
+
+    // What the aggressive run does about a masked row load of `gather`, a
+    // LocallyContinuous gather with data-dependent rows. Its copy locates a
+    // run from the address of a lane of that run. A lane the mask of the row
+    // load turned off carries the address of its run only if the row load
+    // still gives it its own row number, which is not guaranteed; a run that
+    // is located from such a lane is read from the row of `other`.
+    //
+    //  - The mask stays a per-element predicate. The lanes it turns off are
+    //    not the tail of a core, so a run with live lanes can be located from
+    //    a lane the predicate turned off. Nothing is known about which lanes
+    //    carry the address of their run: the gather is read lane by lane.
+    //  - The mask becomes a suffix length and the gather has a one-dimensional
+    //    layout in a core, whose lanes are consecutive indexes. The copy
+    //    locates the runs from lanes that are live whenever
+    //    their run has a live lane, unless the run length does not divide the
+    //    lanes of a core: it then also locates a run from a lane in the middle
+    //    of it, or from the last lane of the core. That is harmless while the
+    //    row load gives a masked-off lane its own row number, which is the
+    //    case when OffsetAnalysis lowers it as Discrete: it copies the row
+    //    table from the address of lane 0, and a masked-off lane still
+    //    re-indexes into the copy, and only while the address of the row load
+    //    itself does not come from a masked load. Otherwise the gather
+    //    carries restartAlign
+    //    and its lowering locates every run from its first lane, which is live
+    //    whenever the run has a live lane.
+    //  - The mask becomes a suffix length and the gather has a two-dimensional
+    //    layout in a core, which then holds several rows of it. Its lanes are
+    //    not consecutive indexes and the suffix length counts per row, which
+    //    neither copy reads: the gather is read lane by lane.
+    //
+    // The Mask pass runs after this pass, so whether a mask becomes a suffix
+    // length is asked with the function that pass uses to decide it.
+    // Whether the address of the gm2lm is computed from the value of a load
+    // that carries a mask. Such a value is `other` on the lanes the mask
+    // turned off, and so is the address computed from it.
+    auto addressFromMaskedLoad = [&](triton::xpu::GM2LMOp gm2lm) -> bool {
+      llvm::SmallPtrSet<Operation *, 16> visited;
+      llvm::SmallVector<Value> work{gm2lm.getPtr()};
+      while (!work.empty()) {
+        Operation *def = stripCasts(work.pop_back_val()).getDefiningOp();
+        if (!def)
+          continue;
+        if (auto load = dyn_cast<triton::xpu::GM2LMOp>(def)) {
+          if (load.getLen())
+            return true;
+          work.push_back(load.getPtr());
+        } else if (isa<triton::xpu::GM2LMMaskOp>(def)) {
+          return true;
+        } else if (auto load = dyn_cast<triton::xpu::LoadOp>(def)) {
+          work.push_back(load.getPtr());
+        } else if (isa<triton::SplatOp, arith::ConstantOp>(def)) {
+          continue;
+        } else if (visited.insert(def).second) {
+          for (Value operand : def->getOperands())
+            if (isa<RankedTensorType>(operand.getType()))
+              work.push_back(operand);
+        }
+      }
+      return false;
+    };
+
+    auto handleMaskedRowLoad = [&](triton::xpu::GM2LMOp rowLoad, bool suffix) {
+      // The row load gives a masked-off lane its own row number only when
+      // OffsetAnalysis lowers it as Discrete and its address does not come
+      // from a masked load itself.
+      bool rowLoadIsDiscrete =
+          rowLoad.getOffsetState() ==
+              static_cast<int32_t>(OffsetState::Discrete) &&
+          !addressFromMaskedLoad(rowLoad);
+      forEachValueUser(rowLoad, [&](Operation *user, Value v) {
+        auto addPtr = dyn_cast<triton::AddPtrOp>(user);
+        if (!addPtr || addPtr.getOffset() != v)
+          return false;
+        // The pointer may reach the gather through layout bridges.
+        llvm::SmallVector<Value> pointers{addPtr.getResult()};
+        while (!pointers.empty()) {
+          Value pointer = pointers.pop_back_val();
+          for (Operation *u : pointer.getUsers()) {
+            if (auto gather = dyn_cast<triton::xpu::GM2LMOp>(u)) {
+              auto attr = gather->getAttrOfType<IntegerAttr>("offsetState");
+              if (!attr ||
+                  attr.getValue().getSExtValue() !=
+                      static_cast<int64_t>(OffsetState::LocallyContinuous))
+                continue;
+              auto ptrTy =
+                  dyn_cast<RankedTensorType>(gather.getPtr().getType());
+              auto enc = dyn_cast_or_null<triton::xpu::ClusterLayoutAttr>(
+                  ptrTy ? ptrTy.getEncoding() : Attribute());
+              bool oneRowPerCore = !enc || enc.getSizePerCore().size() <= 1 ||
+                                   enc.getSizePerCore()[0] <= 1;
+              auto [lanes, runLen] = lanesAndRunLen(gather);
+              bool runLenDividesLanes = lanes > 0 && lanes % runLen == 0;
+              if (!suffix || !oneRowPerCore) {
+                markUndetermined(gather);
+              } else if (!runLenDividesLanes && !rowLoadIsDiscrete) {
+                OpBuilder b(gather);
+                gather->setAttr(
+                    "restartAlign",
+                    b.getIntegerAttr(b.getIntegerType(64, /*isSigned=*/true),
+                                     restartAlignOf(gather)));
+                rowLoadsOfCopiedRuns.insert(rowLoad);
+              }
+            } else if (isa<triton::xpu::ConvertLayoutOp>(u)) {
+              pointers.push_back(u->getResult(0));
+            }
+          }
+        }
+        return false;
+      });
+    };
+
+    if (aggressive) {
+      mod.walk([&](triton::xpu::GM2LMOp rowLoad) {
+        Value mask = rowLoad.getLen();
+        if (!mask)
+          return; // every lane carries the row of its run
+        handleMaskedRowLoad(rowLoad, maskBecomesSuffixLength(mask));
+      });
+    }
+
     // In aggressive mode, only update ops where offsetState is still -1
     // (i.e., OffsetAnalysis failed to determine the state).
     auto shouldSkipInAggressive = [&](Operation *op) -> bool {
@@ -390,14 +854,15 @@ struct TritonXPUScalarAnalysisPass
           return;
         }
         if (int64_t rl = getBlockContigRowLen(gm2lm.getPtr())) {
-          markLocallyContinuous(op, rl);
+          if (!undeterminedGathers.contains(op))
+            markLocallyContinuous(op, rl);
           return;
         }
         if (int64_t rl = getBlockScalarRowLen(gm2lm.getPtr())) {
           markDiscreteSame(op, rl);
           return;
         }
-        if (int64_t rl = getLocalScalarRowLen(gm2lm.getPtr())) {
+        if (int64_t rl = getLocalScalarRowLen(gm2lm)) {
           markLocallyScalar(op, rl);
           return;
         }

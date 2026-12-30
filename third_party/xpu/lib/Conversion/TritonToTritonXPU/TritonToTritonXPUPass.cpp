@@ -525,6 +525,136 @@ static Value buildReduceAlongAxis(OpBuilder &builder, Location loc, Value src,
   return reduceOp.getResult()[0];
 }
 
+static Value getBroadcastVector(Value v, unsigned axis) {
+  auto broadcast = v.getDefiningOp<triton::BroadcastOp>();
+  if (!broadcast)
+    return {};
+  auto expand = broadcast.getSrc().getDefiningOp<triton::ExpandDimsOp>();
+  if (!expand || expand.getAxis() != axis)
+    return {};
+  return expand.getSrc();
+}
+
+// Follow the membership predicate into masked scores and indexed loads.
+// A loop's score input reaches only its corresponding iter_arg, not the
+// other accumulators. Do not cross unrelated stores or region boundaries.
+static void markMembershipScores(Value membership, UnitAttr marker) {
+  SmallVector<Value> work{membership}, scores;
+  llvm::DenseSet<Value> seen;
+  auto mark = [&](Operation *op) {
+    if (isa<arith::TruncFOp, arith::AddFOp>(op) &&
+        getElementTypeOrSelf(op->getResult(0).getType()).isBF16())
+      op->setAttr("triton_xpu.membership_score", marker);
+  };
+  while (!work.empty()) {
+    Value v = work.pop_back_val();
+    if (!seen.insert(v).second)
+      continue;
+    for (OpOperand &use : v.getUses()) {
+      Operation *user = use.getOwner();
+      if (auto loop = dyn_cast<scf::ForOp>(user)) {
+        unsigned i = use.getOperandNumber();
+        if (i >= loop.getNumControlOperands())
+          work.push_back(
+              loop.getRegionIterArgs()[i - loop.getNumControlOperands()]);
+        continue;
+      }
+      if (user->getNumResults() != 1 ||
+          !isa<arith::CmpIOp, arith::AndIOp, arith::SelectOp, arith::CmpFOp,
+               triton::ReduceOp, triton::SplatOp, triton::AddPtrOp,
+               triton::LoadOp, triton::ExternElementwiseOp, arith::ExtFOp,
+               arith::TruncFOp, arith::MulFOp, arith::AddFOp>(user))
+        continue;
+      if (auto sel = dyn_cast<arith::SelectOp>(user))
+        if (sel.getCondition() == v &&
+            isa<FloatType>(getElementTypeOrSelf(sel.getType()))) {
+          scores.push_back(sel.getTrueValue());
+          scores.push_back(sel.getFalseValue());
+        }
+      mark(user);
+      work.push_back(user->getResult(0));
+    }
+  }
+  // Scores can also be computed before their membership mask is applied.
+  seen.clear();
+  while (!scores.empty()) {
+    Value v = scores.pop_back_val();
+    Operation *def = v.getDefiningOp();
+    if (!def || !seen.insert(v).second ||
+        !isa<arith::ExtFOp, arith::TruncFOp, arith::MulFOp, arith::AddFOp,
+             triton::ExternElementwiseOp>(def))
+      continue;
+    mark(def);
+    llvm::append_range(scores, def->getOperands());
+  }
+}
+
+// sum_j((id[i] == j) & enabled[j]) is a single bit lookup when j is
+// arange(0, N). Avoid the [rows, 64] shared partials of a cross-core sum.
+static void foldMembershipReduce(triton::ReduceOp op) {
+  if (op.getAxis() != 1 || op.getSrcs().size() != 1)
+    return;
+  auto src = op.getSrcs().front();
+  auto ty = cast<RankedTensorType>(src.getType());
+  if (ty.getRank() != 2 || !ty.getElementType().isInteger(32) ||
+      ty.getDimSize(0) < triton::xpu::kCoresPerCluster ||
+      ty.getDimSize(1) < 2 || ty.getDimSize(1) > 32)
+    return;
+  auto &body = op.getCombineOp().front();
+  auto add = dyn_cast<arith::AddIOp>(body.front());
+  if (!add || add.getLhs() != body.getArgument(0) ||
+      add.getRhs() != body.getArgument(1) ||
+      add->getNextNode() != body.getTerminator() ||
+      body.getTerminator()->getOperand(0) != add.getResult() ||
+      add.getOverflowFlags() != arith::IntegerOverflowFlags::none)
+    return;
+  auto ext = src.getDefiningOp<arith::ExtUIOp>();
+  if (!ext || !getElementTypeOrSelf(ext.getIn().getType()).isInteger(1))
+    return;
+  auto both = ext.getIn().getDefiningOp<arith::AndIOp>();
+  if (!both)
+    return;
+  auto eq = both.getLhs().getDefiningOp<arith::CmpIOp>();
+  Value enabled = getBroadcastVector(both.getRhs(), 0);
+  if (!eq || eq.getPredicate() != arith::CmpIPredicate::eq || !enabled)
+    return;
+  Value ids = getBroadcastVector(eq.getLhs(), 1);
+  Value cols = getBroadcastVector(eq.getRhs(), 0);
+  if (!ids || !cols || ids.getType() != op.getResult()[0].getType())
+    return;
+  auto range = cols.getDefiningOp<triton::MakeRangeOp>();
+  if (!range || range.getStart() != 0 || range.getEnd() != ty.getDimSize(1) ||
+      cast<RankedTensorType>(enabled.getType()).getDimSize(0) != range.getEnd())
+    return;
+
+  OpBuilder b(op);
+  Location loc = op.getLoc();
+  Value flags = b.create<arith::ExtUIOp>(loc, cols.getType(), enabled);
+  Value bits = b.create<arith::ShLIOp>(loc, flags, cols);
+  bits.getDefiningOp()->setAttr("triton_xpu.membership_bits", b.getUnitAttr());
+  Value word = buildReduceAlongAxis(b, loc, bits, 0, op.getCombineOp());
+  auto rowTy = cast<RankedTensorType>(ids.getType());
+  auto splat = [&](int n) -> Value {
+    return b.create<arith::ConstantOp>(
+        loc, DenseElementsAttr::get(rowTy, b.getI32IntegerAttr(n)));
+  };
+  // Mask the shift itself: an out-of-range shift would be poison, even
+  // when the original equality could never match.
+  Value valid = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ult, ids,
+                                        splat(range.getEnd()));
+  Value shift = b.create<arith::AndIOp>(loc, ids, splat(31));
+  Value bit = b.create<arith::ShLIOp>(loc, splat(1), shift);
+  Value mask = b.create<triton::SplatOp>(loc, rowTy, word);
+  Value hit = b.create<arith::AndIOp>(loc, mask, bit);
+  Value found =
+      b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne, hit, splat(0));
+  Value selected = b.create<arith::AndIOp>(loc, valid, found);
+  Value result = b.create<arith::ExtUIOp>(loc, rowTy, selected);
+  markMembershipScores(op.getResult()[0], b.getUnitAttr());
+  op.getResult()[0].replaceAllUsesWith(result);
+  op.erase();
+}
+
 /// Replace a scalar reduce over a flattened tile with one reduce per axis.
 ///
 /// How: reduce the trailing axis first and work forward, so each step drops
@@ -1054,6 +1184,8 @@ public:
     // and the flatten has no in-core layout on this target. Fuse it into the
     // reduce before the conversion sees it.
     fuseFlattenReducesInModule(mod);
+    if (!tle && xpu_arch.getValue() == 3)
+      mod.walk([](triton::ReduceOp op) { foldMembershipReduce(op); });
 
     if (failed(applyPartialConversion(mod, target, std::move(patterns))))
       return signalPassFailure();

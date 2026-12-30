@@ -47,9 +47,11 @@ struct ScalarValueState {
 
   ScalarValueState() = default;
   ScalarValueState(Kind k, int64_t s = 0, uint64_t ba = 1, int64_t rl = 0,
-                   int64_t bs = 0, bool bsKnown = false, bool fromLoad = false)
+                   int64_t bs = 0, bool bsKnown = false, bool fromLoad = false,
+                   int64_t cst = 0, bool rlTrusted = true)
       : kind(k), stride(s), baseAlign(ba), rowLen(rl), blockStride(bs),
-        blockStrideKnown(bsKnown), blockFromLoad(fromLoad) {}
+        blockStrideKnown(bsKnown), blockFromLoad(fromLoad), constancy(cst),
+        rowLenTrusted(rlTrusted) {}
 
   static ScalarValueState scalar(uint64_t ba = 1) {
     return {Kind::Scalar, 0, ba, 0, 0, false, false};
@@ -59,8 +61,10 @@ struct ScalarValueState {
   }
   static ScalarValueState blockScalar(int64_t rowLen, uint64_t ba = 1,
                                       int64_t bs = 0, bool bsKnown = false,
-                                      bool fromLoad = false) {
-    return {Kind::BlockScalar, 0, ba, rowLen, bs, bsKnown, fromLoad};
+                                      bool fromLoad = false, int64_t cst = 0,
+                                      bool rlTrusted = true) {
+    return {Kind::BlockScalar, 0,        ba,  rowLen,   bs,
+            bsKnown,           fromLoad, cst, rlTrusted};
   }
   static ScalarValueState blockContig(int64_t rowLen, uint64_t ba = 1,
                                       int64_t bs = 0, bool bsKnown = false,
@@ -96,11 +100,37 @@ struct ScalarValueState {
     if ((kind == Kind::BlockScalar || kind == Kind::BlockContig) &&
         blockFromLoad != rhs.blockFromLoad)
       return false;
+    if (kind == Kind::BlockScalar &&
+        (constancy != rhs.constancy || rowLenTrusted != rhs.rowLenTrusted))
+      return false;
     if ((kind == Kind::Scalar || kind == Kind::VectorContig ||
          kind == Kind::BlockScalar || kind == Kind::BlockContig) &&
         baseAlign != rhs.baseAlign)
       return false;
     return true;
+  }
+
+  /// The constancy of a value that is as constant as `a` and as constant as
+  /// `b`: the gcd of what each of them guarantees on its lanes. A BlockScalar
+  /// whose constancy is not recorded guarantees rowLen lanes when its rowLen
+  /// is trusted, and nothing otherwise. The result is 0, "not recorded", when
+  /// neither operand records one, or when one of them guarantees nothing.
+  static int64_t mergeConstancy(const ScalarValueState &a,
+                                const ScalarValueState &b) {
+    auto guaranteesNothing = [](const ScalarValueState &x) {
+      return x.kind == Kind::BlockScalar && !x.constancy && !x.rowLenTrusted;
+    };
+    if (guaranteesNothing(a) || guaranteesNothing(b))
+      return int64_t(0);
+    if (!a.constancy && !b.constancy)
+      return int64_t(0);
+    auto guaranteed = [&](const ScalarValueState &x) {
+      if (x.kind != Kind::BlockScalar)
+        return int64_t(0);
+      return x.constancy ? x.constancy : x.rowLen;
+    };
+    int64_t ga = guaranteed(a), gb = guaranteed(b);
+    return ga && gb ? std::gcd(ga, gb) : int64_t(0);
   }
 
   /// Merge two alignment values. `0` is treated as "infinite alignment"
@@ -140,9 +170,10 @@ struct ScalarValueState {
         return other();
       bool bsk = a.blockStrideKnown && b.blockStrideKnown &&
                  a.blockStride == b.blockStride;
-      return blockScalar(a.rowLen, mergeAlign(a.baseAlign, b.baseAlign),
-                         bsk ? a.blockStride : 0, bsk,
-                         a.blockFromLoad && b.blockFromLoad);
+      return blockScalar(
+          a.rowLen, mergeAlign(a.baseAlign, b.baseAlign),
+          bsk ? a.blockStride : 0, bsk, a.blockFromLoad && b.blockFromLoad,
+          mergeConstancy(a, b), a.rowLenTrusted && b.rowLenTrusted);
     }
     if (a.kind == Kind::BlockContig && b.kind == Kind::BlockContig) {
       if (a.rowLen != b.rowLen)
@@ -170,8 +201,12 @@ struct ScalarValueState {
          << ")";
       break;
     case Kind::BlockScalar:
-      os << "BlockScalar(rowLen=" << rowLen << ", baseAlign=" << baseAlign
-         << ")";
+      os << "BlockScalar(rowLen=" << rowLen << ", baseAlign=" << baseAlign;
+      if (constancy)
+        os << ", constancy=" << constancy;
+      else if (!rowLenTrusted)
+        os << ", rowLen untrusted";
+      os << ")";
       break;
     case Kind::BlockContig:
       os << "BlockContig(rowLen=" << rowLen << ", baseAlign=" << baseAlign
@@ -203,6 +238,32 @@ struct ScalarValueState {
   // compile-time constant != R and must NOT be treated as row-by-row
   // contiguous DMA — those are left to OffsetAnalysis.
   bool blockFromLoad = false;
+  // BlockScalar only. Two facts about how many lanes share one value:
+  //
+  //  - constancy: the value is the same on every group of `constancy`
+  //    consecutive lanes, the groups counted from lane 0 of the tensor. 0 when
+  //    it is not recorded. The name and the fact are those of `constancy` in
+  //    Triton's AxisInfo.
+  //  - rowLenTrusted: rowLen is the number of lanes that share a value, each
+  //    group of rowLen lanes counted from lane 0 of the tensor.
+  //
+  // Both are needed for the quotient of a contiguous index by a constant,
+  // `x // c`. Its rowLen is c, the distance between two changes of the
+  // quotient in the index, which is what the address analysis of a gather
+  // uses. A core that starts between two multiples of c sees the quotient
+  // change at any of its lanes, so rowLen does not say how many lanes share a
+  // value unless the base of the index is a multiple of c. When it is not,
+  // divsiByConst records constancy = gcd(c, alignment of the index), which is
+  // 1 when the quotient varies from lane to lane, and marks the rowLen as not
+  // trusted.
+  //
+  // A state with neither fact (constancy 0 and rowLen not trusted) says less
+  // than "rowLen lanes share a value": nothing may be marked from its rowLen.
+  // Such a state arises when a quotient with a constancy is broadcast along
+  // the outer dimension and its groups do not fit a row, see
+  // ScalarAnalysis.cpp.
+  int64_t constancy = 0;
+  bool rowLenTrusted = true;
 };
 
 /// Forward sparse dataflow analysis that propagates `ScalarValueState`
