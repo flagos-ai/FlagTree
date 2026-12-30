@@ -26,6 +26,22 @@ def TritonGPUGlobalScratchAllocationPass : Pass<"tritongpu-global-scratch-memory
   ];
 }
 
+def HCUPlanWaveCache : Pass<"hcu-plan-wave-cache", "mlir::ModuleOp"> {
+  let summary = "Plan full-width gfx938 raw buffer cache swizzling";
+}
+
+def HCUPlanWaveStreaming : Pass<"hcu-plan-wave-streaming", "mlir::ModuleOp"> {
+  let summary = "Select streaming traffic for verified LDS rings";
+}
+
+def HCUPlanWaveCompute : Pass<"hcu-plan-wave-compute", "mlir::ModuleOp"> {
+  let summary = "Schedule register-resident dot operands and priority";
+}
+
+def HCUPreserveWSBarriers : Pass<"hcu-preserve-ws-barriers", "mlir::ModuleOp"> {
+  let summary = "Preserve gfx938 CTA rendezvous before the inliner canonicalizes adjacent barriers";
+}
+
 def TritonGPUAllocateWarpGroups : Pass<"tritongpu-allocate-warp-groups", "mlir::ModuleOp"> {
   let summary = "Allocate warp groups";
 

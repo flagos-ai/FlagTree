@@ -1,5 +1,8 @@
 #include "TritonHCUGPUToLLVM/Passes.h"
 #include "Utility.h"
+#include "llvm/Analysis/ValueTracking.h"
+#include "llvm/IR/Instructions.h"
+#include "llvm/IR/Module.h"
 #include "mlir/Dialect/AMDGPU/IR/AMDGPUDialect.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/LLVMIR/ROCDLDialect.h"
@@ -196,3 +199,158 @@ createTritonHCUGPUInsertInstructionSchedHintsPass(StringRef variant) {
   return std::make_unique<TritonHCUGPUInsertInstructionSchedHints>(variant);
 }
 } // namespace mlir::triton
+
+namespace {
+llvm::StringRef wsCallee(llvm::Instruction *inst) {
+  auto *call = llvm::dyn_cast_or_null<llvm::CallInst>(inst);
+  return call && call->getCalledFunction()
+             ? call->getCalledFunction()->getName()
+             : llvm::StringRef();
+}
+
+bool wsImmediate(llvm::Instruction *inst, llvm::StringRef name, unsigned n) {
+  if (wsCallee(inst) != name)
+    return false;
+  auto *arg = llvm::dyn_cast<llvm::ConstantInt>(
+      llvm::cast<llvm::CallInst>(inst)->getArgOperand(0));
+  return arg && arg->equalsInt(n);
+}
+
+bool isWideLDSRead(llvm::Instruction *inst) {
+  auto *load = llvm::dyn_cast<llvm::LoadInst>(inst);
+  return load && load->isSimple() && load->getPointerAddressSpace() == 3 &&
+         load->getAlign().value() >= 16 &&
+         llvm::isa<llvm::FixedVectorType>(load->getType()) &&
+         load->getType()->getPrimitiveSizeInBits() == 128;
+}
+
+// Loads on the release side must feed packed register operands of a
+// later dot in this block, not a store, a loop-carried value or an escape.
+bool feedsMMACAfter(llvm::Instruction *load, llvm::Instruction &bar) {
+  return !load->use_empty() &&
+         llvm::all_of(load->users(), [&](llvm::User *user) {
+           auto *slice = llvm::dyn_cast<llvm::ShuffleVectorInst>(user);
+           return slice && slice->getOperand(0) == load &&
+                  !slice->use_empty() &&
+                  llvm::all_of(slice->users(), [&](llvm::User *use) {
+                    auto *call = llvm::dyn_cast<llvm::CallInst>(use);
+                    return call && call->getParent() == bar.getParent() &&
+                           bar.comesBefore(call) &&
+                           wsCallee(call).starts_with("llvm.hcu.mmac.");
+                  });
+         });
+}
+
+// Look back from an ordinary CTA handoff, after LLVM has exposed vector
+// loads and actual MMAC uses. Never cross the handoff, its wait, or a
+// memory operation. Only move an in-order prefix of the final LDS reads
+// over register-only MMACs and their priority reset.
+void overlapReleaseReads(llvm::Instruction &bar) {
+  auto *fence = bar.getPrevNode();
+  if (!wsImmediate(fence, "llvm.amdgcn.sched.barrier", 0))
+    return;
+  auto *wait = fence->getPrevNode();
+  // gfx9: drain LGKM, leave VM and EXP counters alone.
+  if (!wsImmediate(wait, "llvm.amdgcn.s.waitcnt", 0xc07f))
+    return;
+
+  llvm::SmallVector<llvm::Instruction *> loads;
+  llvm::Instruction *reset = wait->getPrevNode();
+  while (reset) {
+    if (isWideLDSRead(reset) && feedsMMACAfter(reset, bar))
+      loads.push_back(reset);
+    else if (!llvm::isa<llvm::GetElementPtrInst, llvm::BinaryOperator>(reset))
+      break;
+    reset = reset->getPrevNode();
+  }
+  if (loads.size() < 2 || !wsImmediate(reset, "llvm.amdgcn.s.setprio", 0))
+    return;
+  std::reverse(loads.begin(), loads.end());
+
+  // Count each 128-bit source only once, even when both packed halves
+  // occur repeatedly in the dot. Exclude sources also needed by later dots.
+  llvm::SmallVector<llvm::Instruction *> burst;
+  llvm::DenseMap<llvm::Instruction *, unsigned> last;
+  for (auto *op = reset->getPrevNode();
+       wsCallee(op).starts_with("llvm.hcu.mmac."); op = op->getPrevNode()) {
+    auto *mmac = llvm::cast<llvm::CallInst>(op);
+    for (unsigned i : {0u, 1u}) {
+      auto *slice =
+          llvm::dyn_cast<llvm::ShuffleVectorInst>(mmac->getArgOperand(i));
+      if (!slice)
+        continue;
+      auto *src = llvm::dyn_cast<llvm::LoadInst>(slice->getOperand(0));
+      if (src && isWideLDSRead(src))
+        last.try_emplace(src, burst.size());
+    }
+    burst.push_back(op);
+  }
+  // The priority raise after the first MMAC terminates the backward walk.
+  if (burst.empty() ||
+      !wsImmediate(burst.back()->getPrevNode(), "llvm.amdgcn.s.setprio", 1))
+    return;
+  auto *head = burst.back()->getPrevNode()->getPrevNode();
+  if (!wsCallee(head).starts_with("llvm.hcu.mmac."))
+    return;
+  llvm::SmallVector<unsigned> dead;
+  for (auto &entry : last) {
+    auto *src = entry.first;
+    if (src->getParent() != bar.getParent())
+      continue;
+    if (llvm::all_of(src->users(), [&](llvm::User *u) {
+          auto *slice = llvm::dyn_cast<llvm::ShuffleVectorInst>(u);
+          return slice && slice->getOperand(0) == src &&
+                 llvm::all_of(slice->users(), [&](llvm::User *user) {
+                   auto *use = llvm::dyn_cast<llvm::CallInst>(user);
+                   return use && use->getParent() == bar.getParent() &&
+                          !use->comesBefore(head) && use->comesBefore(reset) &&
+                          wsCallee(use).starts_with("llvm.hcu.mmac.");
+                 });
+        }))
+      dead.push_back(entry.second);
+  }
+  // Reuse at most half a burst of freed register storage. Reserve the
+  // rest for the back end's scheduling and address temporaries.
+  unsigned count = std::min(loads.size(), dead.size()) / 2;
+  if (!count)
+    return;
+  llvm::sort(dead, std::greater<unsigned>());
+  unsigned remaining = dead[count - 1];
+  if (remaining < count)
+    return;
+  // Reverse indices count the MMACs still to execute after the cut.
+  auto *insert = burst[remaining - 1];
+  auto *first = reset->getNextNode();
+  auto *end = loads[count - 1]->getNextNode();
+  // All address operands must dominate the new issue point or be part
+  // of the prefix itself. Reject division and other trapping arithmetic.
+  for (auto *op = first; op != end; op = op->getNextNode()) {
+    if (llvm::isa<llvm::BinaryOperator>(op) &&
+        !llvm::isSafeToSpeculativelyExecute(op))
+      return;
+    for (auto &arg : op->operands()) {
+      auto *def = llvm::dyn_cast<llvm::Instruction>(arg.get());
+      if (def && def->getParent() == bar.getParent() &&
+          !def->comesBefore(insert) && def->comesBefore(first))
+        return;
+    }
+  }
+  // Scheduler fences only: no new hardware wait or workgroup barrier.
+  fence->clone()->insertBefore(insert->getIterator());
+  while (first != end) {
+    auto *next = first->getNextNode();
+    first->moveBefore(insert->getIterator());
+    first = next;
+  }
+  fence->clone()->insertBefore(insert->getIterator());
+}
+} // namespace
+
+void mlir::triton::HCU::scheduleWSHandoffs(llvm::Module &module) {
+  for (auto &fn : module)
+    for (auto &block : fn)
+      for (auto &inst : block)
+        if (wsCallee(&inst) == "llvm.amdgcn.s.barrier" &&
+            wsImmediate(inst.getNextNode(), "llvm.amdgcn.sched.barrier", 0))
+          overlapReleaseReads(inst);
+}

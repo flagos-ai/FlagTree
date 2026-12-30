@@ -1892,7 +1892,10 @@ def copy(
                 _semantic.builder.create_tile_copy(src.handle, dst.handle, False, is_async,
                                                    mask=mask.handle if mask is not None else None)
                 return
-            if backend not in ("cuda", "corex"):
+            if FLAGTREE_BACKEND == "hcu":
+                if mask is not None or other is not None or eviction_policy:
+                    raise ValueError("HCU CommonIR async copy requires an unmasked tile and default eviction policy")
+            elif backend not in ("cuda", "corex"):
                 raise ValueError("GPU CommonIR copy does not support explicit async transport")
         # Iluvatar's masked tile.copy supports only synchronous transfers.
         supports_masked_copy = (backend == "cuda" or mthreads_enabled or FLAGTREE_BACKEND in ("enflame", "hcu", "metax")

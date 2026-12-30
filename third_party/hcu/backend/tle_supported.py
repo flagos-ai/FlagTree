@@ -11,6 +11,11 @@ TLE_SUPPORTED_PRIMITIVES = [
 
     ## TLE-Struct GPU
     "gpu.alloc",
+    "gpu.warp_specialize",
+    "gpu.buffered_tensor.slot",
+    "gpu.buffered_tensor.subslice",
+    "gpu.async_commit_group",
+    "gpu.async_wait_group",
     "gpu.copy",
     "gpu.to_tensor",
     "gpu.store_tensor",

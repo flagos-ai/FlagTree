@@ -119,9 +119,8 @@ private:
 // And rewrites it to
 // tt.load in the dot operand's own linear layout, whose conversion folds away.
 //
-// Only operand 0 qualifies: its K dimension is the one a lane reads in
-// kWidth-sized contiguous runs. Opt-in, because a wider K extent (a rope tail
-// block) makes the operand's layout unreadable and the fold a net loss.
+// Normally only operand 0 qualifies. Explicit WS also permits a private
+// FP8 operand 1 when axis analysis proves a contiguous K dimension.
 class FoldLoadIntoDotOperand : public OpRewritePattern<ttg::ConvertLayoutOp> {
 public:
   FoldLoadIntoDotOperand(MLIRContext *context,
@@ -135,7 +134,27 @@ public:
       return failure();
     auto dstEnc =
         dyn_cast_or_null<ttg::DotOperandEncodingAttr>(dstTy.getEncoding());
-    if (!dstEnc || dstEnc.getOpIdx() != 0)
+    if (!dstEnc)
+      return failure();
+    bool ws = cvt->getParentOfType<ModuleOp>()->hasAttr("ttg.hcu.explicit-ws");
+    auto trans = cvt.getSrc().getDefiningOp<tt::TransOp>();
+    if (ws && dstEnc.getOpIdx() == 1 && trans) {
+      // A row-major [N,K] panel can be read in the MMAC B layout by
+      // transposing the descriptor. Never stage the transpose through a
+      // second LDS allocation or move the load past the slot release.
+      if (trans.getOrder() != ArrayRef<int32_t>{1, 0})
+        return failure();
+      auto shared = trans.getSrc().getDefiningOp<ttg::LocalLoadOp>();
+      if (!shared || !shared->hasOneUse() || !trans->hasOneUse())
+        return failure();
+      rewriter.setInsertionPoint(shared);
+      auto view = ttg::MemDescTransOp::create(
+          rewriter, trans.getLoc(), shared.getSrc(), trans.getOrder());
+      rewriter.replaceOpWithNewOp<ttg::LocalLoadOp>(cvt, dstTy, view,
+                                                    shared.getToken());
+      return success();
+    }
+    if (dstEnc.getOpIdx() != 0 && !ws)
       return failure();
 
     auto load = cvt.getSrc().getDefiningOp<tt::LoadOp>();
@@ -144,15 +163,18 @@ public:
     auto srcTy = dyn_cast<RankedTensorType>(load.getType());
     if (!srcTy || !isa<ttg::BlockedEncodingAttr>(srcTy.getEncoding()))
       return failure();
-    // 16-bit is the only width whose dot operand keeps a contiguous lane read.
-    if (srcTy.getElementTypeBitWidth() != 16)
+    // Both [M,K] A and [K,N] B may be the private operand. B can be
+    // loaded directly from row-major weights [N,K] with K on axis 0.
+    auto mma = dyn_cast<ttg::AMDMfmaEncodingAttr>(dstEnc.getParent());
+    bool privateFP8 =
+        ws && isa<Float8E4M3FNType, Float8E5M2Type>(srcTy.getElementType()) &&
+        mma && mma.isHCUMmac() && srcTy.getRank() == 2;
+    if (!privateFP8 &&
+        (dstEnc.getOpIdx() != 0 || srcTy.getElementTypeBitWidth() != 16))
       return failure();
-    // The source layout's order says nothing about the addresses the load
-    // actually computes: a stride or a gather keeps order [1, 0] and still
-    // leaves K non-contiguous. Ask the axis analysis instead, and require a
-    // run long enough for a lane to keep its kWidth-wide read.
     auto *ptrInfo = axisInfo.getAxisInfo(load.getPtr());
-    if (!ptrInfo || ptrInfo->getContiguity(srcTy.getRank() - 1) <
+    unsigned kAxis = srcTy.getRank() - 1 - dstEnc.getOpIdx();
+    if (!ptrInfo || ptrInfo->getContiguity(kAxis) <
                         static_cast<int64_t>(dstEnc.getKWidth()))
       return failure();
     // Otherwise the blocked form is still needed somewhere and nothing is

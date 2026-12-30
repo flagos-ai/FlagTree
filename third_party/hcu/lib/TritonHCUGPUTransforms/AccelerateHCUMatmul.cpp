@@ -216,12 +216,35 @@ warpsPerTile(Operation *dotOp, ArrayRef<int64_t> shape, int numWarps,
   if (rank == 3)
     return {static_cast<unsigned>(numWarps), 1, 1};
 
-  // ZTODO: Need check to remove ?
-  // Case for HCUs
-  // FIXME: This is primarily an optimization for HCUs(gfx926/928/936), as more
-  // mmac
-  //        layouts are supported on new-generation HCUs, here we need to return
-  //        the appropriate warps based on different layouts currently in use.
+  // Follow the shared operand through the view and layout operations
+  // emitted by TLE. B shared -> split M first, A shared -> split N first.
+  // Spill the remaining wave factors onto the other axis for small tiles.
+  if (dotOp->getParentOfType<ttg::WarpSpecializeOp>() &&
+      dotOp->getParentOfType<ModuleOp>()->hasAttr("ttg.hcu.explicit-ws")) {
+    auto fromLDS = [](Value v) {
+      while (Operation *def = v.getDefiningOp()) {
+        if (isa<ttg::LocalLoadOp>(def))
+          return true;
+        if (!isa<ttg::ConvertLayoutOp, tt::TransOp>(def))
+          break;
+        v = def->getOperand(0);
+      }
+      return false;
+    };
+    bool sharedA = fromLDS(dotOp->getOperand(0));
+    bool sharedB = fromLDS(dotOp->getOperand(1));
+    if (sharedA != sharedB) {
+      unsigned axis = sharedA ? 1 : 0;
+      int64_t extent = sharedA ? shapePerWarp.second : shapePerWarp.first;
+      SmallVector<unsigned, 3> grid = {1, 1};
+      while (grid[axis] * 2 <= static_cast<unsigned>(numWarps) &&
+             grid[axis] * 2 * extent <= shape[axis])
+        grid[axis] *= 2;
+      grid[1 - axis] = numWarps / grid[axis];
+      return grid;
+    }
+  }
+
   if (hasReduceInChainDots(dotOp))
     return {static_cast<unsigned>(numWarps), 1};
 

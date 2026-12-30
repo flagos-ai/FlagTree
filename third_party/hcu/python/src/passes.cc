@@ -81,6 +81,10 @@ void init_triton_passes_ttgpuir(py::module &&m) {
                      createTritonGPURemoveLayoutConversions);
   ADD_PASS_WRAPPER_0("add_reduce_data_duplication",
                      createTritonGPUReduceDataDuplication);
+  ADD_PASS_WRAPPER_0("add_preserve_ws_barriers", createHCUPreserveWSBarriers);
+  ADD_PASS_WRAPPER_0("add_plan_wave_cache", createHCUPlanWaveCache);
+  ADD_PASS_WRAPPER_0("add_plan_wave_streaming", createHCUPlanWaveStreaming);
+  ADD_PASS_WRAPPER_0("add_plan_wave_compute", createHCUPlanWaveCompute);
   ADD_PASS_WRAPPER_0("add_allocate_warp_groups",
                      createTritonGPUAllocateWarpGroups);
   ADD_PASS_WRAPPER_0("add_allocate_shared_memory", createAllocateSharedMemory);

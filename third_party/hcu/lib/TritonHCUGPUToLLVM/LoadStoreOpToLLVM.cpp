@@ -541,12 +541,15 @@ struct DirectToLdsLoadConversionBase : public LoadStoreConversionBase {
       // computation can be safely hoisted to the function entry block.
       auto insertPt = rewriter.saveInsertionPoint();
       Operation *parentOp = insertPt.getBlock()->getParentOp();
-      while (!isa<LLVM::LLVMFuncOp>(parentOp)) {
+      // Hoist only as far as the current partition. The physical ID
+      // must be rebased by its start wave (which need not be aligned).
+      Region *region = insertPt.getBlock()->getParent();
+      while (!isa<LLVM::LLVMFuncOp, triton::gpu::WarpSpecializePartitionsOp,
+                  triton::gpu::WarpSpecializeOp>(parentOp)) {
+        region = parentOp->getParentRegion();
         parentOp = parentOp->getParentOp();
       }
-
-      auto funcOp = cast<LLVM::LLVMFuncOp>(parentOp);
-      rewriter.setInsertionPointToStart(&funcOp.getBody().front());
+      rewriter.setInsertionPointToStart(&region->front());
 
       std::tie(laneId, warpId) = getLaneAndWarpId(rewriter, loc);
       auto call = LLVM::createLLVMIntrinsicCallOp(
@@ -712,6 +715,16 @@ struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
   }
 };
 
+// Only change unmasked, full-width raw vector transfers inside gfx938
+// partitions. Do not reinterpret bounds on masks, atomics, or stores.
+static bool swizzleWaveLoad(Operation *op, const HCU::TargetInfo &target,
+                            RankedTensorType offsets, unsigned vec,
+                            unsigned bits, unsigned elements) {
+  return target.getArch() == "gfx938" && offsets.getRank() == 2 &&
+         vec * bits == 128 && elements >= 2 * vec &&
+         op->hasAttr("hcug.wave_cache");
+}
+
 struct BufferLoadOpConversion
     : public ConvertOpToLLVMPattern<triton::hcugpu::BufferLoadOp>,
       public LoadStoreConversionBase {
@@ -741,7 +754,6 @@ struct BufferLoadOpConversion
     Value llOffset = adaptor.getOffsets();
     Value llMask = adaptor.getMask();
     Value llOther = adaptor.getOther();
-    Value llStride = adaptor.getStride();
 
     // Determine the vectorization size
     Type valueTy = op.getType();
@@ -764,13 +776,13 @@ struct BufferLoadOpConversion
     if (llOther)
       otherElems = unpackLLElements(loc, llOther, rewriter);
 
-    // FIXME: Explicitly disable cache swizzling(introduced by oai commit
-    // 7fffa0df) for
-    //        buffer ops on HCUs as more hcu-specific details (stride field
-    //        particularly) should be considered.
-    // Create the resource descriptor and then emit the buffer_load intrinsic(s)
-    // Value rsrcDesc = bufferEmitter.createResourceDescriptor(llPtr, llStride);
-    Value rsrcDesc = bufferEmitter.createResourceDescriptor(llPtr);
+    Value cacheStride;
+    if (!mask && !other && cacheMod == CacheModifier::NONE &&
+        swizzleWaveLoad(op, targetInfo,
+                        cast<RankedTensorType>(offset.getType()), vec,
+                        valueElemTy.getIntOrFloatBitWidth(), numElems))
+      cacheStride = b.i32_val(64 * 16);
+    Value rsrcDesc = bufferEmitter.createResourceDescriptor(llPtr, cacheStride);
     SmallVector<Value> loadedVals;
     Type vecTy = LLVM::getVectorType(valueElemTy, vec);
     for (size_t vecStart = 0; vecStart < numElems; vecStart += vec) {
@@ -827,7 +839,6 @@ struct BufferLoadToLocalOpConversion
     Value llDst = adaptor.getDest();
     Value llMask = adaptor.getMask();
     Value llOther = adaptor.getOther();
-    Value llStride = adaptor.getStride();
 
     RankedTensorType ptrType =
         cast<RankedTensorType>(getPointerTypeWithShape(ptr, offset));
@@ -894,22 +905,43 @@ struct BufferLoadToLocalOpConversion
         zipLoadValues(rewriter, loc, vec, offsetElems, offsetTy, maskElems,
                       otherElems, otherTy, swizzledLaneOffsets);
 
-    // FIXME: Explicitly disable cache swizzling(introduced by oai commit
-    // 83229ced0479) for
-    //        buffer atomic ops on HCUs as more hcu-specific details (stride
-    //        field particularly) should be considered.
-    // Create the resource descriptor and then emit the buffer_loads to lds
-    // based on the collected shared addresses and vector size
-    // Value rsrcDesc = bufferEmitter.createResourceDescriptor(llPtr, llStride);
-    Value rsrcDesc = bufferEmitter.createResourceDescriptor(llPtr);
+    Value cacheStride;
+    if (!mask && !llOther && op.getCache() == CacheModifier::NONE &&
+        swizzleWaveLoad(op, targetInfo,
+                        cast<RankedTensorType>(offset.getType()), vec,
+                        dstTy.getElementTypeBitWidth(), offsetElems.size()))
+      cacheStride = b.i32_val(64 * 16);
+    Value rsrcDesc = bufferEmitter.createResourceDescriptor(llPtr, cacheStride);
 
     Value threadPred = emitRedundantThreadPredicate(
         getFreeVariableMasks(ptrType), rewriter, loc, targetInfo);
 
     auto [laneId, warpId] = getLaneAndWarpId(rewriter, loc);
+    // If all of a row is contiguous in the source, the shared-memory
+    // column swizzle is also the source element displacement. Express
+    // it as arithmetic instead of a ds_bpermute for each vector.
+    bool foldSwizzle = false;
+    if (requiresSrcPtrSwizzling && !mask && !llOther &&
+        op->getParentOfType<ModuleOp>()->hasAttr("ttg.hcu.explicit-ws") &&
+        dstTy.getRank() == 2 && dstTy.getShape() == ptrType.getShape() &&
+        dstTy.getAllocShape().take_back(2) == dstTy.getShape() &&
+        maybeSwizzledEnc.getOrder()[0] == 1 &&
+        dstTy.getShape()[1] == maybeSwizzledEnc.getVec() *
+                                   maybeSwizzledEnc.getMaxPhase() &&
+        vec == maybeSwizzledEnc.getVec() && offsetTy == i32_ty) {
+      if (auto *info = axisAnalysisPass.getAxisInfo(offset))
+        foldSwizzle = info->getContiguity(1) >= dstTy.getShape()[1];
+    }
+    // Restrict SLC to long, full-width bursts (at least 128 bytes per
+    // lane). Use the same eight-vector threshold as the streaming store.
+    bool streamInput = targetInfo.getArch() == "gfx938" &&
+                       op->hasAttr("ttg.hcu.streaming-input") &&
+                       vec * dstTy.getElementTypeBitWidth() == 128 &&
+                       offsetElems.size() >= 8 * vec;
     auto emitBufferLoadLds =
         [this, &op, &b, &bufferEmitter, &rsrcDesc, laneId = laneId, threadPred,
-         offsetTy, otherTy, hasOther, requiresSrcPtrSwizzling](
+         offsetTy, otherTy, hasOther, requiresSrcPtrSwizzling, foldSwizzle,
+         streamInput](
             RewriterBase &rewriter, Location loc, ArrayRef<Value> loadVals,
             Value shmemAddr, int startIdx, VectorType vecTy,
             Value multicastMask) -> SmallVector<Value> {
@@ -921,7 +953,9 @@ struct BufferLoadToLocalOpConversion
       Value vecBytesVal = b.i32_val(vecBits / 8);
 
       Value maybeSwizzledMaskElem = maskElem;
-      if (requiresSrcPtrSwizzling)
+      if (foldSwizzle)
+        offsetElem = b.add(offsetElem, b.mul(swizzleLaneOffset, vecBytesVal));
+      else if (requiresSrcPtrSwizzling)
         applySwizzling(rewriter, loc, offsetElem, maybeSwizzledMaskElem, laneId,
                        swizzleLaneOffset);
 
@@ -935,7 +969,8 @@ struct BufferLoadToLocalOpConversion
 
       auto bufferLoadToLds = bufferEmitter.emitLoadToLds(
           vecTy, vecBytesVal, rsrcDesc, offsetElem, shmemAddr,
-          hasOther ? b.true_val() : maybeSwizzledMaskElem, op.getCache());
+          hasOther ? b.true_val() : maybeSwizzledMaskElem, op.getCache(),
+          streamInput && vecBits == 128);
       if (targetInfo.requiresAliasInfoForAsyncOps())
         HCU::addAsyncCopyAliasScope(bufferLoadToLds);
 
@@ -1744,6 +1779,11 @@ struct BufferStoreOpConversion
     SmallVector<Value> maskElems =
         getMaskElemsAndUpdateVeclen(rewriter, loc, llMask, mask, vec);
 
+    // Restrict streaming to long runs of full-width output stores.
+    bool streamOutput = targetInfo.getArch() == "gfx938" &&
+                        op->hasAttr("ttg.hcu.streaming-output") &&
+                        vec * valueElemTy.getIntOrFloatBitWidth() == 128 &&
+                        numElems / vec >= 8;
     // FIXME: Explicitly disable cache swizzling(introduced by oai commit
     // 7fffa0df) for
     //        buffer ops on HCUs as more hcu-specific details (stride field
@@ -1751,7 +1791,6 @@ struct BufferStoreOpConversion
     // Value rsrcDesc = bufferEmitter.createResourceDescriptor(llPtr, llStride);
     Value rsrcDesc = bufferEmitter.createResourceDescriptor(llPtr);
     MLIRContext *ctx = rewriter.getContext();
-    auto moduleOp = op->getParentOfType<ModuleOp>();
     auto freeVarMasks = getFreeVariableMasks(valueTy);
     Value threadPred =
         emitRedundantThreadPredicate(freeVarMasks, rewriter, loc, targetInfo);
@@ -1771,7 +1810,7 @@ struct BufferStoreOpConversion
           rewriter, this->getTypeConverter(), loc, cast<VectorType>(vecTy),
           valueElems, vecStart);
       bufferEmitter.emitStore(rsrcDesc, offsetElems[vecStart], storeVal, pred,
-                              cacheMod);
+                              cacheMod, streamOutput);
     } // end vec
 
     rewriter.eraseOp(op);

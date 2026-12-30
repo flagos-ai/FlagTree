@@ -186,6 +186,9 @@ private:
       return;
     }
     if (auto ws = dyn_cast<gpu::WarpSpecializeOp>(op)) {
+      // Static gfx938 dispatch forwards dominating captures directly in SSA.
+      if (op->getParentOfType<ModuleOp>()->hasAttr("ttg.hcu.explicit-ws"))
+        return;
       // `ttg.warp_specialize` needs memory to pass its explicit captures. Pack
       // the captures like a struct.
       auto [captureSize, captureAlign] = ws.getCaptureSizeAlign();
@@ -194,6 +197,8 @@ private:
       return;
     }
     if (auto func = dyn_cast<FunctionOpInterface>(op)) {
+      if (op->getParentOfType<ModuleOp>()->hasAttr("ttg.hcu.explicit-ws"))
+        return;
       unsigned numWarpIndices = 0;
       // Warp specialization communicates states over shared memory to each
       // warp. Add space for an i8 for each warpgroup warp.

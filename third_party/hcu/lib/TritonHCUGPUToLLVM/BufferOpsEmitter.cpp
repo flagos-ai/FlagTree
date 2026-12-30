@@ -33,8 +33,7 @@ namespace mlir::LLVM::HCU {
 BufferEmitter::BufferEmitter(RewriterBase &rw, Location loc, TargetInfo ti)
     : rewriter(rw), loc(loc), targetInfo(ti) {}
 
-Value BufferEmitter::createResourceDescriptor(Value basePtr,
-                                              Value blockStride) {
+Value BufferEmitter::createResourceDescriptor(Value basePtr, Value blockStride) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   // 1. Create the resource descriptor
   // bits 0-11: dst sel, ignored by these intrinsics
@@ -62,26 +61,10 @@ Value BufferEmitter::createResourceDescriptor(Value basePtr,
   }
 
   Value stride = b.int_val(16, 0);
-  if (llvm::is_contained({ISAFamily::CDNA3, ISAFamily::CDNA4},
-                         targetInfo.getISAFamily())) {
-#if 0
-    // Turn off cache-swizzling for the time being while we are figuring out
-    // how to safely use it.
-    if (blockStride) {
-      Value enableSwizzle = b.int_val(16, 16384);
-      Value mask14b = b.int_val(16, 16383);
-      // Cache swizzle supports only upto 8k stride. Also simply swizzling the
-      // largest available stride (8k) doesn't help those unsupported large
-      // stride. Especially better to avoid using the stride which is 2^N when
-      // N>13, e.g. by add padding to the buffer.
-      Value stride16b =
-          LLVM::TruncOp::create(rewriter, loc, i16_ty, blockStride);
-      Value strideSat = LLVM::AndOp::create(rewriter, loc, stride16b, mask14b);
-      // stride[13:0] = swizzling stride
-      // stride[14] = swizzle enabling bit
-      stride = LLVM::OrOp::create(rewriter, loc, enableSwizzle, strideSat);
-    }
-#endif
+  // Only explicit WS vector loads supply a cache stride on gfx938.
+  if (blockStride && targetInfo.getArch() == "gfx938") {
+    auto bytes = LLVM::TruncOp::create(rewriter, loc, i16_ty, blockStride);
+    stride = b.or_(bytes, b.int_val(16, 1 << 14));
   }
 
   Value flagsConst = b.int_val(32, flags);
@@ -113,12 +96,16 @@ Value BufferEmitter::emitLoad(Type type, Value rsrcDesc, Value offset,
 ROCDL::RawPtrBufferLoadLdsOp
 BufferEmitter::emitLoadToLds(Type type, Value byteWidth, Value rsrcDesc,
                              Value offset, Value dst, Value pred,
-                             triton::CacheModifier cm) {
+                             triton::CacheModifier cm, bool streamInput) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   SmallVector<Value, 6> commonArgs;
   fillCommonArgs(type, rsrcDesc, offset, pred, cm, /*isBufferLoad=*/true,
                  commonArgs);
-  Type bufferType = getBufferOpType(type, false);
+  // gfx938 raw buffer load-to-LDS auxiliary operand. Keep GLC unchanged.
+  if (streamInput) {
+    constexpr int32_t slc = 1 << 1;
+    commonArgs[3] = b.or_(commonArgs[3], b.i32_val(slc));
+  }
   return ROCDL::RawPtrBufferLoadLdsOp::create(
       rewriter, loc, TypeRange{},
       ValueRange{
@@ -183,7 +170,8 @@ Value BufferEmitter::emitAtomicRMW(RMWOp rmwType, Type type, Value rsrcDesc,
 }
 
 void BufferEmitter::emitStore(Value rsrcDesc, Value offset, Value data,
-                              Value pred, triton::CacheModifier cm) {
+                              Value pred, triton::CacheModifier cm,
+                              bool streamOutput) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   VectorType vecTy = cast<VectorType>(data.getType());
   Type bufferType = getBufferOpType(vecTy, false);
@@ -192,6 +180,11 @@ void BufferEmitter::emitStore(Value rsrcDesc, Value offset, Value data,
   SmallVector<Value, 6> args{data};
   fillCommonArgs(vecTy, rsrcDesc, offset, pred, cm, /*isBufferLoad=*/false,
                  args);
+  if (streamOutput) {
+    // gfx938 raw buffer store auxiliary operand, GLC and SLC bits.
+    constexpr int32_t glc = 1 << 0, slc = 1 << 1;
+    args.back() = b.int_val(32, glc | slc);
+  }
   ROCDL::RawPtrBufferStoreOp::create(rewriter, loc, TypeRange{}, args,
                                      ArrayRef<NamedAttribute>());
 }

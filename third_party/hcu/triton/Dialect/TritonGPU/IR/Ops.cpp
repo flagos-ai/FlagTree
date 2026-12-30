@@ -1006,7 +1006,13 @@ LogicalResult WarpSpecializeOp::verify() {
   }
 
   std::optional<int> numWarps = maybeLookupNumWarps(*this);
-  if (numWarps && *numWarps % 4 != 0) {
+  // Static gfx938 dispatch uses individual wave64 groups, including
+  // 1- and 2-wave default partitions. Layouts still require powers of two.
+  auto mod = (*this)->getParentOfType<ModuleOp>();
+  if (numWarps && mod && mod->hasAttr("ttg.hcu.explicit-ws")) {
+    if (*numWarps <= 0 || !llvm::isPowerOf2_32(*numWarps))
+      return emitOpError("gfx938 default wave count must be a power of two");
+  } else if (numWarps && *numWarps % 4 != 0) {
     return mlir::emitError(getLoc()) << "warp-specialized kernels requires "
                                         "num_warps to be a multiple of 4";
   }

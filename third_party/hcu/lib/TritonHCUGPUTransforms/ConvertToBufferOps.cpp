@@ -204,6 +204,8 @@ bool isByteOffsetSmallerThan2GB(triton::AddPtrOp addPtrOp,
   return byteOfst <= szLimit2GB;
 }
 
+// Worker arguments are SSA aliases, not independent pointer origins. Reuse
+// the kernel argument's proven range without assuming all captures fit.
 bool isFuncArgWith32bitPtrRange(mlir::Value value) {
   if (value.getDefiningOp())
     return false;
@@ -212,6 +214,12 @@ bool isFuncArgWith32bitPtrRange(mlir::Value value) {
   auto blk = blockArg.getOwner();
   auto funcOp = dyn_cast_or_null<tt::FuncOp>(blk->getParentOp());
 
+  if (auto workers = dyn_cast_or_null<ttg::WarpSpecializePartitionsOp>(
+          blk->getParentOp())) {
+    if (blk == &blk->getParent()->front())
+      return isFuncArgWith32bitPtrRange(
+          workers.getParentOp().getExplicitCaptures()[blockArg.getArgNumber()]);
+  }
   if (funcOp && blk == &funcOp->getRegion(0).front()) {
     for (auto [idx, arg] : llvm::enumerate(funcOp.getArguments())) {
       if (arg != value)

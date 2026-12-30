@@ -4,6 +4,7 @@ add_triton_library(TritonGPUToLLVM
     AllocateSharedMemory.cpp
     AllocateSharedMemoryUtility.cpp
     AllocateWarpGroups.cpp
+    PlanWaveTraffic.cpp
     AssertOpToLLVM.cpp
     ControlFlowOpToLLVM.cpp
     ConvertLayoutOpToLLVM.cpp

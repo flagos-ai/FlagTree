@@ -59,6 +59,10 @@ void addLocalBarrierAfterAmdGpuAsyncWait(ModuleOp mod) {
 
   IRRewriter builder(mod.getContext());
   for (auto waitOp : waits) {
+    // Explicit WS separates transport completion from the CTA hand-off.
+    if (mod->hasAttr("ttg.hcu.explicit-ws") &&
+        waitOp->getParentOfType<gpu::WarpSpecializeOp>())
+      continue;
     if (isa<mlir::gpu::BarrierOp, gpu::LocalBarrierOp>(waitOp->getNextNode()))
       continue;
 
@@ -67,6 +71,9 @@ void addLocalBarrierAfterAmdGpuAsyncWait(ModuleOp mod) {
   }
   SmallVector<gpu::LocalLoadOp> explicitLoopLoads;
   mod.walk([&](gpu::LocalLoadOp load) {
+    if (mod->hasAttr("ttg.hcu.explicit-ws") &&
+        load->getParentOfType<gpu::WarpSpecializeOp>())
+      return;
     if (load->hasAttr("tle.explicit_async_loop_load"))
       explicitLoopLoads.push_back(load);
   });

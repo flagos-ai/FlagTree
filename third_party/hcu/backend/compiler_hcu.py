@@ -209,7 +209,10 @@ class HIPOptions:
         gfx_major = int(self.arch[3:-2])  # Drop "gfx" prefix and minor/patch number
         warp_size = 32 if gfx_major >= 10 else 64
         object.__setattr__(self, 'warp_size', warp_size)
-        assert self.num_warps > 0 and (self.num_warps & (self.num_warps - 1)) == 0, \
+        # gfx938 can dispatch an exact non-power-of-two default group.
+        # The conversion pass checks that the kernel uses replicated WS.
+        exact_ws = self.arch == "gfx938" and 0 < self.num_warps < 16
+        assert exact_ws or (self.num_warps > 0 and (self.num_warps & (self.num_warps - 1)) == 0), \
             "num_warps must be a power of 2"
 
         if (self.arch == 'gfx950') and (self.kpack != 1):
@@ -522,6 +525,8 @@ class HIPBackend(BaseBackend):
 
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
+        if options.arch == "gfx938":
+            passes.ttgpuir.add_preserve_ws_barriers(pm)
         passes.common.add_inliner(pm)
         if COMMON_IR_ENABLED:
             tle.passes.commonir.add_to_ttgir(pm, False)
@@ -559,6 +564,9 @@ class HIPBackend(BaseBackend):
         # distributed.passes.ttir.add_convert_to_ttgpuir_ext(pm, f"hip:{options.arch}", options.num_warps,
         #                                                    options.warp_size, options.num_ctas)
         pm.run(mod, 'make_ttgir_early')
+        explicit_ws = mod.get_int_attr("ttg.hcu.explicit-ws") is not None
+        if explicit_ws and (options.wasp_enabled or options.wdra_enabled):
+            raise ValueError("gfx938 explicit warp specialization cannot use gfx946 WASP/WDRA")
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
         emuTF32 = False
@@ -569,8 +577,9 @@ class HIPBackend(BaseBackend):
         passes.ttgpuir.add_optimize_thread_locality(pm)
         # begin flagtree tle
         tle.passes.add_select_encodings(pm)
-        tle.passes.add_insert_local_pointer_barriers(pm)
-        tle.passes.add_optimize_local_pointer_loads(pm)
+        if not explicit_ws:
+            tle.passes.add_insert_local_pointer_barriers(pm)
+        tle.passes.add_optimize_local_pointer_loads(pm, explicit_ws)
         tle.passes.add_optimize_local_pointer_stores(pm)
         # Explicit TLE requests are independent of automatic loop pipelining.
         # Validate vector/mask widths before constructing native LDS copies.
@@ -581,12 +590,12 @@ class HIPBackend(BaseBackend):
         hcu.passes.ttgpuir.add_accelerate_matmul(pm, options.arch, options.matrix_instr_nonkdim, options.kpack,
                                                  options.mmac_layout_force)
         passes.ttgpuir.add_remove_layout_conversions(pm)
-        if options.optimize_epilogue:
+        if explicit_ws or options.optimize_epilogue:
             hcu.passes.ttgpuir.add_optimize_epilogue(pm)
         if options.lds_dot_operands:
             passes.ttgpuir.add_optimize_dot_operands(pm, False)
             mod.set_attr("hcu.ds_read_m32x16", ir.builder(mod.context).get_unit_attr())
-        hcu.passes.ttgpuir.add_optimize_dot_operands(pm, options.arch, options.fold_load_to_dot_operand)
+        hcu.passes.ttgpuir.add_optimize_dot_operands(pm, options.arch, explicit_ws or options.fold_load_to_dot_operand)
 
         hcu.passes.ttgpuir.add_mls_encoding_insertion(pm)
         passes.ttgpuir.add_remove_layout_conversions(pm)
@@ -608,12 +617,14 @@ class HIPBackend(BaseBackend):
 
         async_copy_single_buffer = options.async_copy_use_single_buffer and (options.num_stages == 2
                                                                              and not global_prefetch)
-        hcu.passes.ttgpuir.add_mls_stream_pipeline(pm, options.num_stages, global_prefetch, async_copy_single_buffer)
+        if not explicit_ws:
+            hcu.passes.ttgpuir.add_mls_stream_pipeline(pm, options.num_stages, global_prefetch, async_copy_single_buffer)
 
         use_block_pingpong = is_pingpong_schedule_enabled(options.arch, use_async_copy)
-        hcu.passes.ttgpuir.add_schedule_loops(pm, options.num_stages)
+        if not explicit_ws:
+            hcu.passes.ttgpuir.add_schedule_loops(pm, options.num_stages)
 
-        if not options.wasp_enabled:
+        if not options.wasp_enabled and not explicit_ws:
             if hasattr(hcu.passes.ttgpuir, "add_stream_pipeline"):
                 hcu.passes.ttgpuir.add_stream_pipeline(pm, options.num_stages, global_prefetch, local_prefetch,
                                                        use_async_copy, use_block_pingpong)
@@ -633,8 +644,9 @@ class HIPBackend(BaseBackend):
         if is_in_thread_transpose_enabled(options.arch, options.in_thread_transpose):
             hcu.passes.ttgpuir.add_in_thread_transpose(pm)
             passes.ttgpuir.add_remove_layout_conversions(pm)
-        hcu.passes.ttgpuir.add_reorder_instructions(pm)
-        if use_block_pingpong and options.num_stages > 1:
+        if not explicit_ws:
+            hcu.passes.ttgpuir.add_reorder_instructions(pm)
+        if not explicit_ws and use_block_pingpong and options.num_stages > 1:
             hcu.passes.ttgpuir.add_block_pingpong(pm, options.num_stages)
 
         if options.wasp_enabled:
@@ -664,6 +676,13 @@ class HIPBackend(BaseBackend):
         passes.common.add_symbol_dce(pm)
         if 1:  #use_async_copy:
             hcu.passes.ttgpuir.add_update_async_wait_count(pm, options.arch)
+        if explicit_ws:
+            passes.ttgpuir.add_allocate_warp_groups(pm)
+            # Consume the checked protocol without changing group membership,
+            # slot ownership, or the sequence of CTA rendezvous.
+            passes.ttgpuir.add_plan_wave_cache(pm)
+            passes.ttgpuir.add_plan_wave_streaming(pm)
+            passes.ttgpuir.add_plan_wave_compute(pm)
         pm.run(mod, 'make_ttgir')
         diagnostics = mod.get_operation().get_str_attr("hcug.async_load_diagnostics")
         if diagnostics:
@@ -744,6 +763,11 @@ class HIPBackend(BaseBackend):
         passes.common.add_cse(pm)
         passes.common.add_symbol_dce(pm)
 
+        if src.get_int_attr("ttg.hcu.explicit-ws") is not None:
+            hcu.passes.ttgpuir.add_warp_specialize_to_llvm(pm, options.arch, 0, 0, False, 0, 0, 0)
+            passes.convert.add_arith_to_llvmir(pm)
+            passes.common.add_canonicalizer(pm)
+            passes.common.add_cse(pm)
         if options.wasp_enabled:
             hcu.passes.ttgpuir.add_warp_specialize_to_llvm(pm, options.arch, options.wasp_num_load_warps,
                                                            options.wasp_num_mma_warps, options.wdra_enabled,
@@ -792,6 +816,9 @@ class HIPBackend(BaseBackend):
         llvm.init_targets()
         context = llvm.context()
         llvm_mod = llvm.to_module(mod, context)
+        explicit_ws = options.arch == "gfx938" and src.get_int_attr("ttg.hcu.explicit-ws") is not None
+        if explicit_ws:
+            hcu.mark_ws_barriers(llvm_mod)
         hcu.attach_target_triple(llvm_mod)
         target_features = ''
         if knobs.compilation.enable_asan:
@@ -811,6 +838,10 @@ class HIPBackend(BaseBackend):
         total_num_warps = src.get_int_attr("ttg.total-num-warps")
         total_num_warps = total_num_warps if total_num_warps is not None else options.num_warps
 
+        launch_warps = total_num_warps if explicit_ws else options.num_warps
+        if explicit_ws:
+            metadata["num_warps"] = launch_warps
+
         # Set kernel attributes first given this may affect later optimizations.
         fns = [fn for fn in llvm_mod.get_functions() if not fn.is_declaration() and fn.name == kernel_name]
 
@@ -819,7 +850,7 @@ class HIPBackend(BaseBackend):
             fns[0].add_fn_attr("hcu-wdra-waves-per-tg", str(total_num_warps))
         # The public kernel should be kernel 0.
         fns[0].set_calling_conv(hcu.CALLING_CONV_AMDGPU_KERNEL)
-        fns[0].add_fn_attr("amdgpu-flat-work-group-size", f"1,{options.num_warps*options.warp_size}")
+        fns[0].add_fn_attr("amdgpu-flat-work-group-size", f"1,{launch_warps*options.warp_size}")
         if "memory-bound-attention" in options.schedule_hint.split(','):
             fns[0].add_fn_attr("amdgpu-sched-strategy", "iterative-ilp")
         fns[0].add_fn_attr("uniform-work-group-size", "true")
@@ -883,6 +914,9 @@ class HIPBackend(BaseBackend):
             llvm.link_extern_libs(llvm_mod, [str(default_libdir / "libnvshmem_device.bc")])
 
         llvm.optimize_module(llvm_mod, llvm.OPTIMIZE_O3, options.arch, '', [], options.enable_fp_fusion)
+        if explicit_ws:
+            hcu.fold_ws_word_phis(llvm_mod)
+            hcu.schedule_ws_handoffs(llvm_mod)
 
         # Architectures with architected SGPRs store the workgroup id in ttmp9 (X) and ttmp7 (Y[15:0], Z[31:16]).
         # These attributes are used to determine if Z should be masked out when loading Y. They are inferred during
