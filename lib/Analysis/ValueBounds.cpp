@@ -27,6 +27,7 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Dominance.h"
 #include "mlir/IR/Matchers.h"
+#include "mlir/IR/SymbolTable.h"
 #include "mlir/Interfaces/Utils/InferIntRangeCommon.h"
 #include "triton/Analysis/IntegerRelations.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
@@ -221,7 +222,7 @@ bool isUniformBranch(Value condition) {
 // A lane-local mask inside a select does not mask execution of the
 // collective. Check actual enclosing control flow, both before and after
 // SCF-to-CF. A condition on an unrecognized edge is never assumed uniform.
-bool hasUniformControlFlow(Operation *op) {
+static FuncOp getUniformEnclosingFunction(Operation *op) {
   DenseSet<Block *> seen;
   for (; op; op = op->getParentOp()) {
     SmallVector<Block *> pending{op->getBlock()};
@@ -233,33 +234,59 @@ bool hasUniformControlFlow(Operation *op) {
         Operation *term = pred->getTerminator();
         if (auto br = dyn_cast<cf::CondBranchOp>(term)) {
           if (!isUniformBranch(br.getCondition()))
-            return false;
+            return {};
         } else if (!isa<cf::BranchOp>(term)) {
-          return false;
+          return {};
         }
         pending.push_back(pred);
       }
     }
 
     Operation *parent = op->getParentOp();
-    if (isa<FuncOp>(parent))
-      return true;
+    if (auto fn = dyn_cast<FuncOp>(parent))
+      return fn;
     if (auto branch = dyn_cast<scf::IfOp>(parent)) {
       if (!isUniformBranch(branch.getCondition()))
-        return false;
+        return {};
     } else if (auto loop = dyn_cast<scf::ForOp>(parent)) {
       if (!isUniformBranch(loop.getLowerBound()) ||
           !isUniformBranch(loop.getUpperBound()) ||
           !isUniformBranch(loop.getStep()))
-        return false;
+        return {};
     } else if (auto loop = dyn_cast<scf::WhileOp>(parent)) {
       if (!isUniformBranch(loop.getConditionOp().getCondition()))
-        return false;
+        return {};
     } else {
-      return false;
+      return {};
     }
   }
-  return false;
+  return {};
+}
+
+// An uninlined helper inherits the active lanes of every call site. Check
+// each site before deduplicating the enclosing functions on the way up.
+bool hasUniformControlFlow(Operation *op) {
+  SmallVector<Operation *, 4> pending{op};
+  DenseSet<Operation *> visited;
+  while (!pending.empty()) {
+    auto fn = getUniformEnclosingFunction(pending.pop_back_val());
+    if (!fn)
+      return false;
+    if (fn.isPublic() || !visited.insert(fn).second)
+      continue;
+    if (!fn.isPrivate() || !isa_and_nonnull<ModuleOp>(fn->getParentOp()))
+      return false;
+    auto uses = SymbolTable::getSymbolUses(fn, fn->getParentOp());
+    if (!uses)
+      return false;
+    for (const auto &use : *uses) {
+      auto call = dyn_cast<CallOp>(use.getUser());
+      if (!call || call.getCallee() != fn.getSymName())
+        return false;
+      pending.push_back(call);
+    }
+  }
+  return true;
 }
 
 namespace {
