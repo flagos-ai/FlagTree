@@ -100,7 +100,7 @@ The following uses the mm operator under some shapes called in the Qwen model as
 ## Latest News
 
 * 2026/12/09 Added the [evas](/third_party/evas/) backend integration (based on Triton 3.6) and added CI/CD.
-* Introduced [FlagMega](https://github.com/flagos-ai/FlagMega) and integrated multi-backend CI.
+* 2026/11/30 Introduced [FlagMega](https://github.com/flagos-ai/FlagMega) and integrated multi-backend CI.
 * 2026/11/12 Added the [intellifusion](https://github.com/flagos-ai/FlagTree/tree/triton_v3.8.x/third_party/intellifusion/) backend integration (based on Triton 3.8) and added CI/CD.
 * 2026/09/10 Upgraded the [tsingmicro](/third_party/tsingmicro/) backend to Triton 3.6 and added CI/CD.
 * 2026/08/27 Introduced [CommonIR](https://github.com/flagos-ai/FlagTree/wiki/CommonIR).
