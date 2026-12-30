@@ -172,9 +172,10 @@ LogicalResult verifyRemoteTransfer(Operation *op, Value src, Value dstMem,
     if (failed(flagcx::verifyElementRange(op, offset, name, width)))
       return failure();
     auto start = getConstantIntValue(offset);
-    if (start && count && static_cast<uint64_t>(*start) >
-                              flagcx::transferLimit(width) - *count)
-      return emitError() << name << " plus nelems exceeds the FlagCX byte range";
+    if (start && count &&
+        static_cast<uint64_t>(*start) > flagcx::transferLimit(width) - *count)
+      return emitError() << name
+                         << " plus nelems exceeds the FlagCX byte range";
     return success();
   };
   if (failed(verifyRange(srcOffset, "src_offset")) ||

@@ -809,9 +809,8 @@ class JITFunction(JITCallable, KernelInterface[T]):
             validate_remote_launch_bindings(kernel, bound_args, specialization)
             # launch kernel
             launch_metadata = kernel.launch_metadata(grid, stream, *bound_args.values())
-            kernel.run(grid_0, grid_1, grid_2, stream, kernel.function, kernel.packed_metadata,
-                       launch_metadata, knobs.runtime.launch_enter_hook, knobs.runtime.launch_exit_hook,
-                       *bound_args.values())
+            kernel.run(grid_0, grid_1, grid_2, stream, kernel.function, kernel.packed_metadata, launch_metadata,
+                       knobs.runtime.launch_enter_hook, knobs.runtime.launch_exit_hook, *bound_args.values())
 
         return kernel
 

@@ -15,3 +15,6 @@ if [ -n "$flagcx_lib_dir" ]; then
     export LD_LIBRARY_PATH="$flagcx_lib_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 fi
 unset flagcx_lib_dir
+
+# Direct peer pointers require a local mapping, including for non-VMM IPC.
+export FLAGCX_P2P_DISABLE="${FLAGCX_P2P_DISABLE:-0}"

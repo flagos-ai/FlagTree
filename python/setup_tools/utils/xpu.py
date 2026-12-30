@@ -174,8 +174,7 @@ class XPUFlagCXRegistrar(FlagCXRegistrar):
         ]
         sdk_rpath = f"LINKER_FLAGS=-Wl,-rpath,{sdk_path / 'so'}"
         host_cmd = [
-            "make", "USE_KUNLUNXIN=1", "COMPILE_KERNEL=0", f"XTDK_HOME={xtdk_home}", sdk_rpath,
-            *build_args, "-j",
+            "make", "USE_KUNLUNXIN=1", "COMPILE_KERNEL=0", f"XTDK_HOME={xtdk_home}", sdk_rpath, *build_args, "-j",
             os.environ.get("MAX_JOBS") or str(os.cpu_count() or 1)
         ]
         return {self.bitcode_name: device_cmd, self.shared_lib_name: host_cmd}

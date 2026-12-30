@@ -43,16 +43,49 @@ def test_flagcx_device_bitcode(monkeypatch):
     abi["validate_bundle"](backend, path, include, check_device=True)
 
 
+def test_ignore_unversioned_flagcx_cache(tmp_path, monkeypatch):
+    # A shared CI home may contain stale device bitcode from an unrelated build.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for key in (*Config.override_keys, "FLAGCX_SRC_DIR", "FLAGCX_MODULE_PATH", "USE_FLAGCX", "USE_DIST",
+                "USE_DISTRIBUTED", "USE_TLE_DIST", "USE_TLE_DISTRIBUTED"):
+        monkeypatch.delenv(key, raising=False)
+    stale = tmp_path / ".flagtree/flagcx"
+    stale.mkdir(parents=True)
+    (stale / Config.bt_name).touch()
+    config = runpy.run_path(str(ROOT / "python/triton/experimental/_flagcx_config.py"))["FlagcxRuntimeConfig"]
+    monkeypatch.setattr(config, "_get_flagcx_wheel_path", lambda self: None)
+    backend = tmp_path / "triton/backends/nvidia"
+    assert config(backend).bitcode_path is None
+    # Explicit bitcode must still be validated, never silently skipped.
+    monkeypatch.setenv("FLAGCX_BITCODE_PATH", str(stale / Config.bt_name))
+    assert config(backend).bitcode_path == (stale / Config.bt_name).resolve()
+
+
+@pytest.mark.parametrize("vmm,expected", [(None, 1), ("1", 1), ("0", 0)])
+def test_window_registration_flags(monkeypatch, vmm, expected):
+    monkeypatch.setitem(sys.modules, "triton._flagtree_backend", SimpleNamespace(FLAGTREE_BACKEND="nvidia"))
+    monkeypatch.setitem(sys.modules, "triton.backends.nvidia.distributed", None)
+    flags = runpy.run_path(str(ROOT / "python/triton/experimental/tle/language/communication.py"),
+                           init_globals={"FLAGCX_WIN_ASYMMETRIC": 0, "FLAGCX_WIN_COLL_SYMMETRIC":
+                                         1})["_window_registration_flags"]
+    if vmm is None:
+        monkeypatch.delenv("FLAGCX_VMM_ENABLE", raising=False)
+    else:
+        monkeypatch.setenv("FLAGCX_VMM_ENABLE", vmm)
+    assert flags(SimpleNamespace()) == expected
+    assert flags(SimpleNamespace(window_registration_flags=0)) == 0
+    assert flags(SimpleNamespace(window_registration_flags=1)) == 1
+
+
 def test_source_build_ignores_installed_wheel(tmp_path, monkeypatch):
     backend = tmp_path / "backends/nvidia"
     wheel = tmp_path / "wheel"
-    for path in (backend / "lib/libflagcx_device.bc", tmp_path / "_C/libflagcx.so",
-                 backend / "flagcx_wrapper.py", tmp_path / "experimental/tle/language/include/flagcx.h",
-                 wheel / "lib/libflagcx_device.bc"):
+    for path in (backend / "lib/libflagcx_device.bc", tmp_path / "_C/libflagcx.so", backend / "flagcx_wrapper.py",
+                 tmp_path / "experimental/tle/language/include/flagcx.h", wheel / "lib/libflagcx_device.bc"):
         path.parent.mkdir(exist_ok=True, parents=True)
         path.touch()
-    for key in ("FLAGCX_MODULE_PATH", "FLAGCX_BITCODE_PATH", "FLAGCX_LIB_PATH", "FLAGCX_INCLUDE_PATH",
-                "FLAGCX_SRC_DIR", "USE_DIST", "USE_FLAGCX", "USE_DISTRIBUTED", "USE_TLE_DIST", "USE_TLE_DISTRIBUTED"):
+    for key in ("FLAGCX_MODULE_PATH", "FLAGCX_BITCODE_PATH", "FLAGCX_LIB_PATH", "FLAGCX_INCLUDE_PATH", "FLAGCX_SRC_DIR",
+                "USE_DIST", "USE_FLAGCX", "USE_DISTRIBUTED", "USE_TLE_DIST", "USE_TLE_DISTRIBUTED"):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setattr(Config, "_get_flagcx_wheel_path", lambda self: wheel)
     partial = Config(backend)
@@ -292,7 +325,10 @@ def test_xpu_legacy_pointer_is_checked_if_referenced():
 
 
 @pytest.mark.parametrize("name", [
-    "flagcxDevCommGetRank", "flagcxDevCommGetIntraRank", "flagcxDevCommGetIntraSize", "flagcxDevSignalAdd",
+    "flagcxDevCommGetRank",
+    "flagcxDevCommGetIntraRank",
+    "flagcxDevCommGetIntraSize",
+    "flagcxDevSignalAdd",
     "flagcxDevWaitSignalMeetShadow",
 ])
 def test_reject_missing_consumed_definition(name):
@@ -341,8 +377,10 @@ def test_musa_linker_types(tmp_path):
     path = tmp_path / "libflagcx_device.bc"
     path.touch()
     (tmp_path / "flagcx_device_enums.h").write_text(HEADER)
-    types = {name: f"{result} ({', '.join(args)})".replace("ptr", "i8*")
-             for name, result, args in abi["expected_signatures"]("mthreads")}
+    types = {
+        name: f"{result} ({', '.join(args)})".replace("ptr", "i8*")
+        for name, result, args in abi["expected_signatures"]("mthreads")
+    }
     abi["validate_bundle"]("mthreads", path, tmp_path, read_types=lambda _: types)
     types["flagcxDevBarrierWait"] = "void (i8**, i32, i32, i32, i32, i32, i32)"
     with pytest.raises(RuntimeError, match="flagcxDevBarrierWait"):
@@ -372,8 +410,11 @@ def test_validate_selected_bitcode_once_per_revision(tmp_path):
 
     def read_types(filename):
         calls.append(filename)
-        return {name: f"{result} ({', '.join(args)})"
-                for name, result, args in abi["expected_signatures"]("nvidia") if not Path(filename).stat().st_size}
+        return {
+            name: f"{result} ({', '.join(args)})"
+            for name, result, args in abi["expected_signatures"]("nvidia")
+            if not Path(filename).stat().st_size
+        }
 
     for _ in range(2):
         abi["validate_bundle"]("nvidia", path, tmp_path, read_types=read_types)

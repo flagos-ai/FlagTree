@@ -202,8 +202,7 @@ def test_optional_load_preserves_read_intent(target, monkeypatch):
     from triton.backends.nvidia.distributed import flagcx_rt_conf
 
     monkeypatch.setattr(flagcx_rt_conf, "is_available", False)
-    asm, _ = _compile(_optional_load, {"buffer": "*fp32", "peer": "i32", "base": "i64"}, target=target,
-                      emit_llir=True)
+    asm, _ = _compile(_optional_load, {"buffer": "*fp32", "peer": "i32", "base": "i64"}, target=target, emit_llir=True)
     assert "arith.select" in asm["ttgir"]
     assert re.search(r"call ptr @flagcxGetIntraPointerWithAccessC\([^\n]*, i32 2\)", asm["llir"])
 
@@ -212,8 +211,7 @@ def test_null_check_does_not_require_read_access(target, monkeypatch):
     from triton.backends.nvidia.distributed import flagcx_rt_conf
 
     monkeypatch.setattr(flagcx_rt_conf, "is_available", False)
-    asm, _ = _compile(_checked_store, {"buffer": "*fp32", "peer": "i32", "base": "i64"}, target=target,
-                      emit_llir=True)
+    asm, _ = _compile(_checked_store, {"buffer": "*fp32", "peer": "i32", "base": "i64"}, target=target, emit_llir=True)
     assert re.search(r"call ptr @flagcxGetIntraPointerWithAccessC\([^\n]*, i32 1\)", asm["llir"])
 
 
@@ -227,10 +225,9 @@ def test_direct_offset_uses_i64_bytes(target, monkeypatch):
     from triton.backends.nvidia.distributed import flagcx_rt_conf
 
     monkeypatch.setattr(flagcx_rt_conf, "is_available", False)
-    asm, _ = _compile(_remote_access, {"buffer": "*fp32"}, target=target, emit_llir=True, SPACE="device",
-                      MODE=None, OFFSET=1 << 32)
-    assert re.search(r"call ptr @flagcxGetIntraPointerWithAccessC\([^\n]*i64 17179869184, i32 1, i32 2\)",
-                     asm["llir"])
+    asm, _ = _compile(_remote_access, {"buffer": "*fp32"}, target=target, emit_llir=True, SPACE="device", MODE=None,
+                      OFFSET=1 << 32)
+    assert re.search(r"call ptr @flagcxGetIntraPointerWithAccessC\([^\n]*i64 17179869184, i32 1, i32 2\)", asm["llir"])
 
 
 def test_device_put_and_get_in_one_kernel(target, monkeypatch):
@@ -317,8 +314,8 @@ def test_lite_launcher_signature(monkeypatch, lite):
     prefix = (0x2000, 0x1000) if lite else ()
     fmt = cuda._BASE_ARGS_FORMAT + "O" * len(prefix) + "iOiL"
     assert f'PyArg_ParseTuple(args, "{fmt}"' in generated["source"]
-    kernel = SimpleNamespace(_init_handles=lambda: None, launch_metadata=lambda *args: None,
-                             run=launcher, function=None, packed_metadata=None)
+    kernel = SimpleNamespace(_init_handles=lambda: None, launch_metadata=lambda *args: None, run=launcher,
+                             function=None, packed_metadata=None)
     runner = CompiledKernel.__getitem__(kernel, (1, 1, 1))
     runner(3, "desc", stream=0)
     assert generated["args"][cuda._BASE_ARGS_FORMAT_LEN:] == prefix + (3, "desc_expanded")
@@ -525,8 +522,9 @@ def _benchmark_put(buffer, peer, ctx):
         dist.all_reduce(ok, op=dist.ReduceOp.MIN)
         assert ok.item() == 1
         mode = "copy" if copy else "direct"
-        print(f"rank={dist.get_rank()} {mode} {elapsed_us:.3f} us/launch "
-              f"{n * buffer.element_size() / elapsed_us / 1000:.3f} GB/s", flush=True)
+        print(
+            f"rank={dist.get_rank()} {mode} {elapsed_us:.3f} us/launch "
+            f"{n * buffer.element_size() / elapsed_us / 1000:.3f} GB/s", flush=True)
 
 
 def _run_two_gpu_test(benchmark=False):

@@ -33,29 +33,38 @@ def _barrier_d2d_kernel(out_ptr, device_dptr: tl.constexpr, mesh: tl.constexpr):
 
 
 def _ir_verify(output, device_dptr, grid):
-    compiled = _barrier_d2d_kernel.warmup(
-        device_dptr=device_dptr,
-        out_ptr=output,
-        mesh=DEVICE_MESH,
-        grid=(grid, ),
-        num_ctas=1,
-        num_warps=4,
-    )
+    from triton._C.libtriton import llvm
+
+    # Linking may inline every FlagCX helper. Check the calls emitted by
+    # lowering before the optimizer can remove them, then run the real kernel.
+    modules = []
+    to_module = llvm.to_module
+
+    def capture_module(*args, **kwargs):
+        module = to_module(*args, **kwargs)
+        modules.append(str(module))
+        return module
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("TRITON_ALWAYS_COMPILE", "1")
+        patch.setattr(llvm, "to_module", capture_module)
+        compiled = _barrier_d2d_kernel.warmup(
+            device_dptr=device_dptr,
+            out_ptr=output,
+            mesh=DEVICE_MESH,
+            grid=(grid, ),
+            num_ctas=1,
+            num_warps=4,
+        )
     assert "distributed_barrier" in compiled.asm["ttgir"]
     assert "remote_pointer" in compiled.asm["ttgir"]
-    llir = compiled.asm.get("ptx", compiled.asm["llir"])
-    assert "flagcxDevBarrierSync" in llir
-    assert "flagcxGetIntraPointerWithAccessC" in llir
-    if os.getenv("FLAGTREE_BACKEND") == "hcu":
-        # Check the caller as well as the definitions in the device library.
-        for name in ("flagcxDevBarrierSync", "flagcxDevCommGetIntraRank", "flagcxGetIntraPointerWithAccessC"):
+    caller = "\n".join(modules)
+    for name in ("flagcxDevBarrierSync", "flagcxDevCommGetIntraRank", "flagcxGetIntraPointerWithAccessC"):
+        calls = [line for line in caller.splitlines() if "call " in line and f"@{name}(" in line]
+        assert calls, (name, caller)
+        if os.getenv("FLAGTREE_BACKEND") == "hcu":
+            assert all(f"@{name}(ptr addrspace(" not in line for line in calls), calls
             assert f"@{name}(ptr addrspace(" not in compiled.asm["llir"]
-    if DEVICE in ("musa", "mtgpu"):
-        # MUSA may always-inline FlagCX helpers, so GetIntraRank may only survive
-        # as folded arithmetic; accept either the call or barrier inline body.
-        assert ("flagcxDevCommGetIntraRank" in llir) or ("flagcxTeamTagIntra" in llir)
-    else:
-        assert "flagcxDevCommGetIntraRank" in llir
 
 
 def _runtime_verify(output, device_dptr, grid, rank, world_size):

@@ -40,11 +40,9 @@ class FlagcxRuntimeConfig:
     bt_name = "libflagcx_device.bc"
     shared_name = "libflagcx.so"
     include_name = "include"
-    flagcx_cache_dir = Path.home() / ".flagtree" / "flagcx"
     require_bitcode = True
     allow_compile_only = False
     use_wheel = True
-    use_cache = True
     module_path_keys = ("FLAGCX_MODULE_PATH", )
     override_keys = ("FLAGCX_BITCODE_PATH", "FLAGCX_LIB_PATH", "FLAGCX_INCLUDE_PATH")
 
@@ -75,11 +73,11 @@ class FlagcxRuntimeConfig:
         language = self.triton_path / "experimental" / "tle" / "language"
         installed = (self.backend_dir / "lib" / self.bt_name, self.triton_path / "_C" / self.shared_name,
                      language / self.include_name)
+        # Build caches are backend/revision-specific. The old flat ~/.flagtree/flagcx
+        # may belong to another build. Only use external bundles by explicit path.
         bundles = [installed]
         if self.flagcx_whl_path:
             bundles = [self._bundle_at(self.flagcx_whl_path)]
-        elif self.use_cache and not local:
-            bundles.append(self._bundle_at(self.flagcx_cache_dir))
         self._select_bundle(bundles, path_order, self.backend_dir / "flagcx_wrapper.py")
 
     def _bundle_at(self, root):
@@ -108,8 +106,11 @@ class FlagcxRuntimeConfig:
                 paths[idx] = path
             bundles = [paths]
 
-        candidates = [tuple(p.resolve() if (p.is_dir() if i == 2 else p.is_file()) else None
-                            for i, p in enumerate(paths)) for paths in bundles]
+        candidates = [
+            tuple(p.resolve() if (p.is_dir() if i == 2 else p.is_file()) else None
+                  for i, p in enumerate(paths))
+            for paths in bundles
+        ]
         complete = [paths for paths in candidates if paths[1] and paths[2] and (paths[0] or not self.require_bitcode)]
         if self.module_path and not complete:
             # A device-only prefix can provide bitcode and matching headers
@@ -203,8 +204,10 @@ def check_definitions(ir, backend, symbols=None):
 
 def check_enums(header):
     # Different releases used the same IR ABI number with different values.
-    expected = {f"FLAGCX_MEMORY_ORDER_{name}": i
-                for i, name in enumerate(("WEAK", "RELAXED", "ACQUIRE", "RELEASE", "ACQ_REL"))}
+    expected = {
+        f"FLAGCX_MEMORY_ORDER_{name}": i
+        for i, name in enumerate(("WEAK", "RELAXED", "ACQUIRE", "RELEASE", "ACQ_REL"))
+    }
     expected.update({f"flagcxDevPeerAccess{name}": i for i, name in enumerate(("ReadWrite", "WriteOnly", "ReadOnly"))})
     values = dict(re.findall(r"^\s*(\w+)\s*=\s*(\d+)\s*,", header, re.M))
     for name, number in expected.items():
@@ -264,8 +267,8 @@ def validate_bundle(backend, bitcode, include, *, check_device=False, read_types
     if not tool and os.getenv("LLVM_SYSPATH"):
         tool = shutil.which(str(Path(os.environ["LLVM_SYSPATH"]) / "bin/llvm-dis"))
     try:
-        _validate_bundle(backend, _identity(path), _identity(header), tool or shutil.which("llvm-dis"),
-                         check_device, read_types)
+        _validate_bundle(backend, _identity(path), _identity(header), tool or shutil.which("llvm-dis"), check_device,
+                         read_types)
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         raise RuntimeError(f"Incompatible FlagCX bundle for {backend} ({path}, {header}): {exc}. "
                            "Rebuild from compatible FLAGCX_SRC_DIR or select a matching FLAGCX_MODULE_PATH.") from exc

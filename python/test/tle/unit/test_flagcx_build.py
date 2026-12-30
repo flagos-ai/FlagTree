@@ -56,9 +56,12 @@ echo enums > "$root/include/flagcx_device_enums.h"
     def registrar(backend, cls):
         module = default if backend == "nvidia" else SimpleNamespace(**runpy.run_path(str(UTILS / f"{backend}.py")))
         return getattr(module, cls)({
-            "backend": SimpleNamespace(dst_path=source, commit_id=REVISION),
-            "cache": SimpleNamespace(dir_path=tmp_path / "cache"),
-            "configs": SimpleNamespace(flagtree_backend=backend, flagtree_root_dir=tmp_path / "tree"),
+            "backend":
+            SimpleNamespace(dst_path=source, commit_id=REVISION),
+            "cache":
+            SimpleNamespace(dir_path=tmp_path / "cache"),
+            "configs":
+            SimpleNamespace(flagtree_backend=backend, flagtree_root_dir=tmp_path / "tree"),
         })
 
     return SimpleNamespace(source=source, log=log, registrar=registrar)
@@ -68,7 +71,8 @@ def test_flagcx_source_revision(monkeypatch):
     assert re.fullmatch(r"[0-9a-f]{40}", REVISION)
     # Load the real registration without running setup_helper's downloads.
     monkeypatch.setenv("FLAGTREE_BACKEND", "nvidia")
-    subprocess.run([sys.executable, "-B", "-c", """
+    subprocess.run([
+        sys.executable, "-B", "-c", """
 import sys
 from pathlib import Path
 sys.path.insert(0, "python/setup_tools")
@@ -76,7 +80,8 @@ from utils import flagtree_submodules
 module = flagtree_submodules["flagcx"]
 assert module.commit_id == sys.argv[1]
 assert Path(module.dst_path).name == "flagcx-nvidia-" + sys.argv[1][:12]
-""", REVISION], cwd=ROOT, check=True)
+""", REVISION
+    ], cwd=ROOT, check=True)
 
 
 def test_xpu_host_and_bitcode_use_shmem(build, tmp_path, monkeypatch):

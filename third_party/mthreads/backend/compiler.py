@@ -1252,8 +1252,8 @@ class MUSABackend(BaseBackend):
         if tle_mod is not None and hasattr(tle_mod, "passes"):
             tle_mod.passes.add_fuse_remote_transfers(pm)
             # Fuse first so buffer bindings use the original user argument indices.
-            metadata["flagcx_implicit_args"] = opt.flagcx_lite and hasattr(
-                tle_mod.passes, "add_params_for_distribution")
+            metadata["flagcx_implicit_args"] = opt.flagcx_lite and hasattr(tle_mod.passes,
+                                                                           "add_params_for_distribution")
             if metadata["flagcx_implicit_args"]:
                 tle_mod.passes.add_params_for_distribution(pm)
 

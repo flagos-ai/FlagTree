@@ -176,7 +176,7 @@ struct ConvertTritonHCUGPUToLLVM
 #ifdef FLAGCX_ENABLED
       if (op.getSpace() == "device" && !op.isTransferMarker())
         return WalkResult(triton::flagcx::preparePointer<
-            void, triton::gpu::AsyncCopyGlobalToLocalOp>(op));
+                          void, triton::gpu::AsyncCopyGlobalToLocalOp>(op));
 #endif
       return WalkResult::advance();
     });

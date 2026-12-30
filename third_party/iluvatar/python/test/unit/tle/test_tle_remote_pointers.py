@@ -65,10 +65,28 @@ class TestDeviceSpaceRemote:
         ttgir = _compile_remote_read().asm["ttgir"]
         assert "remote_pointers" in ttgir, ttgir
 
-    def test_remote_lowers_to_flagcx_abi(self):
+    def test_remote_lowers_to_flagcx_abi(self, monkeypatch):
+        from triton._C.libtriton import llvm
+
+        # The CoreX optimizer can inline the helper and strip even its block
+        # names. Inspect the caller before linking, then finish compilation.
+        modules = []
+        to_module = llvm.to_module
+
+        def capture_module(*args, **kwargs):
+            module = to_module(*args, **kwargs)
+            modules.append(str(module))
+            return module
+
+        monkeypatch.setenv("TRITON_ALWAYS_COMPILE", "1")
+        monkeypatch.setattr(llvm, "to_module", capture_module)
         llir = _compile_remote_read().asm["llir"]
         assert "iluvatar_tle." not in llir, llir
-        assert re.search(r"@flagcxGetIntraPointerWithAccessC\(|flagcxGetIntraPointerWithAccessC\.exit", llir), llir
+        caller = "\n".join(modules)
+        # Peer 1, read-only (flagcxDevPeerAccessReadOnly = 2).
+        assert re.search(
+            r"call ptr addrspace\(1\) @flagcxGetIntraPointerWithAccessC\("
+            r"ptr addrspace\(1\) [^,]+, i64 [^,]+, i32 1, i32 2\)", caller), caller
 
     # Same address space trap as the device barrier: a call whose pointer
     # address space disagrees with the linked definition makes corex

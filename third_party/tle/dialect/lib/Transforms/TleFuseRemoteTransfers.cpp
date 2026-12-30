@@ -204,8 +204,9 @@ static Value materializeOffset(OpBuilder &builder, Location loc,
     Value changed = builder.createOrFold<arith::AndIOp>(
         loc, builder.createOrFold<arith::XOrIOp>(loc, result, sum),
         builder.createOrFold<arith::XOrIOp>(loc, termI64, sum));
-    overflow = overflow ? builder.createOrFold<arith::OrIOp>(loc, overflow, changed)
-                        : changed;
+    overflow = overflow
+                   ? builder.createOrFold<arith::OrIOp>(loc, overflow, changed)
+                   : changed;
     result = sum;
   }
   if (!result)

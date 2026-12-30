@@ -103,8 +103,8 @@ class FlagCXRegistrar:
             revision = self.flagcx_revision[:12]
         else:
             # Local checkouts always rebuild, including uncommitted changes.
-            head = subprocess.run(["git", "-C", self.flagcx_src_dir, "rev-parse", "HEAD"],
-                                  capture_output=True, text=True)
+            head = subprocess.run(["git", "-C", self.flagcx_src_dir, "rev-parse", "HEAD"], capture_output=True,
+                                  text=True)
             revision = "local-" + (head.stdout.strip()[:12] or Path(self.flagcx_src_dir).name)
         self.cache_lib_dir = Path(flagtree_cache.dir_path) / "flagcx" / self.backend_name / revision
         self.cache_lib_dir.mkdir(parents=True, exist_ok=True)
@@ -129,11 +129,12 @@ class FlagCXRegistrar:
 
     def _bundle_cache_path(self, commands):
         # Fingerprint the build rules, excluding the temporary output directory.
-        config = {key: os.getenv(key) for key in (
-            "DEVICE_HOME", "CCL_HOME", "CUDA_MAJOR", "CUDA_MINOR", "NVCC", "DEVICE_COMPILER_GENCODE",
-            "BITCODE_LIB_ARCH", "BITCODE_CXX_STD", "DEVICE_API_BACKEND", "USE_SHMEM", "USE_XPUNETIO",
-            "SHMEM_HOME", "GDA_PROVIDER_HOME", "CLANG", "OPT", "LLVM_DIS", "LLVM_AS", "LLVM_LINK"
-        )}
+        config = {
+            key: os.getenv(key)
+            for key in ("DEVICE_HOME", "CCL_HOME", "CUDA_MAJOR", "CUDA_MINOR", "NVCC", "DEVICE_COMPILER_GENCODE",
+                        "BITCODE_LIB_ARCH", "BITCODE_CXX_STD", "DEVICE_API_BACKEND", "USE_SHMEM", "USE_XPUNETIO",
+                        "SHMEM_HOME", "GDA_PROVIDER_HOME", "CLANG", "OPT", "LLVM_DIS", "LLVM_AS", "LLVM_LINK")
+        }
         if self.backend_name == "nvidia":
             # The standalone IR makefile selects its default arch from nvcc.
             nvcc = Path(os.getenv("DEVICE_HOME") or "/usr/local/cuda") / "bin/nvcc"

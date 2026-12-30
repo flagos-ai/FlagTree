@@ -31,8 +31,8 @@
 #include "tle/dialect/include/Conversion/TleToLLVM/PackOpToLLVM.h"
 #include "tle/dialect/include/Conversion/TleToLLVM/RemoteTransferOpToLLVM.h"
 #include "tle/dialect/include/Conversion/TleToLLVM/SignalOpToLLVM.h"
-#include "tle/dialect/include/Tools/FlagcxPointerAccess.h"
 #include "tle/dialect/include/IR/Dialect.h"
+#include "tle/dialect/include/Tools/FlagcxPointerAccess.h"
 #endif
 #include "triton/Analysis/Allocation.h"
 #include "triton/Analysis/AxisInfo.h"
@@ -126,11 +126,13 @@ struct ConvertTritonGPUToLLVM
     ModuleOp mod = getOperation();
 #if defined(__TLE__)
     if (mod.walk([](triton::tle::RemotePointersOp op) {
-          if (op.getSpace() != "device" || op.isTransferMarker())
-            return WalkResult::advance();
-          return WalkResult(triton::flagcx::preparePointer<
-              void, triton::gpu::AsyncCopyGlobalToLocalOp>(op));
-        }).wasInterrupted())
+             if (op.getSpace() != "device" || op.isTransferMarker())
+               return WalkResult::advance();
+             return WalkResult(
+                 triton::flagcx::preparePointer<
+                     void, triton::gpu::AsyncCopyGlobalToLocalOp>(op));
+           })
+            .wasInterrupted())
       return signalPassFailure();
 #endif
     TargetInfo targetInfo(computeCapability, ptxVersion);

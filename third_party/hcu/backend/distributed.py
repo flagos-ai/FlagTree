@@ -12,9 +12,6 @@ from triton.experimental._flagcx_config import (
 
 
 class FlagcxRuntimeConfig(_FlagcxRuntimeConfig):
-    # Discover preinstalled FlagCX packages through the shared NVIDIA policy.
-    # The shared artifact cache does not identify the HCU build configuration.
-    use_cache = False
 
     def __init__(self):
         super().__init__(Path(__file__).parent)

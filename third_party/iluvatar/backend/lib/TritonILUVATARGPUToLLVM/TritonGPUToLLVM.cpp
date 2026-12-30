@@ -2,8 +2,8 @@
 
 #ifdef __ILUVATAR_TLE__
 #include "Conversion/TleToLLVM.h"
-#include "tle/dialect/include/Tools/FlagcxPointerAccess.h"
 #include "Dialect.h"
+#include "tle/dialect/include/Tools/FlagcxPointerAccess.h"
 #endif
 #include "Dialect/TritonILUVATARGPU/IR/Dialect.h"
 #include "PatternTritonGPUOpToLLVM.h"
@@ -95,11 +95,13 @@ struct ConvertTritonILUVATARGPUToLLVM
     ModuleOp mod = getOperation();
 #if defined(__ILUVATAR_TLE__)
     if (mod.walk([](triton::iluvatar_tle::RemotePointersOp op) {
-          if (op.getSpace() != "device")
-            return WalkResult::advance();
-          return WalkResult(triton::flagcx::preparePointer<
-              void, triton::gpu::AsyncCopyGlobalToLocalOp>(op));
-        }).wasInterrupted())
+             if (op.getSpace() != "device")
+               return WalkResult::advance();
+             return WalkResult(
+                 triton::flagcx::preparePointer<
+                     void, triton::gpu::AsyncCopyGlobalToLocalOp>(op));
+           })
+            .wasInterrupted())
       return signalPassFailure();
 #endif
 

@@ -12,7 +12,6 @@ from triton.experimental._flagcx_config import (
 
 class FlagcxRuntimeConfig(_FlagcxRuntimeConfig):
     module_path_keys = ("FLAGCX_MODULE_PATH", "FLAGCX_PATH")
-    use_cache = False
     require_bitcode = False
     allow_compile_only = True
 

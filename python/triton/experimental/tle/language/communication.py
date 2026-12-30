@@ -76,6 +76,7 @@ if enabled:
         FLAGCXLibrary,
         flagcxDevCommRequirements,
         flagcxUniqueId,  # noqa: F401
+        FLAGCX_WIN_ASYMMETRIC,
         FLAGCX_WIN_COLL_SYMMETRIC,
     )
     import tempfile
@@ -326,14 +327,27 @@ def init_communicator(*, backend=None):
     _init_communicator_ = True
 
 
+def _window_registration_flags(backend):
+    flags = getattr(backend, "window_registration_flags", None)
+    if flags is not None:
+        return flags
+    # FlagCX rejects symmetric windows without VMM. Keep its default (VMM
+    # enabled) unless the caller explicitly requests the non-VMM path.
+    if os.environ.get("FLAGCX_VMM_ENABLE") == "0":
+        return FLAGCX_WIN_ASYMMETRIC
+    return FLAGCX_WIN_COLL_SYMMETRIC
+
+
 def create_dist_tensor(buf_tensor):
     global dev_comm, dev_comm_dptr
     buf_ptr = buf_tensor.data_ptr()
     buf_size = buf_tensor.numel() * buf_tensor.element_size()
 
+    # XPU uses the SHMEM allocation directly, without a registered window.
+    win = None
     if not _is_xpu:
         backend = _runtime if _runtime is not None else backend_adapter
-        win_flags = getattr(backend, "window_registration_flags", FLAGCX_WIN_COLL_SYMMETRIC)
+        win_flags = _window_registration_flags(backend)
         win = flagcx.flagcxCommWindowRegister(comm, buf_ptr, buf_size, flags=win_flags)
         print(f"[Rank {rank}] Window registered (flags=0x{win_flags:x})")
 

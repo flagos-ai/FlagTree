@@ -20,8 +20,8 @@
 #include "tle/dialect/include/Conversion/TleToLLVM/LocalPointersOpToLLVM.h"
 #include "tle/dialect/include/Conversion/TleToLLVM/RemoteTransferOpToLLVM.h"
 #include "tle/dialect/include/Conversion/TleToLLVM/SignalOpToLLVM.h"
-#include "tle/dialect/include/Tools/FlagcxPointerAccess.h"
 #include "tle/dialect/include/IR/Dialect.h"
+#include "tle/dialect/include/Tools/FlagcxPointerAccess.h"
 #endif
 #endif
 #include "mlir/Conversion/ArithToLLVM/ArithToLLVM.h"
@@ -425,11 +425,13 @@ struct ConvertTritonMUSAGPUToLLVM
     ModuleOp mod = getOperation();
 #if defined(__TLE__) && defined(FLAGCX_ENABLED)
     if (mod.walk([](triton::tle::RemotePointersOp op) {
-          if (op.getSpace() != "device" || op.isTransferMarker())
-            return WalkResult::advance();
-          return WalkResult(triton::flagcx::preparePointer<
-              void, triton::gpu::AsyncCopyGlobalToLocalOp>(op));
-        }).wasInterrupted())
+             if (op.getSpace() != "device" || op.isTransferMarker())
+               return WalkResult::advance();
+             return WalkResult(
+                 triton::flagcx::preparePointer<
+                     void, triton::gpu::AsyncCopyGlobalToLocalOp>(op));
+           })
+            .wasInterrupted())
       return signalPassFailure();
 #endif
     TargetInfo targetInfo(computeCapability);

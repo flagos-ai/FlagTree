@@ -1,5 +1,5 @@
-#include "tle/dialect/include/Conversion/TleToLLVM/FlagcxPointerToLLVM.h"
 #include "PatternTritonXPUOpToLLVM.h"
+#include "tle/dialect/include/Conversion/TleToLLVM/FlagcxPointerToLLVM.h"
 #include "triton/Conversion/TritonXPUToLLVM/FlagCxOpToLLVM/FlagcxUtils.h"
 
 #include "mlir/Conversion/LLVMCommon/Pattern.h"

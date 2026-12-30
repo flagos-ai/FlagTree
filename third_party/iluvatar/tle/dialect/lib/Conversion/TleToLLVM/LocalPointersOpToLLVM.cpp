@@ -1,7 +1,7 @@
 #ifdef __ILUVATAR_TLE__
 
-#include "tle/dialect/include/Conversion/TleToLLVM/FlagcxPointerToLLVM.h"
 #include "Conversion/TleToLLVM/LocalPointersOpToLLVM.h"
+#include "tle/dialect/include/Conversion/TleToLLVM/FlagcxPointerToLLVM.h"
 
 #include "IR/Dialect.h"
 #include "mlir/Conversion/LLVMCommon/Pattern.h"
@@ -15,7 +15,6 @@
 #include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
 #include "triton/Tools/LayoutUtils.h"
 #include "llvm/ADT/STLExtras.h"
-
 
 namespace {
 

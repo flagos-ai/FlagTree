@@ -88,8 +88,8 @@ lowerRemoteTransfer(Location loc, Operation *op, Value srcHandle,
       loc, i64Ty, rewriter.getI64IntegerAttr(flagcx::transferLimit(elemBytes)));
   Value remaining = rewriter.create<LLVM::SubOp>(loc, capacity, nelems);
   for (Value offset : {srcOffset, dstOffset}) {
-    Value fits = rewriter.create<LLVM::ICmpOp>(
-        loc, LLVM::ICmpPredicate::ule, offset, remaining);
+    Value fits = rewriter.create<LLVM::ICmpOp>(loc, LLVM::ICmpPredicate::ule,
+                                               offset, remaining);
     // At width one a negative i64 can pass the unsigned comparison.
     if (elemBytes == 1) {
       Value nonnegative = rewriter.create<LLVM::ICmpOp>(

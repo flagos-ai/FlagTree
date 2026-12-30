@@ -10,7 +10,7 @@ export FLAGCX_IB_HCA=mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_6,mlx5_7,mlx5_8,mlx5_9
 export FLAGCX_USE_HETERO_COMM=1
 export FLAGCX_MEM_ENABLE=1
 export FLAGCX_VMM_ENABLE=0
-export FLAGCX_P2P_DISABLE=1
+source "$script_dir/flagcx_d2d_env.sh"
 
 
 nproc_per_node="${NPROC_PER_NODE:-2}"

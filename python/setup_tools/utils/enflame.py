@@ -340,8 +340,9 @@ class EnflameFlagCXRegistrar(FlagCXRegistrar):
         # The top-level target builds libflagcx.so with COMPILE_KERNEL=1 too.
         arch = os.environ.get("FLAGCX_BITCODE_ARCH", "gcu400")
         return [[
-            "make", "-j", os.getenv("MAX_JOBS") or str(os.cpu_count() or 1), "USE_ENFLAME=1",
-            "DEVICE_API_BACKEND=ccl", f"DEVICE_BITCODE_ARCH={arch}", "device_bitcode"
+            "make", "-j",
+            os.getenv("MAX_JOBS") or str(os.cpu_count() or 1), "USE_ENFLAME=1", "DEVICE_API_BACKEND=ccl",
+            f"DEVICE_BITCODE_ARCH={arch}", "device_bitcode"
         ]]
 
     def run(self):
@@ -369,7 +370,8 @@ class EnflameFlagCXRegistrar(FlagCXRegistrar):
                 shutil.rmtree(include_dst)
             shutil.copytree(include_src, include_dst)
             printinfo(f"FlagCX headers copied from {include_src} to {include_dst}")
-        self._copy_file(self._get_shared_lib_src(), self.shared_lib_dst_rel / self.shared_lib_name, self.shared_lib_name)
+        self._copy_file(self._get_shared_lib_src(), self.shared_lib_dst_rel / self.shared_lib_name,
+                        self.shared_lib_name)
         self._copy_file(self._get_bitcode_src(), self.bitcode_dst_rel / self.bitcode_name, self.bitcode_name)
 
 
