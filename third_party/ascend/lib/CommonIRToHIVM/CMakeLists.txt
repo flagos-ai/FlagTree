@@ -17,6 +17,7 @@ add_triton_library(CommonIRToHIVM
   MLIRTransforms
   MLIRSupport
   TritonIR
+  MLIRFuncDialect
   MLIRMemRefDialect
   MLIRTensorDialect
   MLIRBufferizationDialect
