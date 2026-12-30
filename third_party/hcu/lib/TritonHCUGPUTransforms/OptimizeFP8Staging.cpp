@@ -98,7 +98,6 @@ struct StagingRing {
   ttg::LocalAllocOp alloc;
   ttg::MemDescIndexOp initial;
   ttg::MemDescIndexOp next;
-  int64_t slotBytes;
 };
 
 // A prologue copy initializes the first view, each iteration yields the
@@ -141,7 +140,7 @@ matchStagingRing(scf::ForOp loop, hcugpu::BufferLoadToLocalOp copy,
       !isa<Float8E4M3FNType>(ty.getElementType()) ||
       !isa<ttg::SwizzledSharedEncodingAttr>(ty.getEncoding()))
     return std::nullopt;
-  return StagingRing{alloc, init, view, shape[1] * shape[2]};
+  return StagingRing{alloc, init, view};
 }
 
 static void collapseRing(StagingRing ring) {
@@ -160,7 +159,7 @@ static void collapseRing(StagingRing ring) {
 
 // Fold only the two independent FP8 staging rings of a uniform GEMM.
 // Keep the existing wait for RAW and release the slot after both reads.
-static void trySingleSlot(scf::ForOp loop, bool automatic) {
+static void trySingleSlot(scf::ForOp loop) {
   if (!isa<tt::FuncOp>(loop->getParentOp()))
     return;
   SmallVector<hcugpu::BufferLoadToLocalOp> copies;
@@ -187,7 +186,6 @@ static void trySingleSlot(scf::ForOp loop, bool automatic) {
     return;
   // Prove both operands legal before modifying either allocation.
   SmallVector<StagingRing, 2> rings;
-  int64_t bytes = 0;
   for (auto [copy, read] : llvm::zip(copies, reads)) {
     if (!wait->isBeforeInBlock(copy) || !copy->isBeforeInBlock(dot) ||
         read->getNumOperands() != 2 ||
@@ -198,12 +196,8 @@ static void trySingleSlot(scf::ForOp loop, bool automatic) {
     auto ring = matchStagingRing(loop, copy, read);
     if (!ring || (!rings.empty() && rings.front().alloc == ring->alloc))
       return;
-    bytes += ring->slotBytes;
     rings.push_back(*ring);
   }
-  // Keep the two-slot pipeline for small tiles in auto mode.
-  if (bytes > 32 * 1024 || (automatic && bytes <= 16 * 1024))
-    return;
 
   for (auto ring : rings)
     for (auto view : {ring.next, ring.initial})
@@ -241,6 +235,25 @@ static void dumpBankConflicts(ttg::LocalLoadOp read) {
                << "\n";
 }
 
+// Count physical slots at FP8 copy destinations, independently of numStages.
+// 0 means no FP8 direct-to-LDS copy. -1 means mixed or unknown depth.
+static int32_t getFP8LdsSlots(ModuleOp module) {
+  int32_t slots = 0;
+  module.walk([&](hcugpu::BufferLoadToLocalOp copy) {
+    auto dst = copy.getDest();
+    if (!isa<Float8E4M3FNType>(dst.getType().getElementType()))
+      return;
+    auto view = dst.getDefiningOp<ttg::MemDescIndexOp>();
+    if (!view || view.getSrc().getType().getRank() != 3) {
+      slots = -1;
+      return;
+    }
+    auto depth = view.getSrc().getType().getShape().front();
+    slots = !slots || slots == depth ? depth : -1;
+  });
+  return slots;
+}
+
 } // namespace
 
 struct TritonHCUGPUOptimizeFP8StagingPass
@@ -256,18 +269,26 @@ struct TritonHCUGPUOptimizeFP8StagingPass
     if (tt::tools::getBoolEnv("HCU_DUMP_GEMM_PLAN"))
       module.walk([](ttg::LocalLoadOp read) { dumpBankConflicts(read); });
 
-    const bool automatic = bufferMode == "auto";
-    const bool single = bufferMode == "single";
-    if (!automatic && !single && bufferMode != "double")
-      return;
+    if (bufferMode != "default" && bufferMode != "sync" &&
+        bufferMode != "single" && bufferMode != "double" &&
+        !bufferMode.getValue().empty()) {
+      module.emitError("invalid FP8 GEMM buffer mode: ")
+          << bufferMode.getValue();
+      return signalPassFailure();
+    }
 
-    // Fold addresses independently of the number of LDS slots.
-    module.walk([](hcugpu::BufferLoadToLocalOp copy) {
-      markLinearRow(copy, /*singleSlot=*/false);
-    });
+    if (bufferMode == "single" || bufferMode == "double") {
+      // Fold addresses independently of the number of LDS slots.
+      module.walk([](hcugpu::BufferLoadToLocalOp copy) {
+        markLinearRow(copy, /*singleSlot=*/false);
+      });
+      if (numStages == 2 && bufferMode == "single")
+        module.walk([](scf::ForOp loop) { trySingleSlot(loop); });
+    }
 
-    if (numStages == 2 && (automatic || single))
-      module.walk([&](scf::ForOp loop) { trySingleSlot(loop, automatic); });
+    module->setAttr(
+        "hcug.fp8_lds_slots",
+        Builder(module.getContext()).getI32IntegerAttr(getFP8LdsSlots(module)));
   }
 };
 

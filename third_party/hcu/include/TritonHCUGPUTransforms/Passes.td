@@ -284,7 +284,11 @@ def TritonHCUGPUOptimizeFP8Staging : Pass<"tritonhcugpu-optimize-fp8-staging", "
   let description = [{
     Run after async wait counts are finalized. Mark copies with proven linear
     row offsets and, for eligible two-stage loops, reuse a single LDS slot
-    after all waves have read the previous tile.
+    after all waves have read the previous tile. Only single requests slot
+    reuse. If the proof fails, preserve the existing allocation. The runtime
+    checks total shared memory against the device limit before launch.
+    hcug.fp8_lds_slots reports the direct FP8 copy ring depth, or zero for
+    no such copy and -1 for mixed or unknown depths.
   }];
 
   let dependentDialects = ["mlir::arith::ArithDialect", "mlir::gpu::GPUDialect",
@@ -295,7 +299,7 @@ def TritonHCUGPUOptimizeFP8Staging : Pass<"tritonhcugpu-optimize-fp8-staging", "
     Option<"archGenerationName", "arch-generation-name", "std::string",
            "std::string{}", "GFX generation name of target device.">,
     Option<"bufferMode", "buffer-mode", "std::string", "std::string{}",
-           "FP8 GEMM buffer policy (default, sync, double, single or auto).">,
+           "FP8 GEMM buffer mode (default, sync, double or single).">,
     Option<"numStages", "num-stages", "int32_t", "2",
            "Number of stages used by the software pipeline.">
   ];

@@ -313,7 +313,7 @@ class HIPBackend(BaseBackend):
                      if k in opts and opts[k] is not None})
 
         mode = args.get("gemm_buffer_mode", "default")
-        if mode not in ("default", "sync", "double", "single", "auto"):
+        if mode not in ("default", "sync", "double", "single"):
             raise ValueError(f"Invalid gemm_buffer_mode: {mode}")
         wm = args.get("fp8_warps_m", 0)
         if wm and (wm < 1 or wm & (wm - 1) or args.get("num_warps", 4) % wm):
@@ -628,7 +628,7 @@ class HIPBackend(BaseBackend):
         fp8_layouts = (options.arch == "gfx938" and not options.wasp_enabled and options.warp_size == 64
                        and options.num_ctas == 1)
         mode = options.gemm_buffer_mode
-        fp8_affine = fp8_layouts and mode in ("double", "single", "auto")
+        fp8_affine = fp8_layouts and mode in ("double", "single")
         # Persist the read capability across TTGIR serialization for LLVM lowering.
         if fp8_layouts and options.lds_dot_operands:
             mod.set_attr("hcug.fp8_matrix_read", ir.builder(mod.context).get_unit_attr())
@@ -728,6 +728,8 @@ class HIPBackend(BaseBackend):
         if fp8_layouts:
             hcu.passes.ttgpuir.add_optimize_fp8_staging(pm, options.arch, mode, options.num_stages)
         pm.run(mod, 'make_ttgir')
+        if fp8_layouts:
+            metadata["fp8_lds_slots"] = mod.get_int_attr("hcug.fp8_lds_slots") or 0
         diagnostics = mod.get_operation().get_str_attr("hcug.async_load_diagnostics")
         if diagnostics:
             warnings.warn(diagnostics, UserWarning)
