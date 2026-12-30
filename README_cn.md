@@ -53,22 +53,22 @@ FlagTree 致力于打造多元 AI 芯片编译器及相关工具平台，发展�
 
 FlagTree 的扩展组件当前在部分后端可用：
 
-|后端|Triton<br>版本|[TLE<br>Lite](https://github.com/flagos-ai/FlagTree/wiki/TLE#32-tle-lite)|[TLE<br>Struct](https://github.com/flagos-ai/FlagTree/wiki/TLE#33-tle-struct)|[TLE<br>Raw](https://github.com/flagos-ai/FlagTree/wiki/TLE-Raw)|CommonIR|
-|:------|:------|:------|:------|:------|:------|
-|[nvidia](/third_party/nvidia/)|3.6|✅|✅|✅|✅|
-|[amd](/third_party/amd/)|3.6|✅|✅|||
-|[enflame](/third_party/enflame/)|3.6|✅|✅|✅|✅|
-|[iluvatar](/third_party/iluvatar/)|3.6|✅|✅|✅|✅|
-|[hcu](/third_party/hcu/)|3.6|✅|✅|✅|✅|
-|[mthreads](/third_party/mthreads/)|3.6|✅|✅||✅|
-|[thrive](/third_party/thrive/)|3.6|✅|✅|||
-|[metax](/third_party/metax/)|3.6|✅|✅||✅|
-|[sunrise](/third_party/sunrise/)|3.6|✅|✅|||
-|[xpu](/third_party/xpu/)|3.6||✅|✅||
-|[ppu](/third_party/ppu/)|3.6|✅|✅|✅||
-|[spacemit](/third_party/spacemit/)|3.6|✅||||
-|[tsingmicro](/third_party/tsingmicro/)|3.7|✅|✅|||
-|[ascend](/third_party/ascend/)|3.5||✅|✅|✅|
+|Backend|[TLE](https://github.com/flagos-ai/FlagTree/wiki/TLE)|[TLE<br>Raw](https://github.com/flagos-ai/FlagTree/wiki/TLE-Raw)|[CommonIR](https://github.com/flagos-ai/FlagTree/wiki/CommonIR)|[FlagOSTune](https://github.com/flagos-ai/FlagTree/wiki/FlagOSTune)|[FlagMega](https://github.com/flagos-ai/FlagMega/blob/main/docs/README.md)|[FlagPrism](https://github.com/flagos-ai/FlagPrism/blob/main/docs/CHIP_VENDOR_ADAPTATION_REQUIREMENTS.md)|AABS|
+|:------|:------|:------|:------|:------|:------|:------|:------|:------|
+|[nvidia](/third_party/nvidia/)|3.6|✅|✅|✅|✅|✅|✅|✅|
+|[amd](/third_party/amd/)|3.6|✅||||✅|✅|✅|
+|[enflame](/third_party/enflame/)|3.6|✅|✅|✅|||✅|✅|
+|[iluvatar](/third_party/iluvatar/)|3.6|✅|✅|✅||✅|✅|✅|
+|[hcu](/third_party/hcu/)|3.6|✅|✅|✅|✅||✅|✅|
+|[mthreads](/third_party/mthreads/)|3.6|✅||✅|✅||✅||
+|[thrive](/third_party/thrive/)|3.6|✅||||||✅|
+|[metax](/third_party/metax/)|3.6|✅||✅|✅|✅|✅|✅|
+|[sunrise](/third_party/sunrise/)|3.6|✅||||||✅|
+|[xpu](/third_party/xpu/)|3.6|✅|✅||||||
+|[ppu](/third_party/ppu/)|3.6|✅|✅||✅|||✅|
+|[spacemit](/third_party/spacemit/)|3.6|✅||||||✅|
+|[tsingmicro](/third_party/tsingmicro/)|3.7|✅||||||✅|
+|[ascend](/third_party/ascend/)|3.5|✅|✅|✅|✅|✅|✅||
 
 ## TLE（Triton Language Extensions）简介
 
@@ -100,10 +100,14 @@ TLE 的主要优势包括：
 ## 新特性
 
 * 2026/12/09 新增接入 [evas](/third_party/evas/) 后端（对应 Triton 3.6），加入 CI/CD。
+* 2026/11/30 新增 [FlagMega](https://github.com/flagos-ai/FlagMega)，加入多后端 CI。
 * 2026/11/12 新增接入 [intellifusion](https://github.com/flagos-ai/FlagTree/tree/triton_v3.8.x/third_party/intellifusion/) 后端（对应 Triton 3.8），加入 CI/CD。
 * 2026/09/10 [tsingmicro](/third_party/tsingmicro/) 后端升级到 Triton 3.6，加入 CI/CD。
 * 2026/08/21 [amd](/third_party/amd/) 后端支持 TLE，加入 CI/CD。
+* 2026/08/27 新增 [CommonIR](https://github.com/flagos-ai/FlagTree/wiki/CommonIR)。
 * 2026/08/18 新增接入 [spacemit](/third_party/spacemit/) 后端（对应 Triton 3.6），加入 CI/CD。
+* 2026/08/13 新增 [FlagPrism](https://github.com/flagos-ai/FlagPrism)。
+* 2026/08/06 新增 [FlagOSTune](https://github.com/flagos-ai/FlagTree/wiki/FlagOSTune)。
 * 2026/08/04 新增接入 [ppu](/third_party/ppu/) 后端（对应 Triton 3.6），加入 CI/CD。
 * 2026/07/07 新增接入 NVIDIA [tileir](/third_party/tileir/) 后端（对应 Triton 3.6），加入 CI/CD。
 * 2026/07/03 [iluvatar](/third_party/iluvatar/) 后端升级到 Triton 3.6，加入 CI/CD。
@@ -116,6 +120,7 @@ TLE 的主要优势包括：
 * 2026/06/01 新增接入 [damoacademy](/third_party/thrive/) 后端（对应 Triton 3.6），加入 CI/CD。
 * 2026/05/12 [mthreads](/third_party/mthreads/) 后端升级到 Triton 3.6，加入 CI/CD。
 * 2026/05/07 [hcu](/third_party/hcu/) 后端升级到 Triton 3.6，加入 CI/CD。
+* 2026/04/30 添加 AABS 组件 (自动调整块尺寸优化).
 * 2026/04/24 [mthreads](https://github.com/flagos-ai/FlagTree/tree/triton_v3.2.x/third_party/mthreads/) 后端升级到 Triton 3.2，加入 CI/CD。
 * 2026/04/17 [enflame](/third_party/enflame/) 后端升级到 Triton 3.6，加入 CI/CD。
 * 2026/03/13 [enflame](https://github.com/flagos-ai/FlagTree/tree/triton_v3.5.x/third_party/enflame/) 后端升级到 Triton 3.5，加入 CI/CD。
