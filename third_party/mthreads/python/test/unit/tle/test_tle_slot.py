@@ -4,6 +4,7 @@ import re
 
 import pytest
 import triton
+import triton.experimental.tle as tle_api
 import triton.language as tl
 import triton.experimental.tle.language as tle
 from triton.compiler import ASTSource
@@ -12,6 +13,11 @@ from triton.compiler.errors import CompilationError
 from test_tle_utils import musa_target, mthreads_backend, require_mthreads_libtriton
 
 require_mthreads_libtriton()
+
+
+def test_tle_buffered_tensor_slot_is_advertised():
+    assert tle_api.is_tle_supported("gpu.buffered_tensor.slot")
+    assert tle_api.is_tle_supported(tle.gpu.buffered_tensor.slot)
 
 
 @triton.jit

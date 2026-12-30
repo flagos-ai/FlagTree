@@ -45,8 +45,11 @@ def TTX_GM2LMOp : TTX_Op<"gm2lm", [AttrSizedOperandSegments,
       SI32Attr:$offsetState, SI32Attr:$fixedStride, SI64Attr:$rowLen,
       SI64Attr:$rowStride, SI32Attr:$lrie, SI32Attr:$tensorColSize,
       BoolAttr:$SVOpt, TT_SyncAttr:$syncMode, BoolAttr:$atomicSim,
-      BoolAttr:$cache, BoolAttr:$handwrittenOffsetState);
+      BoolAttr:$cache, BoolAttr:$handwrittenOffsetState,
+      // Lane spacing of possible run starts in a masked row gather.
+      OptionalAttr<SI64Attr>:$restartAlign);
   let results = (outs TT_PtrLike:$result);
+  let hasVerifier = 1;
 }
 
 def TTX_LM2GMOp : TTX_Op<"lm2gm", [AttrSizedOperandSegments,
@@ -79,6 +82,7 @@ def TTX_GM2LMMaskOp
       TT_SyncAttr:$syncMode, BoolAttr:$atomicSim, BoolAttr:$cache,
       BoolAttr:$handwrittenOffsetState);
   let results = (outs TT_PtrLike:$result);
+  let hasVerifier = 1;
 }
 
 def TTX_LM2GMMaskOp
@@ -136,6 +140,25 @@ def TTX_LoadScalarIndexedOp
                 "index and broadcast it to the result tensor";
   let arguments = (ins TT_PtrLike:$ptr, TT_Int:$index, TT_SyncAttr:$syncMode);
   let results = (outs TT_Type:$result);
+}
+
+def TTX_LoadPeriodicSMOp : TTX_Op<"load_periodic_sm",
+                                  [MemoryEffects<[MemRead]>]> {
+    let summary = "load a periodic slice from a cluster-shared SM buffer";
+    let description = [{
+      Reads a periodic slice `ptr[(coreBase + index * iterElems + k) % period]`
+      from a cluster-shared SM buffer (addrspace 2) staged once outside the
+      grid loop. Emits vectorized addrspace(2) loads when `period` and
+      `srcElemsPerCore` are multiples of the SIMD vector width, falling back to
+      scalar SM loads otherwise.
+    }];
+    let arguments = (ins TT_Ptr:$ptr,
+                     Optional<TT_Int>:$index,
+                     I64Attr:$period,
+                     I64Attr:$srcElemsPerCore,
+                     I64Attr:$coresPerGroup,
+                     TT_SyncAttr:$syncMode);
+    let results = (outs TTX_Type:$result);
 }
 
 def TTX_StoreOp
@@ -357,7 +380,7 @@ def TTX_VSelectOp : TTX_Op<"vselect"> {
   let results = (outs TTX_VectorLike:$result);
 }
 
-def TTX_VExtFOp : TTX_Op<"vextf"> {
+def TTX_VExtFOp : TTX_Op<"vextf", [Pure]> {
   let summary = "vextf";
   let arguments = (ins TTX_VectorLike:$value);
   let results = (outs TTX_VectorLike:$result);
@@ -422,7 +445,7 @@ def TTX_ExtractOp : TTX_Op<"extract"> {
   let results = (outs TTX_Type:$result);
 }
 
-def TTX_ExtractSliceOp : TTX_Op<"extract_slice"> {
+def TTX_ExtractSliceOp : TTX_Op<"extract_slice", [Pure]> {
   let summary = "extract slice a part of elements from the tensor";
   let description = [{
         Returns an 1D int32.

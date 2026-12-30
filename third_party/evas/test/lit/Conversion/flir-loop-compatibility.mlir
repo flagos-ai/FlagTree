@@ -31,3 +31,53 @@ module {
     tt.return
   }
 }
+
+// -----
+
+// Loop-carried integer tensors enter FLIR's pointer-tuple decomposition; the
+// source materialization must preserve tuple types across LLVM >= 22
+// DialectConversion assertions and fold away cleanly before lowering.
+// CHECK-LABEL: func.func @loop_carried_int_tensor_accumulator
+// CHECK: scf.for
+// CHECK: linalg.reduce
+// CHECK: linalg.add
+// CHECK: scf.yield {{.*}} : tensor<1xi32>
+// CHECK: kernel.ev_scatter
+module {
+  tt.func public @loop_carried_int_tensor_accumulator(
+      %in: !tt.ptr<i32> {tt.divisibility = 16 : i32},
+      %out: !tt.ptr<i32> {tt.divisibility = 16 : i32},
+      %n: i32, %target: i32) {
+    %cst = arith.constant dense<0> : tensor<1xi32>
+    %c256_i32 = arith.constant 256 : i32
+    %cst_neg = arith.constant dense<-1> : tensor<256xi32>
+    %c0_i32 = arith.constant 0 : i32
+    %pid = tt.get_program_id x : i32
+    %range = tt.make_range {end = 256 : i32, start = 0 : i32} : tensor<256xi32>
+    %n_splat = tt.splat %n : i32 -> tensor<256xi32>
+    %in_splat = tt.splat %in : !tt.ptr<i32> -> tensor<256x!tt.ptr<i32>>
+    %target_splat = tt.splat %target : i32 -> tensor<256xi32>
+    %total = scf.for %i = %c0_i32 to %n step %c256_i32 iter_args(%acc = %cst) -> (tensor<1xi32>) : i32 {
+      %i_splat = tt.splat %i : i32 -> tensor<256xi32>
+      %offs = arith.addi %i_splat, %range : tensor<256xi32>
+      %mask = arith.cmpi slt, %offs, %n_splat : tensor<256xi32>
+      %ptrs = tt.addptr %in_splat, %offs : tensor<256x!tt.ptr<i32>>, tensor<256xi32>
+      %vals = tt.load %ptrs, %mask, %cst_neg : tensor<256x!tt.ptr<i32>>
+      %eq = arith.cmpi eq, %vals, %target_splat : tensor<256xi32>
+      %hit = arith.andi %mask, %eq : tensor<256xi1>
+      %hit_i32 = arith.extui %hit : tensor<256xi1> to tensor<256xi32>
+      %sum = "tt.reduce"(%hit_i32) <{axis = 0 : i32}> ({
+      ^bb0(%lhs: i32, %rhs: i32):
+        %add = arith.addi %lhs, %rhs : i32
+        tt.reduce.return %add : i32
+      }) : (tensor<256xi32>) -> i32
+      %sum_1 = tt.splat %sum : i32 -> tensor<1xi32>
+      %next = arith.addi %acc, %sum_1 : tensor<1xi32>
+      scf.yield %next : tensor<1xi32>
+    }
+    %out_ptr = tt.addptr %out, %pid : !tt.ptr<i32>, i32
+    %out_vec = tt.splat %out_ptr : !tt.ptr<i32> -> tensor<1x!tt.ptr<i32>>
+    tt.store %out_vec, %total : tensor<1x!tt.ptr<i32>>
+    tt.return
+  }
+}

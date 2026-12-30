@@ -55,7 +55,7 @@ def get_autotune_config():
     ]
 
 
-@dialect(name="cuda", file=Path(__file__).parent / "03-matrix-multiplication.cu")
+@dialect(name="cuda", file=Path(__file__).parent / "03-matrix-multiplication.cu", extern_func_name="MatMul")
 def edsl(*args, **kwargs):
     ...
 
