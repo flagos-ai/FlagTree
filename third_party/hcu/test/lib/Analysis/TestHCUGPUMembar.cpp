@@ -1,9 +1,9 @@
 #include "TritonHCUGPUToLLVM/MembarUtility.h"
-#include "hcu/lib/TritonHCUGPUToLLVM/AsyncUtility.h"
+#include "hcu/lib/TritonHCUGPUToLLVM/TargetInfo.h"
 #include "mlir/Pass/Pass.h"
-#include "mlir/Transforms/DialectConversion.h"
 #include "triton/Analysis/Allocation.h"
-#include "triton/Analysis/Membar.h"
+#include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include <cassert>
 
 using namespace mlir;
 
@@ -22,7 +22,6 @@ struct TestHCUGPUMembarPass
 
   void runOnOperation() override {
     ModuleOp moduleOp = getOperation();
-    triton::HCU::annotateLocalLoadsSyncedViaAsyncWait(moduleOp);
     // Print all ops after membar pass
     ModuleAllocation allocation(moduleOp);
     // Expose actual allocation intervals only for operations marked by a test.
@@ -56,8 +55,13 @@ struct TestHCUGPUMembarPass
             builder.getI64IntegerAttr(funcAllocation->getAllocatedSize(id)));
       });
     });
-    ModuleMembarAnalysis membarPass(&allocation, triton::HCU::membarFilter);
-    membarPass.run();
+    auto target = moduleOp->getAttrOfType<StringAttr>("ttg.target");
+    bool annotateAsyncLoads =
+        target && target.getValue().starts_with("hip:") &&
+        triton::HCU::TargetInfo(target.getValue().drop_front(4).str())
+            .requiresAliasInfoForAsyncOps();
+    triton::HCU::prepareMembarAnalysis(moduleOp, annotateAsyncLoads);
+    triton::HCU::runMembarAnalysis(allocation);
   }
 };
 

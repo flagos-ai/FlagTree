@@ -91,6 +91,9 @@ class ReplaceLowering(Exception):
 
 class BaseBackend(metaclass=ABCMeta):
     supports_native_tensor_specialization = True
+    # Legacy-only allowlist for names consumed by parse_options or safe to
+    # ignore. Each entry bypasses keyword validation and can hide caller mistakes.
+    legacy_launch_options = frozenset()
 
     def __init__(self, target: GPUTarget) -> None:
         self.target = target

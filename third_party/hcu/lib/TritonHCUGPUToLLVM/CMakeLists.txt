@@ -40,6 +40,7 @@ add_triton_library(TritonHCUGPUToLLVM
     UpcastMXFPToLLVM.cpp
     Fp4ToFpOpToLLVM.cpp
     MembarUtility.cpp
+    PhysicalSharedRegions.cpp
     WaitCntHCUUtility.cpp
     ScalarizePackedFOps.cpp
     TDMUtility.cpp
@@ -50,6 +51,7 @@ add_triton_library(TritonHCUGPUToLLVM
     MlsOpToLLVM.cpp
     ConvertWarpSpecializeToLLVM.cpp
     SetFuncInlineAttrs.cpp
+    LLVMModuleTransforms.cpp
 
     DEPENDS
     TritonHCUGPUConversionPassIncGen
@@ -59,7 +61,10 @@ add_triton_library(TritonHCUGPUToLLVM
     TritonGPUToLLVM
     TritonHCUGPUIR
     ${_TLE_LIBS}
+    LLVMAnalysis
     LLVMCore
+    LLVMIRReader
+    LLVMTransformUtils
     LLVMPasses
     LLVMSupport
 )

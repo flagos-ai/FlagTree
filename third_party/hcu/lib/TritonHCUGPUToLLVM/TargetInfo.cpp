@@ -643,7 +643,12 @@ bool TargetInfo::requiresAliasInfoForAsyncOps() const {
   }
 }
 
-bool TargetInfo::supportsDirectToLdsLoadBitWidth(int bitWidth) const {
+bool TargetInfo::supportsDirectToLdsLoadBitWidth(int bitWidth,
+                                                 bool isBuffer) const {
+  // gfx936 supports wide BUFFER-to-LDS. Generic GLOBAL-to-LDS keeps the
+  // CDNA3 widths below; the two opcodes have different selector support.
+  if (isBuffer && getArch() == "gfx936")
+    return llvm::is_contained({32, 64, 128}, bitWidth);
   switch (getISAFamily()) {
   case ISAFamily::CDNA3:
     // The gfx938 buffer-descriptor path issues dwordx2/dwordx4 to LDS too.

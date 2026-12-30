@@ -55,8 +55,19 @@ namespace {
 // alignment, and the layout mapping from global to shared memory addresses.
 int getNumberOfLoadInstructions(RankedTensorType srcTy, ttg::MemDescType dstTy,
                                 Value mask, int contig,
-                                ModuleAxisInfoAnalysis &axisInfo) {
+                                ModuleAxisInfoAnalysis &axisInfo,
+                                bool countOnlyWaveUniformIssues) {
   LinearLayout srcLayout = tt::gpu::toLinearLayout(srcTy);
+  if (countOnlyWaveUniformIssues) {
+    // Direct-to-LDS lowering predicates out redundant threads. A free warp
+    // or CTA bit can make an entire wave skip the instruction. A free lane bit
+    // alone leaves at least one active lane in every otherwise active wave.
+    auto freeMasks = srcLayout.getFreeVariableMasks();
+    auto *ctx = srcTy.getContext();
+    if (freeMasks.lookup(StringAttr::get(ctx, "warp")) ||
+        freeMasks.lookup(StringAttr::get(ctx, "block")))
+      return 0;
+  }
   LinearLayout sharedLayout;
   if (auto paddedEnc = dyn_cast<triton::gpu::PaddedSharedEncodingAttr>(
           dstTy.getEncoding())) {
@@ -86,16 +97,17 @@ int getOpNumberOfAsyncLoadInstructions(Operation *op,
                                        bool emitRemarkOnNonAsyncOp) {
   if (auto copyOp = dyn_cast<ttg::AsyncCopyGlobalToLocalOp>(op)) {
     int contig = LLVM::HCU::getVectorSize(copyOp.getSrc(), axisInfo);
-    return getNumberOfLoadInstructions(copyOp.getSrc().getType(),
-                                       copyOp.getResult().getType(),
-                                       copyOp.getMask(), contig, axisInfo);
+    return getNumberOfLoadInstructions(
+        copyOp.getSrc().getType(), copyOp.getResult().getType(),
+        copyOp.getMask(), contig, axisInfo, targetInfo.getArch() == "gfx936");
   } else if (auto bufferOp = dyn_cast<hcugpu::BufferLoadToLocalOp>(op)) {
     auto ptrType = cast<RankedTensorType>(LLVM::HCU::getPointerTypeWithShape(
         bufferOp.getPtr(), bufferOp.getOffsets()));
     int contig = LLVM::HCU::getVectorSize(bufferOp.getPtr(),
                                           bufferOp.getOffsets(), axisInfo);
     return getNumberOfLoadInstructions(ptrType, bufferOp.getDest().getType(),
-                                       bufferOp.getMask(), contig, axisInfo);
+                                       bufferOp.getMask(), contig, axisInfo,
+                                       targetInfo.getArch() == "gfx936");
   } else if (emitRemarkOnNonAsyncOp) {
     SmallVector<mlir::MemoryEffects::EffectInstance> effects;
     if (auto memEffectIface = dyn_cast<MemoryEffectOpInterface>(op))

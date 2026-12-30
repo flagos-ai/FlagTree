@@ -5,6 +5,7 @@ TLE_SUPPORTED_PRIMITIVES = [
     "raw.call_smem",
 
     ## TLE-Lite
+    "load",
     "range",
     "extract_tile",
     "cumsum",
