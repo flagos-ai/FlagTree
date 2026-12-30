@@ -56,7 +56,7 @@ FlagTree 的扩展组件当前在部分后端可用：
 |Backend|Triton|[TLE](https://github.com/flagos-ai/FlagTree/wiki/TLE)|[TLE<br>Raw](https://github.com/flagos-ai/FlagTree/wiki/TLE-Raw)|[CommonIR](https://github.com/flagos-ai/FlagTree/wiki/CommonIR)|[FlagOSTune](https://github.com/flagos-ai/FlagTree/wiki/FlagOSTune)|[FlagMega](https://github.com/flagos-ai/FlagMega/blob/main/docs/README.md)|[FlagPrism](https://github.com/flagos-ai/FlagPrism/blob/main/docs/CHIP_VENDOR_ADAPTATION_REQUIREMENTS.md)|AABS|
 |:------|:------|:------|:------|:------|:------|:------|:------|:------|
 |[nvidia](/third_party/nvidia/)|3.6|✅|✅|✅|✅|✅|✅|✅|
-|[amd](/third_party/amd/)|3.6|✅||||✅|✅|✅|
+|[amd](/third_party/amd/)|3.6|✅||✅||✅|✅|✅|
 |[enflame](/third_party/enflame/)|3.6|✅|✅|✅|||✅|✅|
 |[iluvatar](/third_party/iluvatar/)|3.6|✅|✅|✅||✅|✅|✅|
 |[hcu](/third_party/hcu/)|3.6|✅|✅|✅|✅||✅|✅|
@@ -65,7 +65,7 @@ FlagTree 的扩展组件当前在部分后端可用：
 |[metax](/third_party/metax/)|3.6|✅||✅|✅|✅|✅|✅|
 |[sunrise](/third_party/sunrise/)|3.6|✅||||||✅|
 |[xpu](/third_party/xpu/)|3.6|✅|✅||||||
-|[ppu](/third_party/ppu/)|3.6|✅|✅||✅|||✅|
+|[ppu](/third_party/ppu/)|3.6|✅|✅|✅|✅|||✅|
 |[spacemit](/third_party/spacemit/)|3.6|✅||||||✅|
 |[tsingmicro](/third_party/tsingmicro/)|3.7|✅||||||✅|
 |[ascend](/third_party/ascend/)|3.5|✅|✅|✅|✅|✅|✅||
