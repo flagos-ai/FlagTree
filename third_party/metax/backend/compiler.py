@@ -18,6 +18,11 @@ except ImportError:
     enable_mctle = False
 from triton import knobs
 
+try:
+    from .distributed import Distributed
+except ImportError:  # pragma: no cover - backends built without FlagCX
+    Distributed = None
+
 from dataclasses import dataclass, field
 import functools
 from typing import Any, Dict, Tuple, Optional
@@ -242,12 +247,18 @@ class MACAOptions:
             env_libdevice_path = os.getenv("TRITON_LIBDEVICE_PATH", None)
             libdevice_path = env_libdevice_path if env_libdevice_path is not None else default_libdir + '/maca_mathlib.bc'
             extern_libs['libdevice'] = libdevice_path
+        # flagtree tle distributed: link libflagcx_device.bc when the FlagCX
+        # runtime is available; the lowering emits flagcxDev* calls.
+        if Distributed is not None and "flagcx" not in extern_libs:
+            extern_libs.update(Distributed().get_extern_libs())
         object.__setattr__(self, 'extern_libs', tuple(extern_libs.items()))
         assert self.num_warps > 0 and (self.num_warps & (self.num_warps - 1)) == 0, \
                "num_warps must be a power of 2"
 
     def hash(self):
         hash_dict = dict(self.__dict__)
+        if hash_dict.get("extern_libs"):
+            hash_dict["extern_libs"] = tuple((k, file_hash(v)) for k, v in sorted(hash_dict["extern_libs"]))
         key = "_".join([f"{name}-{val}" for name, val in sorted(hash_dict.items())])
         return hashlib.sha256(key.encode("utf-8")).hexdigest()
 

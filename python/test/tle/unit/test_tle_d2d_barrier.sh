@@ -20,13 +20,13 @@ if [ -n "${FLAGCX_PATH:-}" ]; then
 fi
 export FLAGCX_MEM_ENABLE=1
 export FLAGCX_VMM_ENABLE="${FLAGCX_VMM_ENABLE:-0}"
-# MUSA ASYMMETRIC/IPC windows need P2P; other backends keep historical default.
+# Backends whose windows only have a node-local data path (MUSA, HCU, MetaX)
+# need P2P enabled; the rest keep the historical default of forcing the network.
 if [ -z "${FLAGCX_P2P_DISABLE+x}" ]; then
-    if [ "${FLAGTREE_BACKEND:-}" = "mthreads" ]; then
-        export FLAGCX_P2P_DISABLE=0
-    else
-        export FLAGCX_P2P_DISABLE=1
-    fi
+    case "${FLAGTREE_BACKEND:-}" in
+        mthreads | hcu | metax) export FLAGCX_P2P_DISABLE=0 ;;
+        *) export FLAGCX_P2P_DISABLE=1 ;;
+    esac
 fi
 #export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 # Need to preload customized gloo library specified for FlagCX linkage
