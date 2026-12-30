@@ -200,7 +200,7 @@ class DependenciesFinder(ast.NodeVisitor):
         lhs_name = getattr(lhs, "__name__", "")
         if lhs is None or lhs_name in self.supported_modules:
             return None
-        ret = getattr(lhs, node.attr)
+        ret = getattr(lhs, node.attr, None)
         self.record_reference(ret)
         return ret
 
@@ -242,13 +242,11 @@ class DependenciesFinder(ast.NodeVisitor):
         visit_defaults(node.defaults)
 
     def visitAssnTarget(self, node):
-        # Target is either a single string, or a list of strings (if the assn
-        # target is a tuple).
-        target = self.visit(node)
-        if isinstance(target, list):
-            self.local_names |= set(target)
+        if isinstance(node, ast.Tuple):
+            for elt in node.elts:
+                self.visitAssnTarget(elt)
         else:
-            self.local_names.add(target)
+            self.local_names.add(self.visit(node))
 
     def visit_Assign(self, node):
         if len(node.targets) != 1:
@@ -399,12 +397,17 @@ def serialize_specialization_data(name, signature, constants, attrs, options, ke
     return serialized_obj
 
 
-def _specialize_xpu_argument(backend, arg, is_const, specialize, align):
+def _specialize_xpu_argument(backend, arg, is_const, specialize, align, annotated_int=False):
     if isinstance(arg, DistributedRtContext):
         # Match the context's indexing order (DevMem, DevComm). Keep both
         # handles in the kernel signature and out of the specialization key.
         return ("i64", "i64"), (None, None)
-    return native_specialize_impl(backend, arg, is_const, specialize, align)
+    result = native_specialize_impl(backend, arg, is_const, specialize, align)
+    # An annotation replaces the native "constexpr" type. Preserve the unit
+    # value as a string specialization key so _pack_args passes it to parse_attr.
+    if annotated_int and specialize and result == ("constexpr", 1):
+        return result[0], "E"
+    return result
 
 
 def create_function_from_signature(sig, kparams, backend):
@@ -432,6 +435,8 @@ def create_function_from_signature(sig, kparams, backend):
                         # we do not specialize non-constexpr floats and bools:
                         specialize = False
                 if specialize:
+                    if backend.binary_ext == "xpubin" and kp.annotation_type in ("i32", "i64", "u32", "u64"):
+                        ret = f"specialize_impl(backend, {name}, {is_const}, {specialize}, {align}, True)"
                     specialization.append(f'("{kp.annotation_type}",) + {ret}[1:]')
                 else:
                     # skip runtime specialization:
@@ -723,7 +728,7 @@ class JITFunction(JITCallable, KernelInterface[T]):
         constexprs = find_paths_if(sigvals, lambda _, val: val == "constexpr")
         constexprs = {path: get_iterable_path(list(bound_args.values()), path) for path in constexprs}
         # attributes
-        attrvals = [x[1] for x in specialization]
+        attrvals = ["" if ty == "constexpr" else attr for ty, attr in specialization]
         attrs = find_paths_if(attrvals, lambda _, x: isinstance(x, str))
         attrs = {k: backend.parse_attr(get_iterable_path(attrvals, k)) for k in attrs}
 
@@ -742,13 +747,17 @@ class JITFunction(JITCallable, KernelInterface[T]):
             hook(*args, **kwargs)
 
         kernel_cache, kernel_key_cache, target, backend, binder = self.device_caches[device]
-        # XPU bakes the launch grid into XPUOptions during compilation. Keep
-        # compilation metadata consistent with the grid used at launch.
-        if backend.binary_ext == 'xpubin':
-            kwargs['grid'] = grid
         # specialization is list[tuple[str, Any]], where first element of tuple is
         # the type and the second parameter is the 'specialization' value.
         bound_args, specialization, options = binder(*args, **kwargs)
+        if backend.binary_ext == 'xpubin':
+            # Cache and launch with the resolved grid, including bound defaults.
+            if callable(grid):
+                grid = grid(bound_args)
+            if grid is not None:
+                grid = tuple(grid)
+            kwargs['grid'] = grid
+            options['grid'] = grid
 
         key = compute_cache_key(kernel_key_cache, specialization, options)
         kernel = kernel_cache.get(key, None)
@@ -814,7 +823,7 @@ class JITFunction(JITCallable, KernelInterface[T]):
         `debug` / `instrumentation_mode` knob change.
         """
         fallback = lambda *args, **kwargs: self.run(grid=grid, warmup=False, *args, **kwargs)  # noqa: E731
-        if knobs.runtime.disable_launch_fast_path:
+        if knobs.runtime.disable_launch_fast_path or callable(grid):
             return fallback
         try:
             launcher = self._bound_launchers.get(grid)

@@ -32,7 +32,7 @@ macro(flagtree_configure_options)
   if(DEFINED ENV{FLAGTREE_COMMON_IR})
     set(FLAGTREE_COMMON_IR_ENABLED "$ENV{FLAGTREE_COMMON_IR}")
   elseif(NOT DEFINED FLAGTREE_COMMON_IR_ENABLED)
-    if(FLAGTREE_BACKEND MATCHES "^(ascend|enflame|hcu|iluvatar|metax|mthreads|tsingmicro)$")
+    if(FLAGTREE_BACKEND MATCHES "^(amd|ascend|enflame|hcu|iluvatar|metax|mthreads|ppu|tsingmicro)$")
       set(FLAGTREE_COMMON_IR_ENABLED ON)
     else()
       set(FLAGTREE_COMMON_IR_ENABLED OFF)
@@ -180,7 +180,7 @@ endmacro()
 macro(flagtree_configure_flagprism)
   set(_flagprism_default OFF)
   # FlagPrism: enable the external tools for supported backends.
-  if(FLAGTREE_BACKEND MATCHES "^(ascend|iluvatar|mthreads|enflame|metax|hcu)$")
+  if(FLAGTREE_BACKEND MATCHES "^(ascend|iluvatar|mthreads|enflame|metax|hcu|amd)$")
     set(_flagprism_default ON)
   endif()
   option(TRITON_BUILD_FLAGPRISM
@@ -190,10 +190,10 @@ macro(flagtree_configure_flagprism)
   if(TRITON_BUILD_FLAGPRISM)
     # FlagPrism: allow the default NVIDIA build and supported named backends.
     if(FLAGTREE_BACKEND AND
-       NOT FLAGTREE_BACKEND MATCHES "^(ascend|iluvatar|mthreads|enflame|metax|hcu)$")
+       NOT FLAGTREE_BACKEND MATCHES "^(ascend|iluvatar|mthreads|enflame|metax|hcu|amd)$")
       message(FATAL_ERROR
         "TRITON_BUILD_FLAGPRISM is only supported when "
-        "FLAGTREE_BACKEND is ascend, iluvatar, mthreads, enflame, metax, or hcu.")
+        "FLAGTREE_BACKEND is ascend, iluvatar, mthreads, enflame, metax, hcu, or amd.")
     endif()
     if(TRITON_BUILD_PROTON)
       message(FATAL_ERROR

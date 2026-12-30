@@ -657,3 +657,68 @@ def test_detached_inference_views_stage_safely_and_block_write_overlap(env, monk
             dict(supported=True, roles=["r", "w"]),
             runtime,
         )
+
+
+def test_borrow_local_cross_die_only_during_graph_capture(env, monkeypatch):
+    """Complete single-die buffers borrow cross-die during LPU graph capture only."""
+    torch = pytest.importorskip("torch")
+    TorchBufferRuntime = env.buffer_bridge.TorchBufferRuntime
+
+    capturing = {"value": False}
+    monkeypatch.setattr(
+        torch,
+        "lpu",
+        SimpleNamespace(is_current_stream_capturing=lambda: capturing["value"]),
+        raising=False,
+    )
+
+    runtime = TorchBufferRuntime.__new__(TorchBufferRuntime)
+    runtime.torch = torch
+
+    root = torch.arange(16, dtype=torch.float32)
+    desc = env.buffer_bridge.BufferDescriptor(
+        tensor=root,
+        root=root,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+        shape=(16, ),
+        strides=(1, ),
+        itemsize=4,
+        offset_bytes=0,
+        root_bytes=64,
+        storage_key=(0, ((root.data_ptr(), 64), )),
+        physical_ranges=((root.data_ptr(), root.data_ptr() + 64), ),
+        split_dim=-1,
+        affinity=0,
+        pieces=(root, ),
+        detached_view=False,
+    )
+    detached_desc = env.buffer_bridge.BufferDescriptor(
+        tensor=root,
+        root=root,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+        shape=(16, ),
+        strides=(1, ),
+        itemsize=4,
+        offset_bytes=0,
+        root_bytes=64,
+        storage_key=(0, "detached"),
+        physical_ranges=((root.data_ptr(), root.data_ptr() + 64), ),
+        split_dim=-1,
+        affinity=0,
+        pieces=(),
+        detached_view=True,
+    )
+
+    # Non-capturing: same die borrows, cross-die returns None.
+    assert runtime.borrow_local(desc, 0, 8, 0) is not None
+    assert runtime.borrow_local(desc, 8, 16, 1) is None
+
+    # During capture: cross-die borrows complete single-die buffer directly,
+    # while detached views remain non-borrowable.
+    capturing["value"] = True
+    borrowed = runtime.borrow_local(desc, 8, 16, 1)
+    assert borrowed is not None
+    assert borrowed.tolist() == list(range(8, 16))
+    assert runtime.borrow_local(detached_desc, 8, 16, 1) is None

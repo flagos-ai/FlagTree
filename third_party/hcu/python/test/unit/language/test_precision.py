@@ -554,7 +554,7 @@ def test_hcu_dot_forced_instruction_tile(m, nonkdim, native, fresh_triton_cache)
 
 @pytest.mark.parametrize("arch", ["gfx936", "gfx938"])
 @pytest.mark.parametrize("out", ["i32", "fp64"])
-def test_hcu_fp8_dot_invalid_output(arch, out):
+def test_hcu_fp8_dot_invalid_output(arch, out, fresh_triton_cache):
     source = ASTSource(precision_dot, {"A": "*fp8e4nv", "B": "*fp8e4nv", "C": "*" + out},
                        constexprs={"ACC": None, "M": 32, "N": 32, "K": 32, "B_COLUMN": False})
     with pytest.raises(triton.CompilationError, match=r"fp8e4nv x fp8e4nv.*requires out_dtype fp16 or fp32"):
@@ -872,7 +872,7 @@ def test_hcu_integer_scaled_wrong_storage(fresh_triton_cache):
 
 @pytest.mark.parametrize("storage_bytes,async_native", [(2**31 - 1, True), (2**31, False)])
 def test_hcu_tle_storage_boundary_values(storage_bytes, async_native, device, fresh_triton_cache):
-    if triton.runtime.driver.active.get_current_target().arch != "gfx936":
+    if triton.runtime.driver.active.get_current_target().arch.split(":")[0].lower() != "gfx936":
         pytest.skip("gfx936 buffer-to-LDS specialization")
     # Exercise the launcher's ptr_range ABI without allocating 2 GiB for a 4 KiB read.
     from triton.runtime.jit import TensorWrapper
@@ -880,6 +880,7 @@ def test_hcu_tle_storage_boundary_values(storage_bytes, async_native, device, fr
     src = TensorWrapper(host.to(device), tl.int32)
     src.ptr_range = lambda: storage_bytes
     dst = torch.full((1056, ), -1, dtype=torch.int32, device=device)
+    precision_tle_copy.device_caches.clear()
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         kernel = precision_tle_copy[(1, )](src, dst[16:-16], 1021, 1, True, num_warps=4, num_stages=1)
@@ -940,6 +941,7 @@ def test_hcu_fp8_dot_values(dtype_a, dtype_b, inner, with_acc, column_b, device,
     expected = (a.double() @ b.double() + (acc.double() if with_acc else 0)).float()
     physical_b = b.T.contiguous() if column_b else b
     output = torch.full((256 + 32, ), 1234.5, device=device)
+    precision_dot.device_caches.clear()
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         compiled = precision_dot[(1, )](a.to(device), physical_b.to(device), acc.to(device) if with_acc else None,
@@ -1097,7 +1099,7 @@ def test_hcu_int4_quantize_values(dtype, device):
 
 @pytest.mark.parametrize("axis_a,axis_b", [(1, 0), (1, 1), (0, 0), (0, 1)])
 @pytest.mark.parametrize("with_acc", [False, True])
-def test_hcu_int4_dot_values(axis_a, axis_b, with_acc, device):
+def test_hcu_int4_dot_values(axis_a, axis_b, with_acc, device, fresh_triton_cache):
     generator = torch.Generator().manual_seed(1493)
     a = torch.randint(-8, 8, (16, 32), generator=generator)
     b = torch.randint(-8, 8, (32, 16), generator=generator)
@@ -1112,6 +1114,7 @@ def test_hcu_int4_dot_values(axis_a, axis_b, with_acc, device):
     acc[0, 0], acc[0, 1] = 2**31 - 1, -(2**31)
     expected = (a @ b + (acc.long() if with_acc else 0)).to(torch.int32)
     output = torch.full((16 * 16 + 32, ), 42, dtype=torch.int32, device=device)
+    precision_int4_dot.device_caches.clear()
     with pytest.warns(UserWarning, match="software unpacking"):
         compiled = precision_int4_dot[(1, )](data[0], data[1], acc.to(device) if with_acc else None, output[16:-16], 16,
                                              16, 32, axis_a, axis_b, num_warps=4, num_stages=1)
