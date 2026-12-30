@@ -18,7 +18,6 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-
 """Compare FlagGems latency in baseline/candidate benchmark result directories.
 
 Read per-GPU benchmark_result.json, not the human-oriented aggregate summaries.
@@ -34,7 +33,6 @@ import sys
 from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-
 
 REPORT_BASENAME = "compare_report"
 REPORT_SCHEMA = "flagtree.gems-benchmark-comparison/v1"
@@ -55,10 +53,8 @@ class Workload:
 
     def label(self) -> str:
         metadata = "" if self.case_metadata == "null" else f" | metadata={self.case_metadata}"
-        return (
-            f"{self.operator} | dtype={self.dtype} | mode={self.mode} | "
-            f"level={self.level} | shape={self.shape_detail}{metadata}"
-        )
+        return (f"{self.operator} | dtype={self.dtype} | mode={self.mode} | "
+                f"level={self.level} | shape={self.shape_detail}{metadata}")
 
 
 @dataclass
@@ -203,7 +199,8 @@ def load_run(run_path: Path) -> tuple[dict | None, dict[Workload, Measurement], 
     compatibility["triton"] = None
 
     for worker in workers:
-        if not isinstance(worker, dict) or isinstance(worker.get("gpu_id"), bool) or not isinstance(worker.get("gpu_id"), int):
+        if not isinstance(worker, dict) or isinstance(worker.get("gpu_id"),
+                                                      bool) or not isinstance(worker.get("gpu_id"), int):
             errors.append("Worker lacks an integer gpu_id")
             continue
         device_id = f"gpu_{worker['gpu_id']}"
@@ -222,10 +219,8 @@ def load_run(run_path: Path) -> tuple[dict | None, dict[Workload, Measurement], 
             Path(device_id) / "environment.json",
         )
         if not worker.get("success"):
-            errors.append(
-                f"{device_id} execution failed: exit={worker.get('pytest_exit_code')}, "
-                f"error={worker.get('report_error')}, missing={worker.get('operators_missing')}"
-            )
+            errors.append(f"{device_id} execution failed: exit={worker.get('pytest_exit_code')}, "
+                          f"error={worker.get('report_error')}, missing={worker.get('operators_missing')}")
         try:
             raw = read_json(report_path)
             metadata = read_json(env_path)
@@ -263,10 +258,8 @@ def load_run(run_path: Path) -> tuple[dict | None, dict[Workload, Measurement], 
                 errors.append(f"Invalid operator entry: {device_id}/{operator}")
                 continue
             if operator_data.get("result") != "passed":
-                errors.append(
-                    f"Non-passed operator {device_id}/{operator}: "
-                    f"result={operator_data.get('result')}, reason={operator_data.get('reason')}"
-                )
+                errors.append(f"Non-passed operator {device_id}/{operator}: "
+                              f"result={operator_data.get('result')}, reason={operator_data.get('reason')}")
                 continue
             details = operator_data.get("details")
             if not isinstance(details, list):
@@ -304,10 +297,7 @@ def load_run(run_path: Path) -> tuple[dict | None, dict[Workload, Measurement], 
                         device_name=device["name"],
                     )
                     cases.setdefault(workload, []).append(measurement)
-    cases = {
-        workload: Measurement.aggregate(measurements)
-        for workload, measurements in cases.items()
-    }
+    cases = {workload: Measurement.aggregate(measurements) for workload, measurements in cases.items()}
     successful = bool(summary.get("success"))
     if not successful:
         errors.insert(0, f"Task summary does not report success: {summary_path}")
@@ -362,8 +352,7 @@ def compare_cases(baseline: dict, candidate: dict, args) -> list[Comparison]:
                     candidate_samples=after.samples if after is not None else None,
                     device=f"{after.device_name} / {after.device_id}" if after is not None else None,
                     reason="Absent in one run; cannot calculate a latency ratio.",
-                )
-            )
+                ))
             continue
         ratio = after.latency_gems_ms / before.latency_gems_ms - 1
         delta_ms = after.latency_gems_ms - before.latency_gems_ms
@@ -395,8 +384,7 @@ def compare_cases(baseline: dict, candidate: dict, args) -> list[Comparison]:
                 baseline_samples=before.samples,
                 candidate_samples=after.samples,
                 device=f"{after.device_name} / {after.device_id}",
-            )
-        )
+            ))
     return comparisons
 
 
@@ -453,14 +441,14 @@ def emit_markdown(report: ComparisonReport, show_unchanged: bool = False) -> str
         "",
         f"- Data errors: **{len(report.errors)}**",
         f"- Incompatible configuration fields: **{len(report.configuration_mismatches)}**",
-        f"- Geomean change in matched-case latency ratios: **{ratio:+.2%}**" if ratio is not None else "- Geomean change: **N/A**",
+        f"- Geomean change in matched-case latency ratios: **{ratio:+.2%}**"
+        if ratio is not None else "- Geomean change: **N/A**",
         "- The primary metric is the direct **candidate Gems latency vs baseline Gems latency**, not a change in the Torch/Gems speedup.",
         "- Counts are per GPU/workload, not summed device timings. Per-case results, not the aggregate alone, drive the verdict.",
         "- A relative threshold only upgrades a change when the absolute latency delta also reaches its configured minimum.",
         "- Repeated measurements for the same workload identity are aggregated by median; Samples shows the number used.",
         f"- Unchanged cases are hidden from the per-case table ({hidden_unchanged} hidden); pass --show-unchanged to include them."
-        if not show_unchanged
-        else "- Unchanged cases are included in the per-case table.",
+        if not show_unchanged else "- Unchanged cases are included in the per-case table.",
         "",
     ])
     if report.errors:
@@ -489,16 +477,12 @@ def emit_markdown(report: ComparisonReport, show_unchanged: bool = False) -> str
         absolute_change = f"{item.latency_change_ms * 1000:+.2f}" if item.latency_change_ms is not None else "N/A"
         ratio_text = f"{item.candidate_vs_baseline:.4f}x" if item.candidate_vs_baseline is not None else "N/A"
         metadata = "" if item.workload.case_metadata == "null" else f" metadata={item.workload.case_metadata}"
-        samples = (
-            f"{item.baseline_samples}/{item.candidate_samples}"
-            if item.baseline_samples and item.candidate_samples
-            else "N/A"
-        )
+        samples = (f"{item.baseline_samples}/{item.candidate_samples}"
+                   if item.baseline_samples and item.candidate_samples else "N/A")
         lines.append(
             f"| {item.workload.device_id} | {item.workload.operator} | {item.workload.dtype} "
             f"| {item.workload.mode}/{item.workload.level} | `{item.workload.shape_detail}{metadata}` "
-            f"| {baseline} | {candidate} | {change} | {absolute_change} | {ratio_text} | {samples} | {item.status} |"
-        )
+            f"| {baseline} | {candidate} | {change} | {absolute_change} | {ratio_text} | {samples} | {item.status} |")
     lines.extend([
         "",
         "This is a latency comparison, not numerical-correctness validation. Both runs must use the same",
@@ -514,20 +498,16 @@ def print_report(report: ComparisonReport, show_unchanged: bool = False) -> None
     print(f"Verdict: {report.verdict}")
     print(f"Baseline: {report.baseline_label}: {report.baseline_path}")
     print(f"Candidate: {report.candidate_label}: {report.candidate_path}")
-    print(
-        "Decision thresholds: "
-        f"regressed if latency >{thresholds['regression_ratio']:+.1%} "
-        f"and +{thresholds['min_regression_absolute_us']:.1f} µs; "
-        f"warning if >{thresholds['warning_regression_ratio']:+.1%} "
-        f"and +{thresholds['min_warning_absolute_us']:.1f} µs; "
-        f"improved if <=-{thresholds['improvement_ratio']:.1%} "
-        f"and -{thresholds['min_improvement_absolute_us']:.1f} µs"
-    )
-    print(
-        "Matched/improved/unchanged/warning/regressed: "
-        f"{report.totals['matched']}/{report.totals['improved']}/"
-        f"{report.totals['unchanged']}/{report.totals['warning']}/{report.totals['regressed']}"
-    )
+    print("Decision thresholds: "
+          f"regressed if latency >{thresholds['regression_ratio']:+.1%} "
+          f"and +{thresholds['min_regression_absolute_us']:.1f} µs; "
+          f"warning if >{thresholds['warning_regression_ratio']:+.1%} "
+          f"and +{thresholds['min_warning_absolute_us']:.1f} µs; "
+          f"improved if <=-{thresholds['improvement_ratio']:.1%} "
+          f"and -{thresholds['min_improvement_absolute_us']:.1f} µs")
+    print("Matched/improved/unchanged/warning/regressed: "
+          f"{report.totals['matched']}/{report.totals['improved']}/"
+          f"{report.totals['unchanged']}/{report.totals['warning']}/{report.totals['regressed']}")
     for message in report.errors:
         print(f"[ERROR] {message}")
     for message in report.configuration_mismatches:
@@ -538,26 +518,17 @@ def print_report(report: ComparisonReport, show_unchanged: bool = False) -> None
         if not show_unchanged and comparison.status == "unchanged":
             continue
         if comparison.latency_change_ratio is not None:
-            print(
-                f"{comparison.workload.device_id}: {comparison.workload.label()}: "
-                f"{comparison.baseline_latency_ms:.6f} -> {comparison.candidate_latency_ms:.6f} ms, "
-                f"{comparison.latency_change_ratio:+.2%}, {comparison.status}"
-            )
+            print(f"{comparison.workload.device_id}: {comparison.workload.label()}: "
+                  f"{comparison.baseline_latency_ms:.6f} -> {comparison.candidate_latency_ms:.6f} ms, "
+                  f"{comparison.latency_change_ratio:+.2%}, {comparison.status}")
         elif comparison.status in {"added", "missing_in_candidate"}:
-            latency = (
-                f"candidate={comparison.candidate_latency_ms:.6f} ms"
-                if comparison.candidate_latency_ms is not None
-                else f"baseline={comparison.baseline_latency_ms:.6f} ms"
-            )
-            print(
-                f"{comparison.workload.device_id}: {comparison.workload.label()}: "
-                f"{latency}, {comparison.status}"
-            )
+            latency = (f"candidate={comparison.candidate_latency_ms:.6f} ms" if comparison.candidate_latency_ms
+                       is not None else f"baseline={comparison.baseline_latency_ms:.6f} ms")
+            print(f"{comparison.workload.device_id}: {comparison.workload.label()}: "
+                  f"{latency}, {comparison.status}")
     if not show_unchanged and report.totals.get("unchanged", 0):
-        print(
-            f"Note: {report.totals['unchanged']} unchanged case(s) hidden; "
-            "pass --show-unchanged to display them."
-        )
+        print(f"Note: {report.totals['unchanged']} unchanged case(s) hidden; "
+              "pass --show-unchanged to display them.")
 
 
 def write_atomic(path: Path, content: str) -> None:
@@ -592,9 +563,9 @@ def validate_args(parser, args) -> None:
         if not math.isfinite(getattr(args, name)) or getattr(args, name) <= 0:
             parser.error(f"--{name.replace('_', '-')} must be a positive finite ratio")
     for name in (
-        "min_regression_absolute_us",
-        "min_warning_absolute_us",
-        "min_improvement_absolute_us",
+            "min_regression_absolute_us",
+            "min_warning_absolute_us",
+            "min_improvement_absolute_us",
     ):
         value = getattr(args, name)
         if not math.isfinite(value) or value < 0:
@@ -602,9 +573,7 @@ def validate_args(parser, args) -> None:
     if args.warning_threshold > args.regression_threshold:
         parser.error("--warning-threshold must not exceed --regression-threshold")
     if args.min_warning_absolute_us > args.min_regression_absolute_us:
-        parser.error(
-            "--min-warning-absolute-us must not exceed --min-regression-absolute-us"
-        )
+        parser.error("--min-warning-absolute-us must not exceed --min-regression-absolute-us")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -628,9 +597,12 @@ candidate directory; --no-save keeps console output only.
     parser.add_argument("--candidate", required=True, type=Path, help="Candidate (PR) directory or summary.json")
     parser.add_argument("--baseline-label", default="Baseline", help="Label in the report")
     parser.add_argument("--candidate-label", default="Candidate", help="Label in the report")
-    parser.add_argument("--regression-threshold", type=float, default=0.10, help="Regression ratio; default: 0.10 (10%%)")
-    parser.add_argument("--improvement-threshold", type=float, default=0.05, help="Improvement ratio; default: 0.05 (5%%)")
-    parser.add_argument("--warning-threshold", type=float, default=0.05, help="Latency-increase warning ratio; default: 0.05 (5%%)")
+    parser.add_argument("--regression-threshold", type=float, default=0.10,
+                        help="Regression ratio; default: 0.10 (10%%)")
+    parser.add_argument("--improvement-threshold", type=float, default=0.05,
+                        help="Improvement ratio; default: 0.05 (5%%)")
+    parser.add_argument("--warning-threshold", type=float, default=0.05,
+                        help="Latency-increase warning ratio; default: 0.05 (5%%)")
     parser.add_argument(
         "--min-regression-absolute-us",
         type=float,
@@ -649,14 +621,17 @@ candidate directory; --no-save keeps console output only.
         default=100.0,
         help="Minimum absolute latency decrease for an improvement, in microseconds; default: 100",
     )
-    parser.add_argument("--exit-code", action="store_true", help="Exit 1 on regression, missing results or incompatible environments")
+    parser.add_argument("--exit-code", action="store_true",
+                        help="Exit 1 on regression, missing results or incompatible environments")
     parser.add_argument(
         "--show-unchanged",
         action="store_true",
         help="Include unchanged cases in console and Markdown per-case output; JSON always includes every case",
     )
-    parser.add_argument("--save-dir", type=Path, help="Output directory for compare_report.*; default: candidate directory")
-    parser.add_argument("--save-format", choices=["json", "markdown"], action="append", help="Save this format; repeatable; default: both")
+    parser.add_argument("--save-dir", type=Path,
+                        help="Output directory for compare_report.*; default: candidate directory")
+    parser.add_argument("--save-format", choices=["json", "markdown"], action="append",
+                        help="Save this format; repeatable; default: both")
     parser.add_argument("--no-save", action="store_true", help="Do not save comparison files")
     return parser
 
@@ -682,18 +657,13 @@ def main(argv=None) -> int:
     report.configuration_mismatches = mismatches
     report.comparisons = compare_cases(baseline_cases, candidate_cases, args)
     for comparison in report.comparisons:
-        if (
-            comparison.latency_change_ratio is not None
-            and comparison.latency_change_ms is not None
-            and comparison.status == "unchanged"
-            and comparison.latency_change_ratio > args.warning_threshold
-            and comparison.latency_change_ms * 1000 >= args.min_warning_absolute_us
-        ):
+        if (comparison.latency_change_ratio is not None and comparison.latency_change_ms is not None
+                and comparison.status == "unchanged" and comparison.latency_change_ratio > args.warning_threshold
+                and comparison.latency_change_ms * 1000 >= args.min_warning_absolute_us):
             comparison.status = "warning"
             report.warnings.append(
                 f"{comparison.workload.label()}: slower by {comparison.latency_change_ratio:+.2%} "
-                f"({comparison.latency_change_ms * 1000:+.2f} µs), below critical regression threshold"
-            )
+                f"({comparison.latency_change_ms * 1000:+.2f} µs), below critical regression threshold")
     counts = Counter(comparison.status for comparison in report.comparisons)
     report.totals = {
         "all_cases": len(report.comparisons),
@@ -704,9 +674,7 @@ def main(argv=None) -> int:
         "added": counts.get("added", 0),
         "missing_in_candidate": counts.get("missing_in_candidate", 0),
     }
-    report.totals["matched"] = sum(
-        report.totals[key] for key in ("improved", "unchanged", "warning", "regressed")
-    )
+    report.totals["matched"] = sum(report.totals[key] for key in ("improved", "unchanged", "warning", "regressed"))
     has_errors = bool(report.errors or report.configuration_mismatches)
     if has_errors:
         report.verdict = "ERROR"
@@ -723,10 +691,10 @@ def main(argv=None) -> int:
     }
     ratios = [item.latency_change_ratio for item in report.comparisons if item.latency_change_ratio is not None]
     report.aggregate_comparison = {
-        "geomean_latency_change_ratio": (
-            math.exp(sum(math.log1p(ratio) for ratio in ratios) / len(ratios)) - 1 if ratios else None
-        ),
-        "description": "Geometric mean of matched baseline/candidate Gems latency ratios; per-case results drive the verdict.",
+        "geomean_latency_change_ratio":
+        (math.exp(sum(math.log1p(ratio) for ratio in ratios) / len(ratios)) - 1 if ratios else None),
+        "description":
+        "Geometric mean of matched baseline/candidate Gems latency ratios; per-case results drive the verdict.",
     }
     print_report(report, show_unchanged=args.show_unchanged)
     if not args.no_save:

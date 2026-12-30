@@ -16,4 +16,3 @@ operators:
 # Optional exclusion applied after "operators".
 skip_operators:
 #  - cumsum
-

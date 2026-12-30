@@ -18,7 +18,6 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-
 """Run selected FlagGems benchmarks in one pytest process per GPU.
 
 The operator list contains pytest markers, not individual tensor workloads. The
@@ -45,7 +44,6 @@ import time
 import traceback
 from collections import Counter
 from pathlib import Path
-
 
 GREEN = "\033[32m"
 RED = "\033[31m"
@@ -180,6 +178,8 @@ def get_catalog_operators(flaggems_path: Path, stages: str) -> list[str]:
     if len(selected) != len(set(selected)):
         raise ValueError(f"Duplicate pytest markers for --stages {stages}")
     return selected
+
+
 def load_operator_identifier_sets(flaggems_path: Path) -> set[str]:
     import yaml
 
@@ -256,7 +256,6 @@ def load_operator_list(path=None) -> dict:
     return settings
 
 
-
 def build_mark_expression(operators: list[str]) -> str:
     if not operators:
         raise ValueError("No benchmark operators selected")
@@ -324,25 +323,26 @@ class GemsProgressPlugin:
 def run_collection_subprocess(command: list[str], env: dict, timeout: int) -> dict:
     started = time.monotonic()
     result = {"exit_code": -1, "timed_out": False}
-    with subprocess.Popen(command, cwd=str(ROOT), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True) as process:
+    with subprocess.Popen(command, cwd=str(ROOT), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                          start_new_session=True) as process:
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+            result["exit_code"] = process.returncode
+        except subprocess.TimeoutExpired:
+            result["timed_out"] = True
+            result["exit_code"] = TIMEOUT_EXIT_CODE
             try:
-                stdout, stderr = process.communicate(timeout=timeout)
-                result["exit_code"] = process.returncode
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                stdout, stderr = process.communicate(timeout=10)
             except subprocess.TimeoutExpired:
-                result["timed_out"] = True
-                result["exit_code"] = TIMEOUT_EXIT_CODE
                 try:
-                    os.killpg(process.pid, signal.SIGTERM)
+                    os.killpg(process.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-                try:
-                    stdout, stderr = process.communicate(timeout=10)
-                except subprocess.TimeoutExpired:
-                    try:
-                        os.killpg(process.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    stdout, stderr = process.communicate()
+                stdout, stderr = process.communicate()
     result.update(stdout=stdout, stderr=stderr, duration_seconds=time.monotonic() - started)
     return result
 
@@ -379,19 +379,17 @@ def select_test_nodes(operators: list[str], args, env: dict, output_dir: Path, s
     nodes = []
     for item in collected:
         file_name = Path(item.get("file", ""))
-        if (
-            selected_marks.intersection(item.get("marks", []))
-            and file_name.name not in skip_files
-            and item.get("function") not in skip_patterns
-        ):
+        if (selected_marks.intersection(item.get("marks", [])) and file_name.name not in skip_files
+                and item.get("function") not in skip_patterns):
             parts = file_name.parts
-            relative = Path(*parts[parts.index("benchmark") + 1 :]).as_posix()
+            relative = Path(*parts[parts.index("benchmark") + 1:]).as_posix()
             node = relative
             if item.get("class"):
                 node += f"::{item['class']}"
             node += f"::{item['function']}"
             nodes.append(node)
     return sorted(nodes)
+
 
 def resolve_path(path: Path | None) -> str | None:
     return str(path.expanduser().resolve()) if path is not None else None
@@ -446,6 +444,7 @@ def run_pytest_with_timeout(command: list[str], env: dict, timeout: int, progres
 
     started = time.monotonic()
     argv = command[3:]
+
     # Make the timeout escape Pytest's per-test exception capture. Pytest
     # re-raises KeyboardInterrupt subclasses instead of recording a normal
     # test failure, so the remaining tests do not run after the deadline.
@@ -472,7 +471,8 @@ def run_pytest_with_timeout(command: list[str], env: dict, timeout: int, progres
         namespace = {}
         exec(PROGRESS_HOOK, namespace)
         plugins.append(namespace["GemsProgressPlugin"](
-            int(env["GEMS_BENCHMARK_TOTAL"]), progress_connection,
+            int(env["GEMS_BENCHMARK_TOTAL"]),
+            progress_connection,
         ))
     try:
         os.chdir(working_directory)
@@ -480,8 +480,8 @@ def run_pytest_with_timeout(command: list[str], env: dict, timeout: int, progres
         with (
             (directory / stdout_name).open("w", encoding="utf-8", buffering=1) as stdout,
             (directory / stderr_name).open("w", encoding="utf-8", buffering=1) as stderr,
-            contextlib.redirect_stdout(stdout),
-            contextlib.redirect_stderr(stderr),
+                contextlib.redirect_stdout(stdout),
+                contextlib.redirect_stderr(stderr),
         ):
             result["exit_code"] = pytest.main(argv, plugins=plugins)
     except BenchmarkTimeout as exc:
@@ -579,10 +579,8 @@ def probe_environment() -> dict:
             "cuda_available": torch.cuda.is_available(),
             "cuda_device_count": torch.cuda.device_count(),
         },
-        "packages": {
-            name: _package_version(name)
-            for name in ("pytest", "flagtree", "flag-gems", "triton")
-        },
+        "packages": {name: _package_version(name)
+                     for name in ("pytest", "flagtree", "flag-gems", "triton")},
     }
     if environment["device"]["cuda_available"]:
         device = torch.cuda.current_device()
@@ -618,11 +616,7 @@ def flaggems_source_git(root: Path) -> str | None:
 def _metric_status(entry: dict) -> str:
     if entry.get("result", "passed") in {"failed", "skipped", "error"}:
         return entry["result"]
-    metrics = [
-        metric
-        for detail in entry.get("details", [])
-        for metric in detail.get("result", [])
-    ]
+    metrics = [metric for detail in entry.get("details", []) for metric in detail.get("result", [])]
     failed = sum(item.get("error_msg") is not None for item in metrics)
     passed = sum(item.get("error_msg") is None for item in metrics)
     if not metrics:
@@ -652,34 +646,23 @@ def summarize_results(raw_data: dict) -> dict:
             speedup_values = [
                 float(item["speedup"])
                 for item in result
-                if isinstance(item.get("speedup"), (int, float))
-                and math.isfinite(item["speedup"])
+                if isinstance(item.get("speedup"), (int, float)) and math.isfinite(item["speedup"])
             ]
             speedups.extend(speedup_values)
-            rows.append(
-                {
-                    "dtype": dtype,
-                    "mode": detail.get("mode"),
-                    "level": detail.get("level"),
-                    "case_count": len(result),
-                    "failed_count": sum(
-                        item.get("error_msg") is not None for item in result
-                    ),
-                    "latency_base_ms_median": _median_field(result, "latency_base"),
-                    "latency_gems_ms_median": _median_field(result, "latency"),
-                    "speedup_arithmetic_mean": (
-                        statistics.fmean(speedup_values) if speedup_values else None
-                    ),
-                    "speedup_median": statistics.median(speedup_values)
-                    if speedup_values
-                    else None,
-                    "result": result,
-                }
-            )
+            rows.append({
+                "dtype": dtype,
+                "mode": detail.get("mode"),
+                "level": detail.get("level"),
+                "case_count": len(result),
+                "failed_count": sum(item.get("error_msg") is not None for item in result),
+                "latency_base_ms_median": _median_field(result, "latency_base"),
+                "latency_gems_ms_median": _median_field(result, "latency"),
+                "speedup_arithmetic_mean": (statistics.fmean(speedup_values) if speedup_values else None),
+                "speedup_median": statistics.median(speedup_values) if speedup_values else None,
+                "result": result,
+            })
             totals["cases"] += len(result)
-            totals["failed_cases"] += sum(
-                item.get("error_msg") is not None for item in result
-            )
+            totals["failed_cases"] += sum(item.get("error_msg") is not None for item in result)
         status = _metric_status(entry)
         totals[status] += 1
         operators[operator] = {
@@ -690,27 +673,24 @@ def summarize_results(raw_data: dict) -> dict:
             "dtype_results": rows,
         }
     return {
-        "operators": operators,
+        "operators":
+        operators,
         "totals": {
             key: totals[key]
             for key in ("passed", "partial", "failed", "skipped", "error", "no_results", "cases", "failed_cases")
         },
-        "overall_speedup_arithmetic_mean": statistics.fmean(speedups)
-        if speedups
-        else None,
-        "overall_speedup_geometric_mean": (
-            math.exp(statistics.fmean(math.log(value) for value in speedups))
-            if speedups and all(value > 0 for value in speedups)
-            else None
-        ),
+        "overall_speedup_arithmetic_mean":
+        statistics.fmean(speedups) if speedups else None,
+        "overall_speedup_geometric_mean":
+        (math.exp(statistics.fmean(math.log(value)
+                                   for value in speedups)) if speedups and all(value > 0
+                                                                               for value in speedups) else None),
     }
 
 
 def _median_field(rows: list[dict], field: str):
     values = [
-        float(row[field])
-        for row in rows
-        if isinstance(row.get(field), (int, float)) and math.isfinite(row[field])
+        float(row[field]) for row in rows if isinstance(row.get(field), (int, float)) and math.isfinite(row[field])
     ]
     return statistics.median(values) if values else None
 
@@ -721,17 +701,13 @@ def expected_missing(operators: list[str], raw_data: dict) -> list[str]:
         if reported_key == operator:
             return True
         return operator.endswith("_backward") and reported_key in {
-            operator[: -len("_backward")],
+            operator[:-len("_backward")],
             f"{operator[: -len('_backward')]}_forward",
         }
 
     return [
-        operator
-        for operator in operators
-        if not any(
-            covered(operator, key) and raw_data[key].get("result") == "passed"
-            for key in raw_data
-        )
+        operator for operator in operators
+        if not any(covered(operator, key) and raw_data[key].get("result") == "passed" for key in raw_data)
     ]
 
 
@@ -758,7 +734,8 @@ def _use_anonymous_mp_locks() -> None:
         pass
 
 
-def run_gpu_batch(gpu_id: int, operators: list[str], args, env: dict, output_dir: Path, progress_connection=None) -> None:
+def run_gpu_batch(gpu_id: int, operators: list[str], args, env: dict, output_dir: Path,
+                  progress_connection=None) -> None:
     started = time.monotonic()
     suffix = result_suffix(args.gpu_ids, gpu_id)
     worker_dir = output_dir
@@ -781,9 +758,7 @@ def run_gpu_batch(gpu_id: int, operators: list[str], args, env: dict, output_dir
         traceback.print_exc()
         try:
             worker_dir.mkdir(parents=True, exist_ok=True)
-            (worker_dir / f"worker_traceback{suffix}.log").write_text(
-                traceback.format_exc(), encoding="utf-8"
-            )
+            (worker_dir / f"worker_traceback{suffix}.log").write_text(traceback.format_exc(), encoding="utf-8")
         except OSError as log_exc:
             error(f"Cannot save GPU {gpu_id} worker traceback: {log_exc}")
     finally:
@@ -824,7 +799,8 @@ def relay_worker_output(processes) -> None:
                 reader.close()
 
 
-def _run_gpu_batch(gpu_id: int, operators: list[str], args, env: dict, output_dir: Path, summary: dict, progress_connection=None) -> None:
+def _run_gpu_batch(gpu_id: int, operators: list[str], args, env: dict, output_dir: Path, summary: dict,
+                   progress_connection=None) -> None:
     global ROOT, BENCHMARK_DIR, OPS_LIB
     ROOT = args.flaggems_path.expanduser().resolve()
     BENCHMARK_DIR = ROOT / "benchmark"
@@ -899,12 +875,8 @@ def _run_gpu_batch(gpu_id: int, operators: list[str], args, env: dict, output_di
     # skips remain visible in their operator results.
     if summary.get("operators_missing"):
         summary["missing_error"] = "Requested operators absent, skipped or not completed"
-    summary["success"] = (
-        result["exit_code"] == 0
-        and "report_error" not in summary
-        and not summary["operators_missing"]
-    )
-
+    summary["success"] = (result["exit_code"] == 0 and "report_error" not in summary
+                          and not summary["operators_missing"])
 
 
 def print_summary(summary: dict) -> None:
@@ -914,20 +886,16 @@ def print_summary(summary: dict) -> None:
         status = "PASSED" if worker.get("success") else "FAILED"
         duration = worker.get("duration_seconds")
         duration_text = f"{duration:.2f}s" if duration is not None else "N/A"
-        info(
-            f"GPU {worker['gpu_id']}: {status}, "
-            f"operators={len(worker['operators_requested'])}, "
-            f"duration={duration_text}, "
-            f"pytest_exit_code={worker['pytest_exit_code']}"
-        )
+        info(f"GPU {worker['gpu_id']}: {status}, "
+             f"operators={len(worker['operators_requested'])}, "
+             f"duration={duration_text}, "
+             f"pytest_exit_code={worker['pytest_exit_code']}")
         if worker.get("report_error"):
             warn(worker["report_error"])
         if worker.get("operators_missing"):
             warn(f"Missing operators: {', '.join(worker['operators_missing'])}")
-    info(
-        "Results are directional benchmark samples, not numerical-correctness results. "
-        "See per-shape JSON details before aggregate speedups."
-    )
+    info("Results are directional benchmark samples, not numerical-correctness results. "
+         "See per-shape JSON details before aggregate speedups.")
     info(f"Summary: {summary['output_dir']}/summary.json")
 
 
@@ -963,7 +931,8 @@ Core may include large shapes; use --op-list/--shape-file for short CI runs.
         default=None,
         help="Optional YAML/text operator allow-list; default: use the stage-filtered catalog",
     )
-    parser.add_argument("--stages", default="stable", help="Default selection: alpha, beta, stable, stable,beta, or all")
+    parser.add_argument("--stages", default="stable",
+                        help="Default selection: alpha, beta, stable, stable,beta, or all")
     parser.add_argument("--flaggems-path", type=Path, required=True, help="FlagGems repository root")
     parser.add_argument("--gpus", default="0", help="Comma-separated GPU indexes or 'all'; default: 0")
     parser.add_argument("--mode", choices=["kernel", "operator", "wrapper", "cudagraph"], default="kernel")
@@ -984,7 +953,8 @@ Core may include large shapes; use --op-list/--shape-file for short CI runs.
         help="Do not preselect target nodes; discover the entire benchmark directory",
     )
     parser.add_argument("--verbose", action="store_true", help="Show individual pytest test progress")
-    parser.add_argument("--progress", action="store_true", help="Print the current test node and completion count to the live log")
+    parser.add_argument("--progress", action="store_true",
+                        help="Print the current test node and completion count to the live log")
     parser.add_argument("--dry-run", action="store_true", help="Print pytest commands without importing or running")
     return parser
 
@@ -1019,14 +989,10 @@ def main(argv=None) -> int:
             operators = catalog_ops
         else:
             operators = [
-                benchmark_marker(name, all_op_ids)
-                for name in args.operator_list_settings["selected_operators"]
+                benchmark_marker(name, all_op_ids) for name in args.operator_list_settings["selected_operators"]
             ]
             operators = [name for name in operators if name in set(catalog_ops)]
-        excluded_ops = {
-            benchmark_marker(name, all_op_ids)
-            for name in args.operator_list_settings["skip_operators"]
-        }
+        excluded_ops = {benchmark_marker(name, all_op_ids) for name in args.operator_list_settings["skip_operators"]}
         operators = [name for name in operators if name not in excluded_ops]
         if not operators:
             raise ValueError("No operators remain after stage and op-list filtering")
@@ -1039,11 +1005,8 @@ def main(argv=None) -> int:
     for gpu_id, batch in zip(gpu_ids, groups):
         ops_by_gpu[gpu_id] = batch
     args.operators = operators
-    output_dir = (
-        args.output_dir.expanduser().resolve()
-        if args.output_dir
-        else Path.cwd() / f"logs_gems_benchmarks_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S_%f')}"
-    )
+    output_dir = (args.output_dir.expanduser().resolve() if args.output_dir else Path.cwd() /
+                  f"logs_gems_benchmarks_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S_%f')}")
     ensure_dir(output_dir)
     setup_logging(output_dir)
     info(f"Selected {len(operators)} operators with --stages {args.stages}")
@@ -1148,10 +1111,7 @@ def main(argv=None) -> int:
         finally:
             sys.stdout, sys.stderr = saved_stdout, saved_stderr
 
-    processes = [
-        (gpu_id, *start_worker(gpu_id, batch))
-        for gpu_id, batch in zip(gpu_ids, groups)
-    ]
+    processes = [(gpu_id, *start_worker(gpu_id, batch)) for gpu_id, batch in zip(gpu_ids, groups)]
     try:
         relay_worker_output(processes)
         for gpu_id, process, _ in processes:
@@ -1168,16 +1128,14 @@ def main(argv=None) -> int:
                     continue
                 except (OSError, ValueError) as exc:
                     error(f"Cannot read {path}: {exc}")
-            workers.append(
-                {
-                    "gpu_id": gpu_id,
-                    "success": False,
-                    "operators_requested": ops_by_gpu[gpu_id],
-                    "duration_seconds": None,
-                    "pytest_exit_code": process.exitcode,
-                    "report_error": "Worker crashed or did not produce a readable summary",
-                }
-            )
+            workers.append({
+                "gpu_id": gpu_id,
+                "success": False,
+                "operators_requested": ops_by_gpu[gpu_id],
+                "duration_seconds": None,
+                "pytest_exit_code": process.exitcode,
+                "report_error": "Worker crashed or did not produce a readable summary",
+            })
     except KeyboardInterrupt:
         error("Interrupted; terminating benchmark workers")
         for _, process, _ in processes:
