@@ -211,7 +211,7 @@ static void abstractFrontier(Relations &q, Value v, unsigned budget) {
     abstractFrontier(q, arg, (budget - 1) / arity);
 }
 
-// A same-width x - (x / d) * d is x % d for x >= 0 and d > 0.
+// A same-width x - (x / d) * d is x % d for x >= 0 and d != 0.
 // The quotient product is then between zero and x. Require an identical
 // numerator and divisor, including when the multiplication is commuted.
 static Operation *getQuotient(Value x, Value product) {
@@ -230,8 +230,20 @@ static Operation *getQuotient(Value x, Value product) {
 std::optional<Word> Relations::remainder(Value value, Value divisor,
                                          bool signedOp) {
   Word x = get(value), d = get(divisor);
-  if (exhausted || (signedOp && (x.back() || d.back())))
+  if (exhausted || (signedOp && x.back()))
     return std::nullopt;
+  APInt c;
+  bool constant = matchPattern(divisor, m_ConstantInt(&c));
+  if (signedOp && d.back()) {
+    if (!constant)
+      return std::nullopt;
+    // For nonnegative x, x % -m == x % m. APInt negation gives the
+    // unsigned magnitude even for INT_MIN. Normalize the cache key too:
+    // remui with the same negative bit pattern has a different divisor.
+    c = -c;
+    for (unsigned i = 0; i < d.size(); ++i)
+      d[i] = c[i];
+  }
   // A nonzero upper bound is not a proof that the divisor is nonzero.
   Bit nonzero = 0;
   for (Bit bit : d)
@@ -239,9 +251,7 @@ std::optional<Word> Relations::remainder(Value value, Value divisor,
   if (nonzero != 1 || exhausted)
     return std::nullopt;
 
-  APInt c;
-  uint64_t modulus =
-      matchPattern(divisor, m_ConstantInt(&c)) ? c.getZExtValue() : 0;
+  uint64_t modulus = constant ? c.getZExtValue() : 0;
   // Reduce (x % m) % n to x % n when n divides m.
   if (modulus)
     for (const auto &r : residues)
