@@ -129,6 +129,13 @@ macro(flagtree_configure_options)
     add_definitions(-D__HCU__)
   elseif(FLAGTREE_BACKEND STREQUAL "metax")
     add_definitions(-DUSE_MACA)
+    # MetaX runs the shared assign-latencies/schedule-loops/pipeline sequence,
+    # so the TTGIR pipelining options apply here; its spec_cpp pipeliner leaves
+    # the wgmma-only ones at their defaults.
+    set(FLAGTREE_PIPELINE_ENHANCE ON)
+    # Passes.td emits the register-prefetch option under #ifdef USE_MACA, so
+    # tablegen needs the define as well.
+    list(APPEND LLVM_TABLEGEN_FLAGS -DUSE_MACA)
     option(BUILD_MCTLE "use maca triton language extensions" ON)
     if(BUILD_MCTLE)
       list(APPEND TRITON_PLUGIN_NAMES "mctle")

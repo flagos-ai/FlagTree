@@ -48,6 +48,12 @@ def TritonGPUPipeline : Pass<"tritongpu-pipeline", "mlir::ModuleOp"> {
     Option<"dumpIntermediateSteps", "dump-intermediate-steps",
            "bool", /*default*/"false",
            "Dump intermediate steps">
+#ifdef USE_MACA
+    , Option<"registerPrefetch", "register-prefetch",
+             "bool", /*default*/"false",
+             "Expand the scheduled loop with prefetched values in registers "
+             "instead of async copies (MetaX has no async group/wait lowering)">
+#endif // USE_MACA
 #ifdef __FLAGTREE_PIPELINE_ENHANCE__
     , Option<"enablePipelineEnhance", "enable-pipeline-enhance",
              "bool", /*default*/"false",

@@ -28,11 +28,12 @@ struct GlobalMemory : public SideEffects::Resource::Base<GlobalMemory> {
   StringRef getName() final { return "<GlobalMemory>"; }
 };
 
-#ifdef __MCTLE__
+// SharedMemory is referred to by shared passes (e.g. MergeDuplicateLoads) as
+// well as by the __MCTLE__ TableGen definitions, so keep it unguarded like
+// the main-tree declaration.
 struct SharedMemory : public SideEffects::Resource::Base<SharedMemory> {
   StringRef getName() final { return "<SharedMemory>"; }
 };
-#endif
 
 class DialectInferLayoutInterface
     : public DialectInterface::Base<DialectInferLayoutInterface> {

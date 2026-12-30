@@ -156,6 +156,11 @@ public:
                          tt::ModuleAxisInfoAnalysis &axisInfoAnalysis,
                          bool filterSmall) {
     if (auto loadOp = dyn_cast<tt::LoadOp>(op)) {
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+      // A volatile load must not become a pipelined copy.
+      if (loadOp.getIsVolatile())
+        return false;
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
 #ifdef __TLE__
       auto ptrTy = loadOp.getPtr().getType();
       if (auto tensorTy = dyn_cast<RankedTensorType>(ptrTy))

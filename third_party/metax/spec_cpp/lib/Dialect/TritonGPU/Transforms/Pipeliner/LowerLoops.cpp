@@ -1068,7 +1068,13 @@ void lowerLoop(scf::ForOp forOp,
 
 } // namespace
 
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+void lowerLoops(ModuleOp moduleOp, bool enablePipelineEnhance) {
+  // MetaX does not enable the wgmma carry, so no ring-view tags are needed.
+  (void)enablePipelineEnhance;
+#else  // __FLAGTREE_PIPELINE_ENHANCE__
 void lowerLoops(ModuleOp moduleOp) {
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
   triton::ModuleAxisInfoAnalysis axisInfoAnalysis(moduleOp);
   SmallVector<scf::ForOp> loops;
   moduleOp->walk([&](scf::ForOp forOp) { loops.push_back(forOp); });
