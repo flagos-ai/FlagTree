@@ -25,6 +25,7 @@
 
 #include "triton/Analysis/AxisInfo.h"
 #ifdef __TLE__
+#include "tle/dialect/include/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Types.h"
 #endif
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
@@ -160,11 +161,13 @@ public:
       auto ptrTy = loadOp.getPtr().getType();
       if (auto tensorTy = dyn_cast<RankedTensorType>(ptrTy))
         ptrTy = tensorTy.getElementType();
-      if (auto ttPtrTy = dyn_cast<tt::PointerType>(ptrTy);
-          ttPtrTy.getAddressSpace() == 3) {
-        // Shared-memory loads should not be pipelined into async global copies.
+      // The async copy width check requires an integer or floating-point
+      // element type. And shared-memory loads should not be pipelined into
+      // async global copies.
+      auto ttPtrTy = dyn_cast<tt::PointerType>(ptrTy);
+      if (!ttPtrTy || !ttPtrTy.getPointeeType().isIntOrFloat() ||
+          ttPtrTy.getAddressSpace() == 3)
         return false;
-      }
 #endif
       if (filterSmall && !canBeConvertedToAsyncLoad(loadOp, axisInfoAnalysis)) {
         LDBG("Load " << *loadOp << " is too small for pipelining");
@@ -418,13 +421,19 @@ loadOpsToIndirectionLevel(scf::ForOp forOp, bool pipelineWithoutDot,
         }
       };
 
-  bool seenDot = false;
   for (Operation &op : forOp.getBody()->without_terminator()) {
     // Arbitrary heuristic. TMEMStoreOp is included to keep logic consistent
     // with legacy code when we weren't hoisting tmem allocas.
-    if (!isa<mlir::triton::DotOpInterface, ttng::TMEMStoreOp>(op))
+    bool isSearchRoot =
+        isa<mlir::triton::DotOpInterface, ttng::TMEMStoreOp>(op);
+
+#ifdef __TLE__
+    if (auto raw = dyn_cast<tt::tle::DSLRegionOp>(op))
+      isSearchRoot = raw.getHint() == "pipeline";
+#endif
+
+    if (!isSearchRoot)
       continue;
-    seenDot = true;
     seen.clear();
     dfs(&op, &op, 0);
   }

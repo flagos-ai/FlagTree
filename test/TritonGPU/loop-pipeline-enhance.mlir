@@ -35,8 +35,8 @@
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
   // COMMON-LABEL: @load_feeds_registers_and_wgmma_shared_operand
-  // OFF: ttg.local_alloc : () -> !ttg.memdesc<2x64x32xf16
-  // ON: ttg.local_alloc : () -> !ttg.memdesc<3x64x32xf16
+  // OFF: ttg.local_alloc {ttg.pipeline_load_buffer} : () -> !ttg.memdesc<2x64x32xf16
+  // ON: ttg.local_alloc {ttg.pipeline_load_buffer} : () -> !ttg.memdesc<3x64x32xf16
   // COMMON: scf.for
   // COMMON: ttng.warp_group_dot
   // COMMON: ttg.async_copy_global_to_local

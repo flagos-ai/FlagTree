@@ -158,7 +158,8 @@ ForOpArgConversion::matchAndRewrite(scf::ForOp forOp,
 
     auto yieldIdx = yieldValueToIndex[yieldedLoad.getResult()];
     if (yieldIdx >= forOp.getNumResults() ||
-        innerStore.getSrc() != forOp.getRegionIterArgs()[yieldIdx])
+        innerStore.getSrc() != forOp.getRegionIterArgs()[yieldIdx] ||
+        !innerStore.getSrc().hasOneUse())
       return failure();
 
     rewrites.push_back({yieldIdx, static_cast<unsigned>(resultNum), operandIdx,
@@ -193,6 +194,7 @@ ForOpArgConversion::matchAndRewrite(scf::ForOp forOp,
   auto newForOp = rewriter.create<scf::ForOp>(
       forOp.getLoc(), forOp.getLowerBound(), forOp.getUpperBound(),
       forOp.getStep(), newInitArgs);
+  newForOp->setAttrs(forOp->getAttrs());
   Region &oldRegion = forOp.getRegion();
   Region &newRegion = newForOp.getRegion();
   if (!newRegion.empty()) {
