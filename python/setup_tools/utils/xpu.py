@@ -18,12 +18,15 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+import hashlib
+import io
 import os
 import sys
 import shutil
 import inspect
 import re
 import subprocess
+import tarfile
 import tempfile
 import importlib.machinery
 import importlib.util
@@ -472,6 +475,33 @@ def _patch_llvm_exports():
             print(f"[XPU] patched LLVMExports: {f}")
 
 
+def _install_prebuilt_package(cache, name, version, md5_digest, sha256, install):
+    """Cache the archive, not a directory that may contain older releases."""
+    filename = f"{name}_{version}.tar.gz"
+    cache.store(file=filename, condition=True, url=f"https://klx-sdk-release-public.su.bcebos.com/XTriton/{filename}",
+                version=version, md5_digest=md5_digest, decompress=False)
+
+    # Check the exact bytes we unpack, including on cache hits.
+    data = cache.get(filename).read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    if digest != sha256:
+        raise RuntimeError(f"[XPU] SHA256 mismatch for {filename}: expected {sha256}, got {digest}")
+
+    # All versions share an unversioned archive root. Extracting into the cache
+    # would merge old files into the manifest used to prune the destination.
+    with tempfile.TemporaryDirectory(prefix=f"{name}-") as tmp:
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
+            for member in archive.getmembers():
+                path = Path(member.name)
+                if not (member.isfile() or member.isdir()) or ".." in path.parts or path.parts[:1] != (name, ):
+                    raise RuntimeError(f"[XPU] Unexpected member in {filename}: {member.name}")
+            if hasattr(tarfile, "data_filter"):
+                archive.extractall(tmp, filter="data")
+            else:
+                archive.extractall(tmp)
+        install(Path(tmp) / name, cache.flagtree_dir)
+
+
 def _prune_stale_sdnn_objects(dst_root, package_root):
     """Remove prebuilt SDNN artifacts left over from an older package.
 
@@ -543,6 +573,14 @@ _RESTORED_SOURCE_MODULES = (
     "triton/backends/xpu/compiler.abi3.so",
     "triton/backends/xpu/driver.abi3.so",
     "triton/tools/tensor_descriptor.abi3.so",
+    # v0.3.6.9.5 also shipped compiled package initializers alongside the
+    # source packages. The new implementation only compiles leaf modules.
+    "triton/backends.abi3.so",
+    "triton/experimental/tle.abi3.so",
+    "triton/experimental/tle/raw.abi3.so",
+    "triton/experimental/tle/language.abi3.so",
+    "triton/experimental/tle/language/dsa.abi3.so",
+    "triton/experimental/tle/language/gpu.abi3.so",
 )
 
 
@@ -935,15 +973,8 @@ def ensure_pybind11_matches_sdnn(scan_dir):
 
 
 def check_pybind11_abi(cache):
-    """Verify the env pybind11 ABI matches the prebuilt SDNN objects."""
-    scan_dir = None
-    try:
-        scan_dir = Path(cache.get("xpu-sdnn-objects_v0.3.6.9.2"))
-    except KeyError:
-        scan_dir = None
-    if scan_dir is None or not scan_dir.is_dir():
-        scan_dir = Path(cache.flagtree_dir) / "third_party" / "xpu"
-    ensure_pybind11_matches_sdnn(scan_dir)
+    """Check the staged objects that CMake will link, not an old cache directory."""
+    ensure_pybind11_matches_sdnn(Path(cache.flagtree_dir) / "third_party" / "xpu")
 
 
 def collect_xpu_backend_package_data(backend):
@@ -951,6 +982,9 @@ def collect_xpu_backend_package_data(backend):
     driver_c = Path(backend.backend_dir) / "driver.c"
     if driver_c.exists():
         files.append("driver.c")
+    # The JIT compiles driver.c and the launcher against these headers next
+    # to driver.py, outside the recursively collected XPU3 SDK directory.
+    files.extend(path.name for path in sorted(Path(backend.backend_dir).glob("xre_launch*.h")) if path.is_file())
     xpu3_dir = Path(backend.backend_dir) / "xpu3"
     if xpu3_dir.is_dir():
         files.extend(str(path.relative_to(backend.backend_dir)) for path in xpu3_dir.rglob("*") if path.is_file())
@@ -1160,8 +1194,8 @@ def register_cache(cache, flagtree_backend, check_env, set_llvm_env):
     #   <root>/xpu/xtdk-llvm19-printf XPU device printf runtime.
     #   <root>/xpu/xre-Linux-x86_64   XPU runtime for the base backend build.
     #   <root>/xpu/xpu-device-libs    XPU device libraries.
-    #   <root>/xpu/xpu-sdnn-objects   Prebuilt SDNN objects.
-    #   <root>/xpu/xpu-python-impl-so Compiled Python implementation modules.
+    #   <root>/xpu/xpu-sdnn-objects_<version>.tar.gz   Prebuilt SDNN objects.
+    #   <root>/xpu/xpu-python-impl-so_<version>.tar.gz Compiled Python implementation modules.
     is_xpu = "xpu" == flagtree_backend
     if is_xpu:
         _warn_external_llvm_syspath()
@@ -1213,38 +1247,15 @@ def register_cache(cache, flagtree_backend, check_env, set_llvm_env):
     cache.store(files=("liblaunch_shared.so", "libLLVM-15.so", "libclang-cpp.so.15", "libxpujitc.so"), condition=is_xpu,
                 copy_src_path=f"{cache.dir_path}/{flagtree_backend}/xpu-device-libs",
                 copy_dst_path=f"third_party/{flagtree_backend}/device")
-    cache.store(
-        file="xpu-sdnn-objects_v0.3.6.9.2", condition=is_xpu,
-        # v0.3.6.9.2: prebuilt SDNN objects (TritonSDNN dialect / conversions /
-        # analysis) plus libTritonSharedForXPU.a, linked into libtriton at build
-        # time. libTritonSharedForXPU.a is a CMake IMPORTED target with no build
-        # rule of its own, so it must be present for a cold-cache build to link.
-        url="https://klx-sdk-release-public.su.bcebos.com/XTriton/xpu-sdnn-objects_v0.3.6.9.2.tar.gz",
-        # Only the first 8 hex chars of the digest are compared (see
-        # setup_helper.check_file). Use the file's md5, not BOS's multipart ETag
-        # (an ETag prefixed with '-' is not the file md5).
-        # sha256 0b4b56329a633691b3fd945078c236b131c1f7538e6c3dfd6f9333ac8610ec8c
-        md5_digest="7e28986d", version="v0.3.6.9.2",
-        post_hook=lambda path: install_sdnn_objects(path, cache.flagtree_dir))
-    cache.store(
-        file="xpu-python-impl-so_v0.3.6.9.5", condition=is_xpu,
-        # The XPU Python implementation, compiled to extension modules.  abi3
-        # (`Py_LIMITED_API`) is what makes this shippable as a prebuilt artifact
-        # at all: one `.so` serves every CPython >= 3.8, so the package does not
-        # have to track the builder's interpreter version.
-        # This build includes `tle.raw` `object=` support. Runtime helpers are
-        # compiled into the extension modules, so the artifact contains no
-        # plaintext `.py` files.
-        # The `.py` it replaces are absent from the tree on purpose -- this
-        # download is the only source for them, so a fetch failure must surface
-        # rather than fall back to readable sources that no longer exist.
-        url="https://klx-sdk-release-public.su.bcebos.com/XTriton/xpu-python-impl-so_v0.3.6.9.5.tar.gz",
-        # Only the first 8 hex chars of the digest are compared (see
-        # setup_helper.check_file). Use the file's md5, not BOS's multipart ETag
-        # (an ETag prefixed with '-' is not the file md5).
-        # sha256 3d1f2f4d06b76b0b928552cce0adb3641cc266d0435e05b48e900c5483033ed2
-        md5_digest="34d2303c", version="v0.3.6.9.5",
-        post_hook=lambda path: install_python_impl(path, cache.flagtree_dir))
+    if is_xpu:
+        # SDNN objects and libTritonSharedForXPU.a are imported by CMake.
+        _install_prebuilt_package(cache, "xpu-sdnn-objects", "v0.3.6.9.3", md5_digest="1172a2ab",
+                                  sha256="575e67afcbbba4dcbd297865a05d9fe1e7f13b001f85b0531b0a439aa739d9e6",
+                                  install=install_sdnn_objects)
+        # The abi3 implementation modules and intrinsic tables have no source fallback.
+        _install_prebuilt_package(cache, "xpu-python-impl-so", "v0.3.6.9.6", md5_digest="d9b0973b",
+                                  sha256="ae5fa2296b5d627303d89553f349a2b402ec4d2022f1ce975a77cf4fbdb45b1e",
+                                  install=install_python_impl)
     llvm19_release = "20261013"
     llvm19_cache_name = f"xtdk-llvm19_{llvm19_release}"
     cache.store(

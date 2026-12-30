@@ -14,6 +14,14 @@ inline bool applyDensePredicateLayout(GM2LMOp transfer) {
   if (!len || !getElementTypeOrSelf(len.getType()).isInteger(1))
     return false;
 
+  // Unit-stride block reads already have a dense LM view. Preserve the GM
+  // proof for scalar guards and prefix masks. If the predicate survives,
+  // lowering still guards each lane independently.
+  if (static_cast<OffsetState>(transfer.getOffsetState()) ==
+          OffsetState::Continuous &&
+      transfer.getFixedStride() == 1)
+    return false;
+
   transfer.setOffsetState(static_cast<int32_t>(OffsetState::Unknown));
   // A subsequent prefix-mask pass can replace i1 lanes by an integer
   // suffix length. Unit stride belongs to LM only. Keep GM addresses

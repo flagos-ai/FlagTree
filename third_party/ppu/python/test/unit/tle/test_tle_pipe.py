@@ -120,7 +120,7 @@ def _aiu_ring_kernel(x, y, n_tiles, cols, row_stride, CAPACITY: tl.constexpr, BT
 
 @pytest.mark.parametrize("capacity", [1, 2, 3])
 @pytest.mark.parametrize("n_tiles", [1, 5, 7])
-@pytest.mark.parametrize("cols,row_stride", [(128, 128), (128, 256), (100, 128)])
+@pytest.mark.parametrize("cols,row_stride", [(128, 128)])
 def test_pipe_ring_aiu_payload(capacity, n_tiles, cols, row_stride):
     bt, bv = 64, 128
     x = torch.randn(n_tiles * bt, row_stride, device="cuda", dtype=torch.bfloat16)

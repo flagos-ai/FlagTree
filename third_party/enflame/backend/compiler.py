@@ -183,29 +183,49 @@ def _distributed_lite_mode():
         return False
 
 
-def _uses_tle_distributed(mod):
-    """Whether this TTIR uses FlagCX-backed TLE distributed operations."""
-    text = str(mod)
-    if any(op in text for op in (
-            "tle.distributed_barrier",
-            "tle.get_device_id",
-            "tle.get_num_pes",
-            "tle.get_world_rank",
-            "tle.signal",
-            "tle.remote_put",
-            "tle.remote_get",
-    )):
-        return True
-    # Remote pointers only need FlagCX when they target the network. The cluster
-    # form lowers to triton_gcu.remote_memdesc (hardware DSM) and never calls
-    # flagcxDev*, so it must not pull in libflagcx_device.bc. Match the printed
-    # `space` attribute and stay conservative: anything that is not explicitly
-    # "cluster" keeps requiring the bitcode.
-    for match in re.finditer(r'"tle\.remote_pointers"(.*)', text):
-        space = re.search(r'space = "(\w+)"', match.group(1))
-        if space is None or space.group(1) != "cluster":
-            return True
+def _uses_flagcx_remote_ops(text):
+    """Whether remote/barrier ops target a FlagCX team.
+
+    ``tle.remote_pointers(space="cluster")`` and cluster barriers go through the
+    DSM/cluster path, not FlagCX, so they must not pull the FlagCX bitcode in.
+    """
+    for op in ("tle.remote_pointers", "tle.distributed_barrier"):
+        for line in text.splitlines():
+            if op not in line:
+                continue
+            m = re.search(r'space\s*=\s*"([^"]*)"', line)
+            if m is None or m.group(1) != "cluster":
+                return True
     return False
+
+
+def _uses_tle_distributed(mod):
+    """Whether this TTIR needs FlagCX-backed TLE lowering for this build.
+
+    True only when the kernel uses a FlagCX-backed TLE op *and* FlagCX is
+    selected for the build (USE_FLAGCX and the artifacts are available); a
+    kernel whose only remote/barrier ops are cluster-space does not need it.
+    """
+    text = str(mod)
+    uses_flagcx = _uses_flagcx_remote_ops(text) or any(op in text for op in (
+        "tle.get_device_id",
+        "tle.get_num_pes",
+        "tle.get_world_rank",
+        "tle.signal",  # covers tle.signal_wait too
+        "tle.flagcx signal",  # FlagCx layer: signal / signal_wait
+        "tle.flagcx_barrier",
+        "tle.node_put",
+        "tle.node_get",
+        "tle.remote_put",
+        "tle.remote_get",
+    ))
+    if not uses_flagcx:
+        return False
+    try:
+        from triton.backends.enflame.distributed import flagcx_rt_conf
+        return bool(flagcx_rt_conf.is_available)
+    except Exception:
+        return False
 
 
 def _flagcx_bitcode_hash():
@@ -718,6 +738,19 @@ class GCUOptions:
             self.supported_fp8_dtypes: Tuple[str] = ("fp8e4nv", "fp8e5")
             self.deprecated_fp8_dot_operand_dtypes: Tuple[str] = ()
             self.max_dsm = 896 * 1024
+            # Explicit option combinations: validate here so IR-file inputs
+            # (.ttir/.ttgir) that skip make_ttir are covered too. Dimensions
+            # inferred from a TLE mesh are validated by the frontend helpers.
+            cluster_dims = tuple(self.cluster_dims)
+            if cluster_dims != (1, 1, 1) and self.launch_cooperative_grid:
+                raise ValueError("grid distributed_barrier requires cluster_dims=(1, 1, 1); "
+                                 f"got {cluster_dims}")
+            if self.redundant_sip:
+                if cluster_dims != (1, 1, 1):
+                    raise ValueError("redundant_sip launch requires cluster_dims=(1, 1, 1); "
+                                     f"got {cluster_dims}")
+                if self.launch_cooperative_grid:
+                    raise ValueError("redundant_sip launch does not support cooperative grid launch")
             # Handle exceptions for the num_warps parameter
             if self.num_warps > 4:
                 self.num_warps = 4

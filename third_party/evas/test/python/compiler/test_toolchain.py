@@ -111,6 +111,7 @@ def test_sdk_root_controls_both_compilers_over_path(sdk, monkeypatch, tmp_path):
     assert "--gcc-install-dir=/explicit/gcc" in host
     assert "--gcc-install-dir=/explicit/gcc" not in device
     assert "-D__riscv_v_vlen=1024" in device and "-D__riscv_v_vlen=1024" in host
+    assert "-Wno-unused-but-set-variable" in device and "-Wno-unused-but-set-variable" in host
     assert "-D__evamind_v1" in device and "-D__EVAMIND_DEVICE_V1" in device
     assert str(sdk / "application/visa/include/target/evamind/evamind-v1") in device
     assert not any(str(other) in part for part in device + host)
