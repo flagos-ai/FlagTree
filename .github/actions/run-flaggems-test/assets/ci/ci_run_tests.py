@@ -56,6 +56,17 @@ def set_flaggems_root(root: Path) -> None:
 # Exit code used when mark collection fails (statistics may be inaccurate)
 EXIT_MARKS_COLLECTION_FAILED = 2
 
+# A valid pytest marker name.
+_MARK_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
+
+# A valid operator name in an --op-list file: a catalog id, which may start
+# with '_' (e.g. ``_weight_norm``).
+_OP_ID_RE = re.compile(r"_*[A-Za-z][A-Za-z0-9_]*")
+
+# Fields accepted in an --op-list file. The skip_* fields mean the same as in
+# a --skip-file.
+OP_LIST_KEYS = ("operators", "skip_operators", "skip_test_patterns", "skip_test_files")
+
 # ============================================================================
 # SKIP LIST - Default skip lists (can be overridden by --skip-file)
 # ============================================================================
@@ -286,6 +297,109 @@ def load_skip_file(file_path: Path) -> Dict[str, Set[str]]:
         return result
 
 
+def load_op_list(file_path: Path) -> Dict[str, List[str]]:
+    """
+    Load an operator allow-list and optional skip fields from a YAML or text
+    file. The format matches gems_benchmark.py's --op-list.
+
+    Supported formats:
+        YAML mapping:
+            operators: [abs, add, softmax]
+            skip_operators: [add]              # optional exclusion
+            skip_test_patterns: [test_add]     # optional
+            skip_test_files: [test_add.py]     # optional
+
+        YAML list:
+            [abs, add, softmax]
+
+        Plain text, one operator per line, '#' starts a comment:
+            abs
+            add
+
+    Raises:
+        ValueError: the file is not a valid operator list.
+
+    Returns:
+        Dictionary with keys 'operators', 'skip_operators', 'skip_test_patterns'
+        and 'skip_test_files' (lists of strings) and 'selected_operators'
+        (operators minus skip_operators, or None when the file names none).
+    """
+    file_path = Path(file_path).expanduser().resolve()
+    settings = {key: [] for key in OP_LIST_KEYS}
+
+    content = file_path.read_text(encoding="utf-8")
+    lines = [line.split("#", 1)[0].strip() for line in content.splitlines()]
+    bare = [line for line in lines if line]
+    if bare and all(_OP_ID_RE.fullmatch(line) for line in bare):
+        settings["operators"] = bare
+    else:
+        try:
+            data = yaml.safe_load(content)
+        except yaml.YAMLError as exc:
+            raise ValueError(f"Invalid operator-list YAML: {exc}") from exc
+        if isinstance(data, dict):
+            unknown = set(data) - set(OP_LIST_KEYS)
+            if unknown:
+                raise ValueError(f"Unknown operator-list keys: {sorted(unknown)}")
+            for key in OP_LIST_KEYS:
+                value = data.get(key) or []
+                if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+                    raise ValueError(f"{key} must be a list of strings")
+                settings[key] = list(value)
+        elif isinstance(data, list):
+            if any(not isinstance(item, str) for item in data):
+                raise ValueError("Operator-list YAML must contain strings")
+            settings["operators"] = list(data)
+        else:
+            raise ValueError("Operator-list YAML must be a mapping, list, or plain text list")
+
+    for key in ("operators", "skip_operators"):
+        names = settings[key]
+        if len(set(names)) != len(names):
+            raise ValueError(f"Duplicate operators in {key} in {file_path}")
+        for name in names:
+            if _OP_ID_RE.fullmatch(name) is None:
+                raise ValueError(f"Invalid operator name in {file_path}: {name!r}")
+
+    # Without an "operators" key the file only contributes skip fields and the
+    # catalog selection stays the allow-list.
+    if not settings["operators"]:
+        settings["selected_operators"] = None
+    else:
+        settings["selected_operators"] = [
+            name for name in settings["operators"] if name not in set(settings["skip_operators"])
+        ]
+    return settings
+
+
+def apply_op_list(file_path: Path) -> Dict[str, List[str]]:
+    """
+    Load an --op-list file and merge its skip fields into the runtime skip lists.
+
+    Returns:
+        The dictionary from load_op_list, or None when file_path is None.
+    """
+    global SKIP_OPERATORS, SKIP_TEST_PATTERNS, SKIP_TEST_FILES
+
+    if file_path is None:
+        return None
+
+    settings = load_op_list(file_path)
+
+    # Same merge rule as --skip-file: a non-empty list in the file replaces
+    # the list loaded before it.
+    if settings["skip_operators"]:
+        SKIP_OPERATORS = set(settings["skip_operators"])
+        info(f"Loaded {len(SKIP_OPERATORS)} skip_operators from op list {file_path}")
+    if settings["skip_test_patterns"]:
+        SKIP_TEST_PATTERNS = set(settings["skip_test_patterns"])
+        info(f"Loaded {len(SKIP_TEST_PATTERNS)} skip_test_patterns from op list {file_path}")
+    if settings["skip_test_files"]:
+        SKIP_TEST_FILES = set(settings["skip_test_files"])
+        info(f"Loaded {len(SKIP_TEST_FILES)} skip_test_files from op list {file_path}")
+    return settings
+
+
 def apply_skip_file(file_path: Path):
     """
     Load and apply skip lists from file.
@@ -383,7 +497,87 @@ def get_ops_to_test(args) -> List[str]:
             error(f"Failed to read {args.op_list_file}: {e}")
             return []
 
+    op_list_settings = getattr(args, "op_list_settings", None)
+    if op_list_settings is not None and op_list_settings["selected_operators"] is not None:
+        return select_ops_from_op_list(op_list_settings["selected_operators"])
+
     return get_stable_ops()
+
+
+def load_catalog_ids() -> List[str]:
+    """
+    Read the operator ids of the FlagGems checkout under test, in file order.
+
+    Raises:
+        ValueError: the catalog is missing or cannot be parsed.
+    """
+    catalog_file = ROOT / "conf" / "operators.yaml"
+    try:
+        with open(catalog_file, "r", encoding="utf-8") as f:
+            data = yaml.safe_load(f)
+    except (OSError, yaml.YAMLError) as exc:
+        raise ValueError(f"Cannot read operator catalog {catalog_file}: {exc}") from exc
+    if not isinstance(data, dict) or not isinstance(data.get("ops"), list):
+        raise ValueError(f"Invalid operator catalog: {catalog_file}")
+    return [op["id"] for op in data["ops"] if isinstance(op, dict) and isinstance(op.get("id"), str)]
+
+
+def op_list_marker(identifier: str, all_ids: Set[str]) -> str:
+    """
+    Map an operator id from an --op-list file to the pytest marker of its tests.
+
+    pytest rejects marker names starting with '_', so FlagGems marks the tests
+    of such an operator as ``underscore_<name>`` when ``<name>`` is an operator
+    of its own (``_weight_norm`` -> ``underscore_weight_norm``); otherwise the
+    underscores are simply dropped. This is the mapping gems_benchmark.py's
+    benchmark_marker() applies.
+    """
+    if not identifier.startswith("_"):
+        return identifier
+    stripped = identifier.lstrip("_")
+    return f"underscore_{stripped}" if stripped in all_ids else stripped
+
+
+def select_ops_from_op_list(selected: List[str]) -> List[str]:
+    """
+    Turn the --op-list selection into the operator list of the run.
+
+    Args:
+        selected: Names from the file's ``operators`` key minus its
+            ``skip_operators``.
+
+    Returns:
+        The matching operator names, in the order of the file. A name is kept
+        only when it is an id of the operator catalog; it is returned as its
+        pytest marker name (``_weight_norm`` -> ``underscore_weight_norm``).
+        SKIP_OPERATORS (defaults or --skip-file) is applied afterwards.
+    """
+    try:
+        catalog_ids = load_catalog_ids()
+    except ValueError as exc:
+        error(str(exc))
+        return []
+    all_ids = set(catalog_ids)
+
+    ops = []
+    for name in selected:
+        if name not in all_ids:
+            warn(f"Operator from op list is not in the operator catalog, skipping: {name}")
+            continue
+        marker = op_list_marker(name, all_ids)
+        if _MARK_RE.fullmatch(marker) is None:
+            warn(f"Operator {name} has no valid pytest marker, skipping")
+            continue
+        ops.append(marker)
+
+    # skip lists may name the operator either by its catalog id or by its
+    # marker; accept both spellings here.
+    skip_markers = {op_list_marker(name, all_ids) for name in SKIP_OPERATORS}
+    filtered_ops = [op for op in ops if op not in SKIP_OPERATORS and op not in skip_markers]
+    if len(filtered_ops) < len(ops):
+        warn(f"Skipping {len(ops) - len(filtered_ops)} operators from SKIP_OPERATORS list")
+    info(f"Selected {len(filtered_ops)} operators from op list")
+    return filtered_ops
 
 
 def build_mark_expression(ops: List[str]) -> str:
@@ -1237,6 +1431,7 @@ def run_gpu_worker(gpu_id: int, ops: List[str], args, base_output_dir: Path, bas
                 "skip_test_patterns": sorted(SKIP_TEST_PATTERNS),
                 "skip_test_files": sorted(SKIP_TEST_FILES),
                 "skip_file_source": (str(args.skip_file) if args.skip_file else "default"),
+                **({"op_list_source": str(args.op_list)} if args.op_list else {}),
             },
             "operators": all_results,
         }
@@ -1337,6 +1532,9 @@ Examples:
   # Use custom skip file
   python ci_run_tests.py --skip-file my_skip_list.yaml --gpus 0,1,2,3
 
+  # Run only the operators named in an operator list file
+  python ci_run_tests.py --op-list my_ops.yaml --gpus 0,1
+
   # Show skip list
   python ci_run_tests.py --show-skips
         """,
@@ -1344,6 +1542,14 @@ Examples:
 
     parser.add_argument("--ops", help="Comma-separated list of operator IDs, e.g., 'add,softmax,mul'")
     parser.add_argument("--op-list-file", help="Read operator list from file, one ID per line")
+    parser.add_argument(
+        "--op-list",
+        type=Path,
+        default=None,
+        help=("Optional YAML/text operator allow-list (same format as gems_benchmark.py --op-list): "
+              "'operators', plus optional 'skip_operators', 'skip_test_patterns' and "
+              "'skip_test_files'. Default: all stable operators"),
+    )
     parser.add_argument(
         "--gpus",
         default="0",
@@ -1452,6 +1658,16 @@ Examples:
     # Load skip file if provided
     if args.skip_file:
         apply_skip_file(args.skip_file)
+
+    # Load operator list if provided. Its skip fields are merged the same way
+    # as a --skip-file, after it.
+    args.op_list_settings = None
+    if args.op_list:
+        try:
+            args.op_list_settings = apply_op_list(args.op_list)
+        except (OSError, ValueError) as exc:
+            error(f"Invalid --op-list file {args.op_list}: {exc}")
+            sys.exit(1)
 
     # Show skip list if requested
     if args.show_skips:
@@ -1562,6 +1778,7 @@ Examples:
                     "skip_test_patterns": sorted(SKIP_TEST_PATTERNS),
                     "skip_test_files": sorted(SKIP_TEST_FILES),
                     "skip_file_source": (str(args.skip_file) if args.skip_file else "default"),
+                    **({"op_list_source": str(args.op_list)} if args.op_list else {}),
                 },
                 "operators": all_results,
             }

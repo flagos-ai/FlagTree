@@ -49,7 +49,6 @@ RED = "\033[31m"
 YELLOW = "\033[93m"
 NC = "\033[0m"
 TIMEOUT_EXIT_CODE = -100
-MAX_OPTION_VALUES = 256
 REPORT_SCHEMA = "flagtree.gems-benchmark/v1"
 
 ROOT = None
@@ -249,8 +248,6 @@ def load_operator_list(path=None) -> dict:
             if _MARK_RE.fullmatch(name) is None:
                 raise ValueError(f"Invalid marker name in {path}: {name!r}")
     selected = [name for name in operators if name not in set(settings["skip_operators"])]
-    if len(selected) > MAX_OPTION_VALUES or len(set(selected)) != len(selected):
-        raise ValueError(f"Invalid or oversized operator list: {path}")
     settings["selected_operators"] = selected or None
     return settings
 
@@ -516,8 +513,6 @@ def parse_gpu_ids(value: str) -> list[int]:
         raise ValueError(f"No valid GPU IDs specified: {value!r}")
     if len(set(result)) != len(result):
         raise ValueError(f"Duplicate GPU IDs are not allowed: {value!r}")
-    if len(result) > MAX_OPTION_VALUES:
-        raise ValueError(f"Too many GPUs: {len(result)}")
     return result
 
 
@@ -967,8 +962,8 @@ def validate_arguments(parser, args) -> None:
         dtypes = [name.strip() for value in args.dtypes for name in value.split(",") if name.strip()]
         if not dtypes:
             parser.error("--dtypes cannot be empty")
-        if len(dtypes) > MAX_OPTION_VALUES or len(set(dtypes)) != len(dtypes):
-            parser.error("--dtypes must not contain duplicates or oversized lists")
+        if len(set(dtypes)) != len(dtypes):
+            parser.error("--dtypes must not contain duplicates")
         args.dtypes = dtypes
     if args.shape_file is not None and not args.shape_file.expanduser().is_file():
         parser.error(f"Shape file not found: {args.shape_file}")
