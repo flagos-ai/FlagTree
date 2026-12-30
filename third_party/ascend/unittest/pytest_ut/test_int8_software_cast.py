@@ -273,3 +273,110 @@ def test_masked_fp8_literals(fmt):
     out = torch.empty((len(values), 32), dtype=torch.uint8, device="npu")
     _masked_fp8_literals[(1, )](src, out, values)
     assert torch.equal(out.cpu(), torch.tensor(expected, dtype=torch.uint8))
+
+
+@triton.jit
+def _int8_bf16_dequant_direct(q_ptr, s_ptr, out_ptr, ROWS: tl.constexpr, COLS: tl.constexpr, COMMUTE: tl.constexpr):
+    r = tl.arange(0, ROWS)[:, None]
+    c = tl.arange(0, COLS)[None, :]
+    q = tl.load(q_ptr + r * COLS + c)
+    s = tl.load(s_ptr + r)
+    out = (s * q.to(tl.bfloat16)) if COMMUTE else (q.to(tl.bfloat16) * s)
+    tl.store(out_ptr + r * COLS + c, out)
+
+
+@triton.jit
+def _int8_bf16_dequant_wide(q_ptr, s_ptr, out_ptr, ROWS: tl.constexpr, COLS: tl.constexpr):
+    r = tl.arange(0, ROWS)[:, None]
+    c = tl.arange(0, COLS)[None, :]
+    q = tl.load(q_ptr + r * COLS + c)
+    s = tl.load(s_ptr + r)
+    out = (q.to(tl.float32) * s.to(tl.float32)).to(tl.bfloat16)
+    tl.store(out_ptr + r * COLS + c, out)
+
+
+@triton.jit
+def _int8_bf16_dequant_f32_consumer(q_ptr, s_ptr, out_ptr, ROWS: tl.constexpr, COLS: tl.constexpr):
+    r = tl.arange(0, ROWS)[:, None]
+    c = tl.arange(0, COLS)[None, :]
+    q = tl.load(q_ptr + r * COLS + c)
+    s = tl.load(s_ptr + r)
+    # Final BF16 rounding of the product must be preserved before widening.
+    out = (q.to(tl.bfloat16) * s).to(tl.float32)
+    tl.store(out_ptr + r * COLS + c, out)
+
+
+@pytest.mark.parametrize("commute", [False, True])
+@pytest.mark.parametrize("unsigned", [False, True])
+def test_int8_bf16_dequant_mul_promoted(commute, unsigned):
+    if not is_ascend_910b_arch(triton.runtime.driver.active.get_current_target().arch):
+        pytest.skip("910B/910C exact-byte BF16 multiply promotion")
+    rows, cols = 32, 256
+    codes = (torch.arange(256, dtype=torch.uint8)
+             if unsigned else torch.arange(-128, 128, dtype=torch.int32).to(torch.int8))
+    q = codes[None, :].expand(rows, cols).contiguous().npu()
+    # Cover normals, powers of two, rounding midpoints, subnormals, +-0, +-Inf, NaN, and overflow.
+    scale_vals = [
+        0.0,
+        -0.0,
+        1.0,
+        -1.0,
+        0.5,
+        -0.5,
+        1.0 / 3.0,
+        -1.0 / 7.0,
+        math.ldexp(1.0, -133),
+        math.ldexp(-1.0, -133),
+        math.ldexp(127.0, -133),
+        math.ldexp(1.0, -126),
+        math.ldexp(1.0, -125),
+        1.0078125,
+        -1.0078125,
+        1.9921875,
+        3.140625,
+        -2.71875,
+        0.00390625,
+        -0.00390625,
+        127.0,
+        -128.0,
+        256.0,
+        -256.0,
+        math.ldexp(1.0, 120),
+        math.ldexp(255.0, 120),
+        math.ldexp(-255.0, 120),
+        math.ldexp(1.0, 126),
+        math.ldexp(-1.0, 126),
+        math.inf,
+        -math.inf,
+        math.nan,
+    ]
+    assert len(scale_vals) == rows
+    s = torch.tensor(scale_vals, dtype=torch.bfloat16, device="npu")
+    direct_out = torch.empty((rows, cols), dtype=torch.bfloat16, device="npu")
+    wide_out = torch.empty((rows, cols), dtype=torch.bfloat16, device="npu")
+
+    compiled = _int8_bf16_dequant_direct[(1, )](q, s, direct_out, rows, cols, commute)
+    _int8_bf16_dequant_wide[(1, )](q, s, wide_out, rows, cols)
+
+    got = direct_out.cpu()
+    expected = wide_out.cpu()
+    assert torch.equal(torch.isnan(got), torch.isnan(expected))
+    finite_or_inf = ~torch.isnan(expected)
+    assert torch.equal(got.view(torch.uint16)[finite_or_inf], expected.view(torch.uint16)[finite_or_inf])
+
+    # Verify the lowered IR widens the byte operand directly to FP32 without an intermediate BF16 roundtrip.
+    ttadapter = compiled.asm["ttadapter"]
+    cast_op = "arith.uitofp" if unsigned else "arith.sitofp"
+    assert f"{cast_op}" in ttadapter and "to tensor<32x256xf32>" in ttadapter
+    assert "to tensor<32x256xbf16>" not in "\n".join(line for line in ttadapter.splitlines() if cast_op in line)
+    assert "arith.mulf" in ttadapter and ": tensor<32x256xf32>" in ttadapter
+    assert "arith.truncf" in ttadapter and "to tensor<32x256xbf16>" in ttadapter
+
+    if not commute and not unsigned:
+        # Confirm the product's BF16 rounding is preserved even when immediately widened to FP32.
+        f32_out = torch.empty((rows, cols), dtype=torch.float32, device="npu")
+        _int8_bf16_dequant_f32_consumer[(1, )](q, s, f32_out, rows, cols)
+        got_f32 = f32_out.cpu()
+        expected_f32 = expected.float()
+        assert torch.equal(torch.isnan(got_f32), torch.isnan(expected_f32))
+        assert torch.equal(got_f32.view(torch.uint32)[finite_or_inf], expected_f32.view(torch.uint32)[finite_or_inf])

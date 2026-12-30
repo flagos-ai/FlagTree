@@ -786,6 +786,133 @@ static void lowerRemainingRint(math::RoundEvenOp op, IRRewriter &rewriter) {
   rewriter.replaceOp(
       op, restoreRintSign(op.getLoc(), result, op.getOperand(), rewriter));
 }
+
+static Type withF32ElementType(Type ty, Builder &builder) {
+  if (ty.isBF16())
+    return builder.getF32Type();
+  if (auto ranked = dyn_cast<RankedTensorType>(ty);
+      ranked && ranked.getElementType().isBF16())
+    return ranked.clone(builder.getF32Type());
+  return {};
+}
+
+static Operation *exactByteToFloatCast(Value value) {
+  if (auto cast = value.getDefiningOp<arith::SIToFPOp>())
+    return getElementTypeOrSelf(cast.getIn()).isInteger(8) ? cast.getOperation()
+                                                           : nullptr;
+  if (auto cast = value.getDefiningOp<arith::UIToFPOp>())
+    return getElementTypeOrSelf(cast.getIn()).isInteger(8) ? cast.getOperation()
+                                                           : nullptr;
+  return nullptr;
+}
+
+static Value exactByteFp32Source(Value value) {
+  auto trunc = value.getDefiningOp<arith::TruncFOp>();
+  if (!trunc || !getElementTypeOrSelf(trunc.getIn()).isF32())
+    return {};
+  return exactByteToFloatCast(trunc.getIn()) ? trunc.getIn() : Value();
+}
+
+static Value stripBf16ViewOps(Value value, Builder &builder,
+                              SmallVectorImpl<Operation *> *views = nullptr) {
+  while (Operation *op = value.getDefiningOp()) {
+    if (!isa<triton::BroadcastOp, triton::ExpandDimsOp, triton::SplatOp,
+             triton::ReshapeOp>(op))
+      break;
+    Value src = op->getOperand(0);
+    if (!withF32ElementType(src.getType(), builder))
+      break;
+    if (views)
+      views->push_back(op);
+    value = src;
+  }
+  return value;
+}
+
+static bool hasExactByteBf16Source(Value value, Builder &builder) {
+  Value base = stripBf16ViewOps(value, builder);
+  return exactByteToFloatCast(base) || exactByteFp32Source(base);
+}
+
+static Value replayBf16ViewOpInF32(Operation *view, Value src,
+                                   PatternRewriter &rewriter) {
+  Location loc = view->getLoc();
+  Type f32Ty = withF32ElementType(view->getResult(0).getType(), rewriter);
+  if (isa<triton::BroadcastOp>(view))
+    return rewriter.create<triton::BroadcastOp>(loc, f32Ty, src);
+  if (auto expand = dyn_cast<triton::ExpandDimsOp>(view))
+    return rewriter.create<triton::ExpandDimsOp>(loc, f32Ty, src,
+                                                 expand.getAxisAttr());
+  if (isa<triton::SplatOp>(view))
+    return rewriter.create<triton::SplatOp>(loc, f32Ty, src);
+  auto reshape = cast<triton::ReshapeOp>(view);
+  return rewriter.create<triton::ReshapeOp>(loc, f32Ty, src,
+                                            reshape.getAllowReorderAttr(),
+                                            reshape.getEfficientLayoutAttr());
+}
+
+static Value widenBf16MulOperandToF32(Value value, PatternRewriter &rewriter) {
+  SmallVector<Operation *> views;
+  Value base = stripBf16ViewOps(value, rewriter, &views);
+  Value baseF32;
+  if (Value existing = exactByteFp32Source(base)) {
+    baseF32 = existing;
+  } else if (Operation *castOp = exactByteToFloatCast(base)) {
+    PatternRewriter::InsertionGuard guard(rewriter);
+    rewriter.setInsertionPoint(castOp);
+    Location castLoc = castOp->getLoc();
+    Type castF32Ty =
+        withF32ElementType(castOp->getResult(0).getType(), rewriter);
+    if (isa<arith::SIToFPOp>(castOp))
+      baseF32 = rewriter.create<arith::SIToFPOp>(castLoc, castF32Ty,
+                                                 castOp->getOperand(0));
+    else
+      baseF32 = rewriter.create<arith::UIToFPOp>(castLoc, castF32Ty,
+                                                 castOp->getOperand(0));
+    // Replace the byte->bf16 cast with truncf(byte->f32) so other uses share
+    // the widened FP32 value and dead truncf is eliminated when only mulf uses
+    // it.
+    Value rounded = rewriter.create<arith::TruncFOp>(
+        castLoc, castOp->getResult(0).getType(), baseF32);
+    rewriter.replaceOp(castOp, rounded);
+  } else {
+    Type baseF32Ty = withF32ElementType(base.getType(), rewriter);
+    baseF32 =
+        rewriter.createOrFold<arith::ExtFOp>(base.getLoc(), baseF32Ty, base);
+  }
+  Value cur = baseF32;
+  for (Operation *view : llvm::reverse(views))
+    cur = replayBf16ViewOpInF32(view, cur, rewriter);
+  return cur;
+}
+
+// On 910B/910C, BF16 vector multiply is promoted to FP32 in BiShengIR. Every
+// 8-bit integer is exact in BF16 and its product with any BF16 value fits in
+// FP32 significand precision (<= 16 <= 24 bits) without FP32 subnormal
+// rounding. Carrying the widened FP32 byte into the multiply and rounding only
+// the product avoids the intermediate FP32 -> BF16 -> FP32 cast pair while
+// preserving bit-exact BF16 semantics.
+struct PromoteExactByteBf16Mul : OpRewritePattern<arith::MulFOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(arith::MulFOp op,
+                                PatternRewriter &rewriter) const override {
+    Type resultTy = op.getType();
+    if (!withF32ElementType(resultTy, rewriter))
+      return failure();
+    if (!hasExactByteBf16Source(op.getLhs(), rewriter) &&
+        !hasExactByteBf16Source(op.getRhs(), rewriter))
+      return failure();
+    Value lhsF32 = widenBf16MulOperandToF32(op.getLhs(), rewriter);
+    Value rhsF32 = op.getLhs() == op.getRhs()
+                       ? lhsF32
+                       : widenBf16MulOperandToF32(op.getRhs(), rewriter);
+    Value prodF32 = rewriter.create<arith::MulFOp>(op.getLoc(), lhsF32, rhsF32,
+                                                   op.getFastmathAttr());
+    rewriter.replaceOpWithNewOp<arith::TruncFOp>(op, resultTy, prodF32);
+    return success();
+  }
+};
 } // namespace
 
 namespace {
@@ -812,8 +939,9 @@ void TritonToHFusionPass::runOnOperation() {
       arch.starts_with("Ascend910B") || arch.starts_with("Ascend910_93");
   patterns.add<TritonFpToFpToHFusionConversion>(&getContext(), on910B);
   if (on910B)
-    patterns.add<LowerScalarUIntToFp32, PackExactHighWord,
-                 FuseSaturatingByteRound, FuseClampedByteRound>(&getContext());
+    patterns
+        .add<LowerScalarUIntToFp32, PackExactHighWord, FuseSaturatingByteRound,
+             FuseClampedByteRound, PromoteExactByteBf16Mul>(&getContext());
 
   // Apply patterns with greedy rewriting
   // This allows patterns to return failure() without causing pass failure
