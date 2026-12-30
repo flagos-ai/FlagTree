@@ -209,8 +209,11 @@ class HIPOptions:
         gfx_major = int(self.arch[3:-2])  # Drop "gfx" prefix and minor/patch number
         warp_size = 32 if gfx_major >= 10 else 64
         object.__setattr__(self, 'warp_size', warp_size)
-        assert self.num_warps > 0 and (self.num_warps & (self.num_warps - 1)) == 0, \
-            "num_warps must be a power of 2"
+        # Only TTIR conversion can verify that the default WS partition
+        # admits a 4+2 split. Keep six in the launch options and cache key.
+        if not (self.arch == "gfx938" and self.num_warps == 6):
+            assert self.num_warps > 0 and (self.num_warps & (self.num_warps - 1)) == 0, \
+                "num_warps must be a power of 2"
 
         if (self.arch == 'gfx950') and (self.kpack != 1):
             warnings.warn(
@@ -720,6 +723,9 @@ class HIPBackend(BaseBackend):
 
     @staticmethod
     def make_llir(src, metadata, options):
+        # Gluon and direct TTGIR inputs bypass the TTIR partition planner.
+        if options.num_warps == 6 and src.get_int_attr("ttg.hcu.explicit-ws") is None:
+            raise ValueError("num_warps=6 requires gfx938 warp specialization")
         mod = src
         # TritonGPU -> LLVM-IR (MLIR)
         pm = ir.pass_manager(mod.context)

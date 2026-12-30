@@ -154,21 +154,21 @@ def test_reject_unsafe_ws(count, extra, mismatch, diagnostic, capfd):
     assert diagnostic in capfd.readouterr().err
 
 
-@triton.jit
-def _unsplittable(n):
-    tle.gpu.warp_specialize([(_barriers, (n, False)), (_barriers, (n, False))],
-                            [4], [64], default_num_warps=6)
-
-
 def test_reject_unsplittable_consumer(capfd):
     with pytest.raises(RuntimeError, match="PassManager"):
-        _unsplittable.warmup(5, grid=(1,), num_stages=1)
+        _bad_ws.warmup(5, 4, False, False, grid=(1,), num_warps=6, num_stages=1)
     assert "six-wave consumer requires a dot" in capfd.readouterr().err
+
+
+def test_reject_six_waves_without_ws(capfd):
+    with pytest.raises(RuntimeError, match="PassManager"):
+        _barriers.warmup(5, False, grid=(1,), num_warps=6, num_stages=1)
+    assert "num_warps=6 requires a single gfx938 warp_specialize" in capfd.readouterr().err
 
 
 def test_reject_non_power_of_two_layout():
     with pytest.raises(AssertionError, match="num_warps must be a power of 2"):
-        _bad_ws.warmup(5, 4, False, False, grid=(1,), num_warps=6, num_stages=1)
+        _bad_ws.warmup(5, 4, False, False, grid=(1,), num_warps=3, num_stages=1)
 
 
 @triton.jit
@@ -214,13 +214,13 @@ def _dot_consumer(src, out, ring, SIZE: tl.constexpr, PAD: tl.constexpr, SHARED_
 
 
 @triton.jit
-def _dot_kernel(private, shared, out, SIZE: tl.constexpr, PAD: tl.constexpr, WAVES: tl.constexpr,
-                SHARED_A: tl.constexpr, EFFECT: tl.constexpr):
+def _dot_kernel(private, shared, out, SIZE: tl.constexpr, PAD: tl.constexpr, SHARED_A: tl.constexpr,
+                EFFECT: tl.constexpr):
     ring = tle.gpu.alloc([2, 128, 64], tl.float8e4nv, nv_mma_shared_layout=False)
     tle.gpu.warp_specialize([
         (_dot_consumer, (private, out, ring, SIZE, PAD, SHARED_A, EFFECT)),
         (_dot_producer, (shared, ring)),
-    ], [4], [64], default_num_warps=WAVES)
+    ], [4], [64])
 
 
 @pytest.mark.parametrize("waves,shared_a", [(4, False), (6, False), (6, True), (8, False)])
@@ -231,8 +231,8 @@ def test_dot_partition_layout(waves, shared_a):
     shared = torch.randint(-3, 4, (128, 128), device="cuda").to(torch.float8_e4m3fn)
     a, b = (shared, private) if shared_a else (private, shared)
     out = torch.full((a.shape[0], b.shape[0]), float("nan"), device="cuda")
-    kernel = _dot_kernel[(1,)](private, shared, out, size, triton.next_power_of_2(size), waves, shared_a, False,
-                               num_stages=1, kpack=2)
+    kernel = _dot_kernel[(1,)](private, shared, out, size, triton.next_power_of_2(size), shared_a, False,
+                               num_warps=waves, num_stages=1, kpack=2)
     torch.testing.assert_close(out, a.float() @ b.float().T, atol=0, rtol=0)
     assert kernel.metadata.num_warps == waves + 4
     assert "partition1(" not in kernel.asm["ttir"]
@@ -254,5 +254,5 @@ def test_dot_partition_layout(waves, shared_a):
 def test_reject_duplicate_consumer_effect(capfd):
     fp8 = torch.float8_e4m3fn
     with pytest.raises(RuntimeError, match="PassManager"):
-        _dot_kernel.warmup(fp8, fp8, torch.float32, 192, 256, 6, False, True, grid=(1,), num_stages=1)
+        _dot_kernel.warmup(fp8, fp8, torch.float32, 192, 256, False, True, grid=(1,), num_warps=6, num_stages=1)
     assert "without other side effects" in capfd.readouterr().err

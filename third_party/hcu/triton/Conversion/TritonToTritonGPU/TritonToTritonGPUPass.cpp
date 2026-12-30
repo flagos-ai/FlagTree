@@ -1243,26 +1243,18 @@ public:
     MLIRContext *context = &getContext();
     ModuleOp mod = getOperation();
     Builder b(&getContext());
-    unsigned layout = numWarps;
-    bool splitConsumer = false;
     SmallVector<WarpSpecializeOp> specializations;
     mod.walk([&](WarpSpecializeOp op) { specializations.push_back(op); });
-    if (specializations.size() == 1 && this->target.getValue() == "hip:gfx938") {
-      auto ws = specializations.front();
-      if (auto logical = ws->getAttrOfType<IntegerAttr>(
-              "ttg.hcu.logical-default-waves")) {
-        int64_t width = logical.getInt();
-        splitConsumer = width == 6;
-        if (width < 1 || width > 8 ||
-            (!splitConsumer && !llvm::isPowerOf2_64(width))) {
-          ws.emitOpError("invalid logical default wave count");
-          return signalPassFailure();
-        }
-        // Only the first physical partition supplies the module layout.
-        // The planner adds the remaining two waves as an isolated worker.
-        layout = splitConsumer ? 4 : width;
-      }
+    // numWarps is the logical default width. Never construct a six-wave
+    // layout: splitSixWaveConsumer adds the other two waves as a worker.
+    const bool splitConsumer = numWarps == 6;
+    if (splitConsumer &&
+        (target.getValue() != "hip:gfx938" || specializations.size() != 1)) {
+      mod.emitError("num_warps=6 requires a single gfx938 warp_specialize "
+                    "with a partitionable dot consumer");
+      return signalPassFailure();
     }
+    const unsigned layout = splitConsumer ? 4 : numWarps.getValue();
     mod->setAttr(AttrNumWarpsName, b.getI32IntegerAttr(layout));
     mod->setAttr(AttrNumThreadsPerWarp, b.getI32IntegerAttr(threadsPerWarp));
     mod->setAttr(AttrNumCTAsName, b.getI32IntegerAttr(numCTAs));

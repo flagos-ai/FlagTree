@@ -354,7 +354,6 @@ def warp_specialize(
     functions_and_args,
     worker_num_warps,
     worker_num_regs,
-    default_num_warps=None,
     _semantic: TLESemantic | None = None,
     _generator=None,
 ):
@@ -364,10 +363,7 @@ def warp_specialize(
     ``functions_and_args[0]`` is emitted into the default partition. Later
     entries are emitted into worker partitions, with their warp counts and
     requested register counts provided by ``worker_num_warps`` and
-    ``worker_num_regs``. On gfx938, ``default_num_warps`` can specify the
-    logical width of the default role independently of the kernel layout.
-    Six waves require a partitionable dot consumer. The compiler assigns
-    its output slices and preserves the CTA rendezvous in both partitions.
+    ``worker_num_regs``.
     """
     if _generator is None:
         raise ValueError("warp_specialize requires a Triton code generator")
@@ -420,13 +416,6 @@ def warp_specialize(
         ws_op = mthreads_warp_specialize.create_op(builder, result_types, worker_num_warps)
     else:
         ws_op = builder.create_warp_specialize(result_types, worker_arg_handles, worker_num_warps)
-    logical = tl._unwrap_if_constexpr(default_num_warps)
-    if logical is not None:
-        if getattr(builder.options, "arch", None) != "gfx938":
-            raise ValueError("default_num_warps requires gfx938")
-        if type(logical) is not int or logical not in (1, 2, 4, 6, 8):
-            raise ValueError("default_num_warps must be 1, 2, 4, 6 or 8")
-        ws_op.set_attr("ttg.hcu.logical-default-waves", builder.get_int32_attr(logical))
     real_default_block = builder.create_block_with_parent(ws_op.get_default_region(), [])
     default_block.merge_block_before(real_default_block)
     default_block = real_default_block
