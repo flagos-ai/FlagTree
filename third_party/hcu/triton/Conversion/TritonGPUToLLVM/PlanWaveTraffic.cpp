@@ -5,7 +5,6 @@
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 
 namespace mlir::triton::gpu {
-#define GEN_PASS_DEF_HCUPLANWAVECACHE
 #define GEN_PASS_DEF_HCUPLANWAVESTREAMING
 #define GEN_PASS_DEF_HCUPLANWAVECOMPUTE
 #include "triton/Conversion/TritonGPUToLLVM/Passes.h.inc"
@@ -208,25 +207,6 @@ static void planCompute(WarpSpecializeOp ws) {
     planRegisterLifetimes(group, budget, prioritizeBursts, readerWaves);
   }
 }
-
-static void planCache(WarpSpecializeOp ws) {
-  // Mark WS candidates only. Lowering checks vector width and masks
-  // before setting the descriptor stride. Preserve explicit policies.
-  ws.walk([&](Operation *op) {
-    if (isa<hcugpu::BufferLoadOp, hcugpu::BufferLoadToLocalOp>(op) &&
-        !op->hasAttr("hcug.fp8_cache_stride"))
-      op->setAttr("hcug.wave_cache", UnitAttr::get(ws.getContext()));
-  });
-}
-
-struct PlanWaveCache
-    : mlir::triton::gpu::impl::HCUPlanWaveCacheBase<PlanWaveCache> {
-  void runOnOperation() override {
-    ModuleOp mod = getOperation();
-    if (mod->hasAttr("ttg.hcu.explicit-ws"))
-      mod.walk([](WarpSpecializeOp ws) { planCache(ws); });
-  }
-};
 
 struct PlanWaveStreaming
     : mlir::triton::gpu::impl::HCUPlanWaveStreamingBase<PlanWaveStreaming> {

@@ -4,7 +4,7 @@ from triton._common_ir import ENABLED as COMMON_IR_ENABLED
 from triton import knobs
 from triton.runtime.errors import HSACOError
 from triton.runtime._distributed import DistributedRtContext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Dict, Tuple
 from types import ModuleType
 import hashlib
@@ -566,6 +566,17 @@ class HIPBackend(BaseBackend):
             raise ValueError("gfx938 explicit warp specialization cannot use gfx946 WASP/WDRA")
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
+        ws_fp8_planner = explicit_ws and hasattr(options, "fp8_warps_m")
+        if explicit_ws:
+            # Each partition owns its MMAC grid and the caller owns the LDS
+            # ring. Use the ordinary HCU operand and address planners when
+            # available, without asking them to choose a grid or reuse slots.
+            overrides = dict(optimize_epilogue=True, fold_load_to_dot_operand=True)
+            if ws_fp8_planner:
+                overrides.update(fp8_warps_m=0, gemm_buffer_mode="default",
+                                 fp8_a_cache_swizzle=True, fp8_b_cache_swizzle=True)
+                mod.set_attr("hcug.fp8_affine", ir.builder(mod.context).get_unit_attr())
+            options = replace(options, **overrides)
         emuTF32 = False
         passes.ttgpuir.add_coalesce(pm)
         passes.ttgpuir.add_process_shared_memory_hint(pm)  # flagtree hints
@@ -587,12 +598,16 @@ class HIPBackend(BaseBackend):
         hcu.passes.ttgpuir.add_accelerate_matmul(pm, options.arch, options.matrix_instr_nonkdim, options.kpack,
                                                  options.mmac_layout_force)
         passes.ttgpuir.add_remove_layout_conversions(pm)
-        if explicit_ws or options.optimize_epilogue:
+        if options.optimize_epilogue:
             hcu.passes.ttgpuir.add_optimize_epilogue(pm)
         if options.lds_dot_operands:
             passes.ttgpuir.add_optimize_dot_operands(pm, False)
             mod.set_attr("hcu.ds_read_m32x16", ir.builder(mod.context).get_unit_attr())
-        hcu.passes.ttgpuir.add_optimize_dot_operands(pm, options.arch, explicit_ws or options.fold_load_to_dot_operand)
+        if ws_fp8_planner:
+            # Let the shared FP8 planner see the original blocked loads.
+            # The WS fold below also handles guarded rows and LDS views.
+            hcu.passes.ttgpuir.add_optimize_dot_operands(pm, options.arch, False)
+        hcu.passes.ttgpuir.add_optimize_dot_operands(pm, options.arch, options.fold_load_to_dot_operand)
 
         hcu.passes.ttgpuir.add_mls_encoding_insertion(pm)
         passes.ttgpuir.add_remove_layout_conversions(pm)
@@ -677,7 +692,6 @@ class HIPBackend(BaseBackend):
             passes.ttgpuir.add_allocate_warp_groups(pm)
             # Consume the checked protocol without changing group membership,
             # slot ownership, or the sequence of CTA rendezvous.
-            passes.ttgpuir.add_plan_wave_cache(pm)
             passes.ttgpuir.add_plan_wave_streaming(pm)
             passes.ttgpuir.add_plan_wave_compute(pm)
         pm.run(mod, 'make_ttgir')

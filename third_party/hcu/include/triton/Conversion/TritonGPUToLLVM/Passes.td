@@ -26,10 +26,6 @@ def TritonGPUGlobalScratchAllocationPass : Pass<"tritongpu-global-scratch-memory
   ];
 }
 
-def HCUPlanWaveCache : Pass<"hcu-plan-wave-cache", "mlir::ModuleOp"> {
-  let summary = "Plan full-width gfx938 raw buffer cache swizzling";
-}
-
 def HCUPlanWaveStreaming : Pass<"hcu-plan-wave-streaming", "mlir::ModuleOp"> {
   let summary = "Select streaming traffic for verified LDS rings";
 }

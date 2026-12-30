@@ -1,3 +1,4 @@
+#include "llvm/ADT/SmallPtrSet.h"
 #include "Dialect/TritonHCUGPU/IR/Dialect.h"
 #include "TritonHCUGPUTransforms/Passes.h"
 #include "hcu/lib/TritonHCUGPUToLLVM/Utility.h"
@@ -6,7 +7,6 @@
 #include "triton/Analysis/AxisInfo.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
-#include "llvm/ADT/SmallPtrSet.h"
 #include <limits>
 
 // This pass computes, for each AsyncWait, the number of outstanding async
@@ -431,6 +431,19 @@ struct TritonHCUGPUUpdateAsyncWaitCountPass
         [&](ttg::AsyncWaitOp waitOp) { waitOps.push_back(waitOp); });
 
     ModuleAxisInfoAnalysis axisInfo(m);
+    // A TLE copy that was already coalesced can still carry the default
+    // contiguity of one. Give the affine row analysis the same proven
+    // vector width as buffer lowering, without changing the LDS layout.
+    if (m->hasAttr("ttg.hcu.explicit-ws") && m->hasAttr("hcug.fp8_affine"))
+      m.walk([&](hcugpu::BufferLoadToLocalOp copy) {
+        if (copy.getMask() || copy.getOther() || copy.getContiguity() != 1 ||
+            !isa<Float8E4M3FNType>(copy.getDest().getType().getElementType()))
+          return;
+        unsigned width = LLVM::HCU::getVectorSize(copy.getPtr(),
+                                                  copy.getOffsets(), axisInfo);
+        if (width > 1)
+          copy.setContiguity(width);
+      });
     // Cache #intrinsic per asyc op to avoid expensive recomputations
     DenseMap<Operation *, int> intrinsicCountCache;
     auto countAsyncLoadInstructions = [&](Operation *op) {
