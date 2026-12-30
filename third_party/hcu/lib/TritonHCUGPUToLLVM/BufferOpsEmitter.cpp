@@ -113,16 +113,12 @@ Value BufferEmitter::emitLoad(Type type, Value rsrcDesc, Value offset,
 ROCDL::RawPtrBufferLoadLdsOp
 BufferEmitter::emitLoadToLds(Type type, Value byteWidth, Value rsrcDesc,
                              Value offset, Value dst, Value pred,
-                             triton::CacheModifier cm, bool streamInput) {
+                             triton::CacheModifier cm) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   SmallVector<Value, 6> commonArgs;
   fillCommonArgs(type, rsrcDesc, offset, pred, cm, /*isBufferLoad=*/true,
                  commonArgs);
-  // gfx938 raw buffer load-to-LDS auxiliary operand. Keep GLC unchanged.
-  if (streamInput) {
-    constexpr int32_t slc = 1 << 1;
-    commonArgs[3] = b.or_(commonArgs[3], b.i32_val(slc));
-  }
+  Type bufferType = getBufferOpType(type, false);
   return ROCDL::RawPtrBufferLoadLdsOp::create(
       rewriter, loc, TypeRange{},
       ValueRange{
@@ -187,8 +183,7 @@ Value BufferEmitter::emitAtomicRMW(RMWOp rmwType, Type type, Value rsrcDesc,
 }
 
 void BufferEmitter::emitStore(Value rsrcDesc, Value offset, Value data,
-                              Value pred, triton::CacheModifier cm,
-                              bool streamOutput) {
+                              Value pred, triton::CacheModifier cm) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   VectorType vecTy = cast<VectorType>(data.getType());
   Type bufferType = getBufferOpType(vecTy, false);
@@ -197,11 +192,6 @@ void BufferEmitter::emitStore(Value rsrcDesc, Value offset, Value data,
   SmallVector<Value, 6> args{data};
   fillCommonArgs(vecTy, rsrcDesc, offset, pred, cm, /*isBufferLoad=*/false,
                  args);
-  if (streamOutput) {
-    // gfx938 raw buffer store auxiliary operand, GLC and SLC bits.
-    constexpr int32_t glc = 1 << 0, slc = 1 << 1;
-    args.back() = b.int_val(32, glc | slc);
-  }
   ROCDL::RawPtrBufferStoreOp::create(rewriter, loc, TypeRange{}, args,
                                      ArrayRef<NamedAttribute>());
 }

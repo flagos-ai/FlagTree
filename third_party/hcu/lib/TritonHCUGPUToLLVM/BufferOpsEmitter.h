@@ -74,8 +74,7 @@ struct BufferEmitter {
   ROCDL::RawPtrBufferLoadLdsOp emitLoadToLds(Type type, Value byteWidth,
                                              Value rsrcDesc, Value offset,
                                              Value dst, Value pred,
-                                             CacheModifier cm,
-                                             bool streamInput = false);
+                                             CacheModifier cm);
 
   // Emit a predicated rocdl.raw.ptr.buffer.atomic.* RMWOp
   Value emitAtomicRMW(RMWOp rmwType, Type type, Value rsrcDesc, Value offset,
@@ -87,7 +86,7 @@ struct BufferEmitter {
 
   // Emit a predicated rocdl.raw.ptr.buffer.store
   void emitStore(Value rsrcDesc, Value offset, Value data, Value pred,
-                 CacheModifier cm, bool streamOutput = false);
+                 CacheModifier cm);
 
 private:
   // Fill common buffer operation arguments.

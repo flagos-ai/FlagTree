@@ -910,15 +910,9 @@ struct BufferLoadToLocalOpConversion
         getFreeVariableMasks(ptrType), rewriter, loc, targetInfo);
 
     auto [laneId, warpId] = getLaneAndWarpId(rewriter, loc);
-    // Restrict SLC to long, full-width bursts (at least 128 bytes per
-    // lane). Use the same eight-vector threshold as the streaming store.
-    bool streamInput = targetInfo.getArch() == "gfx938" &&
-                       op->hasAttr("ttg.hcu.streaming-input") &&
-                       vec * dstTy.getElementTypeBitWidth() == 128 &&
-                       offsetElems.size() >= 8 * vec;
     auto emitBufferLoadLds =
         [this, &op, &b, &bufferEmitter, &rsrcDesc, laneId = laneId, threadPred,
-         offsetTy, otherTy, hasOther, requiresSrcPtrSwizzling, streamInput](
+         offsetTy, otherTy, hasOther, requiresSrcPtrSwizzling](
             RewriterBase &rewriter, Location loc, ArrayRef<Value> loadVals,
             Value shmemAddr, int startIdx, VectorType vecTy,
             Value multicastMask) -> SmallVector<Value> {
@@ -944,8 +938,7 @@ struct BufferLoadToLocalOpConversion
 
       auto bufferLoadToLds = bufferEmitter.emitLoadToLds(
           vecTy, vecBytesVal, rsrcDesc, offsetElem, shmemAddr,
-          hasOther ? b.true_val() : maybeSwizzledMaskElem, op.getCache(),
-          streamInput && vecBits == 128);
+          hasOther ? b.true_val() : maybeSwizzledMaskElem, op.getCache());
       if (targetInfo.requiresAliasInfoForAsyncOps())
         HCU::addAsyncCopyAliasScope(bufferLoadToLds);
 
@@ -1754,11 +1747,6 @@ struct BufferStoreOpConversion
     SmallVector<Value> maskElems =
         getMaskElemsAndUpdateVeclen(rewriter, loc, llMask, mask, vec);
 
-    // Restrict streaming to long runs of full-width output stores.
-    bool streamOutput = targetInfo.getArch() == "gfx938" &&
-                        op->hasAttr("ttg.hcu.streaming-output") &&
-                        vec * valueElemTy.getIntOrFloatBitWidth() == 128 &&
-                        numElems / vec >= 8;
     // FIXME: Explicitly disable cache swizzling(introduced by oai commit
     // 7fffa0df) for
     //        buffer ops on HCUs as more hcu-specific details (stride field
@@ -1766,6 +1754,7 @@ struct BufferStoreOpConversion
     // Value rsrcDesc = bufferEmitter.createResourceDescriptor(llPtr, llStride);
     Value rsrcDesc = bufferEmitter.createResourceDescriptor(llPtr);
     MLIRContext *ctx = rewriter.getContext();
+    auto moduleOp = op->getParentOfType<ModuleOp>();
     auto freeVarMasks = getFreeVariableMasks(valueTy);
     Value threadPred =
         emitRedundantThreadPredicate(freeVarMasks, rewriter, loc, targetInfo);
@@ -1785,7 +1774,7 @@ struct BufferStoreOpConversion
           rewriter, this->getTypeConverter(), loc, cast<VectorType>(vecTy),
           valueElems, vecStart);
       bufferEmitter.emitStore(rsrcDesc, offsetElems[vecStart], storeVal, pred,
-                              cacheMod, streamOutput);
+                              cacheMod);
     } // end vec
 
     rewriter.eraseOp(op);

@@ -262,7 +262,6 @@ static void annotateStaticRing(WarpSpecializeOp ws, ArrayRef<Region *> groups) {
         return;
   }
   Builder b(ws.getContext());
-  ws->setAttr("ttg.hcu.writer-group", b.getI32IntegerAttr(producer));
   ws->setAttr("ttg.hcu.ready-slots", b.getDenseI32ArrayAttr(ready));
 
   for (auto &t : timelines) {
@@ -409,7 +408,6 @@ static void scheduleRingWaits(WarpSpecializeOp ws, ArrayRef<Region *> groups) {
   first->setAttr("ttg.hcu.inflight-lds", flag);
   for (auto bar : privateReads)
     bar->setAttr("ttg.hcu.private-vm", flag);
-  writer->setAttr("ttg.hcu.ring-writer", flag);
 }
 
 static LogicalResult checkStaticGroups(WarpSpecializeOp ws) {

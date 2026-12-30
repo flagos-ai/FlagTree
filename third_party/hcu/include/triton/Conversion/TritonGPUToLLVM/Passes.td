@@ -26,10 +26,6 @@ def TritonGPUGlobalScratchAllocationPass : Pass<"tritongpu-global-scratch-memory
   ];
 }
 
-def HCUPlanWaveStreaming : Pass<"hcu-plan-wave-streaming", "mlir::ModuleOp"> {
-  let summary = "Select streaming traffic for verified LDS rings";
-}
-
 def HCUPlanWaveCompute : Pass<"hcu-plan-wave-compute", "mlir::ModuleOp"> {
   let summary = "Schedule register-resident dot operands and priority";
 }

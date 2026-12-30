@@ -692,7 +692,6 @@ class HIPBackend(BaseBackend):
             passes.ttgpuir.add_allocate_warp_groups(pm)
             # Consume the checked protocol without changing group membership,
             # slot ownership, or the sequence of CTA rendezvous.
-            passes.ttgpuir.add_plan_wave_streaming(pm)
             passes.ttgpuir.add_plan_wave_compute(pm)
         pm.run(mod, 'make_ttgir')
         diagnostics = mod.get_operation().get_str_attr("hcug.async_load_diagnostics")
@@ -926,7 +925,6 @@ class HIPBackend(BaseBackend):
 
         llvm.optimize_module(llvm_mod, llvm.OPTIMIZE_O3, options.arch, '', [], options.enable_fp_fusion)
         if explicit_ws:
-            hcu.fold_ws_word_phis(llvm_mod)
             hcu.schedule_ws_handoffs(llvm_mod)
 
         # Architectures with architected SGPRs store the workgroup id in ttmp9 (X) and ttmp7 (Y[15:0], Z[31:16]).

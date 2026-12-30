@@ -5,7 +5,6 @@
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 
 namespace mlir::triton::gpu {
-#define GEN_PASS_DEF_HCUPLANWAVESTREAMING
 #define GEN_PASS_DEF_HCUPLANWAVECOMPUTE
 #include "triton/Conversion/TritonGPUToLLVM/Passes.h.inc"
 } // namespace mlir::triton::gpu
@@ -15,50 +14,13 @@ using namespace mlir::triton;
 using namespace mlir::triton::gpu;
 
 namespace {
-// Consume the verified partition and slot metadata. These profitability
-// passes never create, erase or move a rendezvous or change its participants.
+// Consume the verified partition and slot metadata. The compute pass
+// preserves rendezvous order and participation.
 static SmallVector<Region *> regions(WarpSpecializeOp ws) {
   SmallVector<Region *> groups{&ws.getDefaultRegion()};
   for (Region *group : ws.getPartitionRegions())
     groups.push_back(group);
   return groups;
-}
-
-static void planStreaming(WarpSpecializeOp ws) {
-  Builder b(ws.getContext());
-  ws.walk([&](hcugpu::BufferLoadToLocalOp copy) {
-    if (copy->hasAttr("ttg.hcu.ring-writer") && !copy.getMask() &&
-        !copy.getOther() && copy.getCache() == CacheModifier::NONE)
-      copy->setAttr("ttg.hcu.streaming-input", b.getUnitAttr());
-  });
-  auto ready = ws->getAttrOfType<DenseI32ArrayAttr>("ttg.hcu.ready-slots");
-  auto id = ws->getAttrOfType<IntegerAttr>("ttg.hcu.writer-group");
-  auto groups = regions(ws);
-  if (!ready || !id || id.getInt() < 0 || id.getInt() >= groups.size())
-    return;
-  unsigned producer = id.getInt();
-  // A repeated, statically verified ring stages data for reuse in LDS.
-  // Only the direct writer is a streaming candidate. Respect explicit cache
-  // hints and masks. The lowering checks the actual vector and burst sizes.
-  if (ready.size() > 1) {
-    Block &writer = groups[producer]->front();
-    for (auto copy : writer.getOps<hcugpu::BufferLoadToLocalOp>())
-      if (!copy.getMask() && !copy.getOther() &&
-          copy.getCache() == CacheModifier::NONE)
-        copy->setAttr("ttg.hcu.streaming-input", b.getUnitAttr());
-  }
-
-  // A terminal consumer can stream its last output after the ring drains.
-  // Leave intermediate stores and explicit cache policies alone. The buffer
-  // lowering checks the actual vector width and per-lane traffic.
-  if (groups.size() == 2 && ready.size() > 1 &&
-      isa_and_nonnull<triton::ReturnOp>(ws->getNextNode())) {
-    Block &reader = groups[1 - producer]->front();
-    auto store = dyn_cast_or_null<hcugpu::BufferStoreOp>(
-        reader.getTerminator()->getPrevNode());
-    if (store && !store.getMask() && store.getCache() == CacheModifier::NONE)
-      store->setAttr("ttg.hcu.streaming-output", b.getUnitAttr());
-  }
 }
 
 // Estimate how much of a vector LDS burst can overlap its dot. gfx938
@@ -207,15 +169,6 @@ static void planCompute(WarpSpecializeOp ws) {
     planRegisterLifetimes(group, budget, prioritizeBursts, readerWaves);
   }
 }
-
-struct PlanWaveStreaming
-    : mlir::triton::gpu::impl::HCUPlanWaveStreamingBase<PlanWaveStreaming> {
-  void runOnOperation() override {
-    ModuleOp mod = getOperation();
-    if (mod->hasAttr("ttg.hcu.explicit-ws"))
-      mod.walk([](WarpSpecializeOp ws) { planStreaming(ws); });
-  }
-};
 
 struct PlanWaveCompute
     : mlir::triton::gpu::impl::HCUPlanWaveComputeBase<PlanWaveCompute> {

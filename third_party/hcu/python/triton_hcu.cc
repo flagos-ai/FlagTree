@@ -373,79 +373,7 @@ static std::optional<std::string> lldInvoke(const char *inPath,
   return {};
 }
 
-// DTK legalizes sub-dword vector PHIs as individual bytes/halves. When
-// every edge selects one aligned word of a packed load, and all uses bitcast
-// back to i32, carry the original word across the CFG edge instead.
-static void foldWSWordPhis(llvm::Module *module) {
-  using namespace llvm;
-  auto *wordTy = Type::getInt32Ty(module->getContext());
-  for (auto &fn : *module) {
-    DenseMap<ShuffleVectorInst *, Value *> extracts;
-    for (auto &block : fn) {
-      for (PHINode &phi : make_early_inc_range(block.phis())) {
-        auto *vec = dyn_cast<FixedVectorType>(phi.getType());
-        if (!vec || !vec->getElementType()->isIntegerTy() ||
-            vec->getNumElements() < 2 || vec->getPrimitiveSizeInBits() != 32 ||
-            phi.use_empty() || !llvm::all_of(phi.users(), [&](User *u) {
-              return isa<BitCastInst>(u) && u->getType() == wordTy;
-            }))
-          continue;
-
-        SmallVector<std::pair<ShuffleVectorInst *, unsigned>> slices;
-        for (Value *v : phi.incoming_values()) {
-          auto *slice = dyn_cast<ShuffleVectorInst>(v);
-          if (!slice)
-            break;
-          auto *castIn = dyn_cast<BitCastInst>(slice->getOperand(0));
-          auto *words = castIn ? dyn_cast<FixedVectorType>(castIn->getSrcTy())
-                               : nullptr;
-          if (!words || words->getElementType() != wordTy)
-            break;
-          auto mask = slice->getShuffleMask();
-          int first = mask.front();
-          if (first < 0 || first % mask.size() ||
-              first / mask.size() >= words->getNumElements() ||
-              !llvm::all_of(llvm::enumerate(mask), [&](auto entry) {
-                return entry.value() == first + static_cast<int>(entry.index());
-              }))
-            break;
-          slices.emplace_back(slice, first / mask.size());
-        }
-        if (slices.size() != phi.getNumIncomingValues())
-          continue;
-
-        auto *packed = PHINode::Create(wordTy, slices.size(), "ws.word",
-                                       phi.getIterator());
-        packed->setDebugLoc(phi.getDebugLoc());
-        for (auto [i, slice] : llvm::enumerate(slices)) {
-          auto *shuffle = slice.first;
-          Value *&word = extracts[shuffle];
-          if (!word) {
-            auto *words = cast<BitCastInst>(shuffle->getOperand(0))->getOperand(0);
-            auto *elem = ExtractElementInst::Create(
-                words, ConstantInt::get(wordTy, slice.second), "ws.part",
-                shuffle->getIterator());
-            elem->setDebugLoc(shuffle->getDebugLoc());
-            word = elem;
-          }
-          packed->addIncoming(word, phi.getIncomingBlock(i));
-        }
-        while (!phi.use_empty()) {
-          auto *castOut = cast<BitCastInst>(*phi.user_begin());
-          castOut->replaceAllUsesWith(packed);
-          castOut->eraseFromParent();
-        }
-        phi.eraseFromParent();
-      }
-    }
-    for (auto &item : extracts)
-      if (item.first->use_empty())
-        item.first->eraseFromParent();
-  }
-}
-
 void init_triton_hcu(py::module &&m) {
-  m.def("fold_ws_word_phis", &foldWSWordPhis);
   m.def("schedule_ws_handoffs", &mlir::triton::HCU::scheduleWSHandoffs);
   m.doc() = "Python bindings to the HCU Triton backend";
 
