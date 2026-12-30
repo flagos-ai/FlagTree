@@ -9,6 +9,30 @@ from triton.backends.compiler import GPUTarget
 from triton.compiler.compiler import make_backend
 
 
+def test_legacy_pass_bindings():
+    from triton._C import libtriton
+
+    if not hasattr(libtriton, "hcu"):
+        pytest.skip("HCU compiler required")
+    context = libtriton.ir.context()
+    pm = libtriton.ir.pass_manager(context)
+    passes = libtriton.hcu.passes.ttgpuir
+    # Existing callers omit the optional FP8 controls.
+    passes.add_accelerate_matmul(pm, "gfx938", 0, 1, -1)
+    passes.add_optimize_epilogue(pm)
+    passes.add_optimize_dot_operands(pm, "gfx938", False)
+    passes.add_convert_to_buffer_ops(pm, "gfx938", False, False)
+
+
+def test_plan_diagnostics_are_cache_neutral(monkeypatch):
+    from triton._C.libtriton import get_cache_invalidating_env_vars
+
+    monkeypatch.delenv("HCU_DUMP_GEMM_PLAN", raising=False)
+    baseline = get_cache_invalidating_env_vars()
+    monkeypatch.setenv("HCU_DUMP_GEMM_PLAN", "1")
+    assert get_cache_invalidating_env_vars() == baseline
+
+
 def test_consumer_grid_gate():
     for arch in ("gfx938", "gfx936", "gfx942"):
         backend = make_backend(GPUTarget("hip", arch, 64))
@@ -161,30 +185,32 @@ def _scaled_grid(A, B, C, SA, SB, N: tl.constexpr, MASK: tl.constexpr):
 
 @pytest.mark.parametrize("masked,fold,warp", [(False, True, False), (False, False, True), (False, True, True),
                                               (True, True, True)])
-def test_scaled_grid(gfx938, masked, fold, warp):
+@pytest.mark.parametrize("generic", [False, True])
+def test_scaled_grid(gfx938, masked, fold, warp, generic):
     m, n = 128, 512
     a, b = [torch.randn((d, 1280), device="cuda").to(torch.float8_e4m3fn) for d in (m, n)]
     sa, sb = [torch.rand(d, device="cuda") * .06 for d in (m, n)]
     c = torch.full((m, n), -7., dtype=torch.bfloat16, device="cuda")
     f = _scaled_grid[(1, 2)](a, b, c, sa, sb, n, masked, num_warps=4, num_stages=2, kpack=2, gemm_buffer_mode="double",
                              fp8_warps_m=4, fold_load_to_dot_operand=True, fold_buffer_offsets=fold,
-                             fp8_warp_epilogue=warp, optimize_epilogue=False)
+                             fp8_warp_epilogue=warp, optimize_epilogue=generic)
     ref = ((a.float() @ b.float().T) * (sa[:, None] * sb[None, :])).bfloat16()
     if masked:
         ref.view(m, 2, 256)[:, :, 243:] = -7.
     torch.testing.assert_close(c, ref, rtol=.01, atol=.01)
     isa = f.asm["amdgcn"]
-    if fold and f.metadata.fold_buffer_offsets and not masked:
+    if fold and f.metadata.fold_buffer_offsets and not masked and not generic:
         assert re.search(r"buffer_load_dwordx4 (?!.* lds).*offen offset:64\b", isa)
+    # Wave-local stores must still take precedence when the generic pass runs next.
     if warp and not masked:
         assert "ds_write" not in isa and "buffer_store_dwordx4" in isa
         assert f.n_spills == 0
-    if masked:
+    if masked and not generic:
         assert "ds_write" in isa
 
 
-@pytest.mark.parametrize("option", ["fp8_a_cache_swizzle", "fp8_b_cache_swizzle"])
-def test_fp8_cache_swizzle_gate(option):
+@pytest.mark.parametrize("option", ["fp8_a_cache_swizzle", "fp8_b_cache_swizzle", "fp8_warp_epilogue"])
+def test_fp8_option_gate(option):
     for arch in ("gfx938", "gfx936", "gfx942"):
         backend = make_backend(GPUTarget("hip", arch, 64))
         default = backend.parse_options({})
