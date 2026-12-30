@@ -21,6 +21,7 @@
 import inspect
 import os
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -193,10 +194,8 @@ class IluvatarFlagCXRegistrar(FlagCXRegistrar):
     def _set_path(self, external):
         super()._set_path(external)
         self.iluvatar_arch = self._get_iluvatar_arch()
-        self.cache_lib_dir = Path(external["cache"].dir_path) / "flagcx" / self.iluvatar_arch
+        self.cache_lib_dir = self.cache_lib_dir / self.iluvatar_arch
         self.cache_lib_dir.mkdir(parents=True, exist_ok=True)
-        for lib_name in (self.bitcode_name, self.shared_lib_name):
-            setattr(self, f"{lib_name.split('.')[0]}_cache_path", self.cache_lib_dir / lib_name)
 
     def get_compile_cmds(self):
         device_dir = Path(self.flagcx_src_dir) / "bindings" / "ir" / "iluvatar"
@@ -230,26 +229,21 @@ class IluvatarFlagCXRegistrar(FlagCXRegistrar):
         }
 
     def _compile_and_cache(self):
-        return super()._compile_and_cache()
-
-    def _copy_required_files(self):
-        src = Path(self.flagcx_src_dir) / "src" / "flagcx" / "api.py"
-        if not src.is_file():
-            src = Path(self.flagcx_src_dir) / "plugin" / "interservice" / "flagcx_wrapper.py"
-        dst = Path(self.flagtree_dir) / "python" / "triton" / "experimental" / "tle" / "language" / "flagcx_wrapper.py"
-        shutil.copy(src, dst)
-        printinfo(f"flagcx_wrapper.py copied from {src} to {dst}")
-
-        dst = Path(self.flagtree_dir) / "third_party" / self.backend_name / "backend" / "flagcx_wrapper.py"
-        shutil.copy(src, dst)
-        printinfo(f"flagcx_wrapper.py copied from {src} to {dst}")
-
-        dst = Path(self.flagtree_dir) / "python" / "triton" / "experimental" / "tle" / "language" / "include"
-        src = Path(self.flagcx_src_dir) / "flagcx" / "include"
-        if dst.exists():
-            shutil.rmtree(dst)
-        shutil.copytree(src, dst)
-        printinfo(f"FlagCX headers copied from {src} to {dst}")
+        commands = self.get_compile_cmds()
+        reuse = self._is_cache_available() and self.flagcx_revision and not self._is_flagcx_recompile_required()
+        for name, cmd in commands.items():
+            cache = self.cache_lib_dir / name
+            source = self.src_lib_dir / name
+            if not reuse or not cache.is_file():
+                if not reuse or not source.is_file():
+                    printinfo(f"Compiling {name} in {self.flagcx_src_dir}...")
+                    subprocess.run(cmd, cwd=self.flagcx_src_dir, check=True)
+                if not source.is_file():
+                    raise FileNotFoundError(f"Expected {name} not found: {source}")
+                shutil.copy(source, cache)
+            runtime = self._get_runtime_path(name)
+            runtime.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(cache, runtime)
 
 
 def handle_flagcx(*args, **kwargs):

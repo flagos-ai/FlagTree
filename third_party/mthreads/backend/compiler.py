@@ -11,7 +11,7 @@ from triton import knobs
 from triton.runtime._distributed import DistributedRtContext
 from triton.runtime.errors import OutOfResources, PTXASError
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 import ast
 import functools
@@ -898,6 +898,7 @@ class MUSAOptions:
     enable_llvm_compat: bool = True
     extern_libs: Optional[tuple] = None
     debug: bool = False
+    flagcx_lite: bool = field(default_factory=DistributedRtContext.lite_enabled)
     backend_name: str = "musa"
     supports_noinline: bool = True
     arch: Optional[str] = None
@@ -1250,10 +1251,7 @@ class MUSABackend(BaseBackend):
         tle_mod = getattr(mthreads, "tle", None)
         if tle_mod is not None and hasattr(tle_mod, "passes"):
             tle_mod.passes.add_fuse_remote_transfers(pm)
-            # flagtree tle distributed: after fuse, prepend lite device_comm/mem
-            # params while remote transfer bindings still use pre-shift arg indices.
-            if (DistributedRtContext().is_lite_mode and hasattr(tle_mod.passes, "add_params_for_distribution")):
-                tle_mod.passes.add_params_for_distribution(pm)
+        metadata["flagcx_implicit_args"] = mod.get_operation().get_str_attr("tle.flagcx_implicit_args") == "1"
 
         passes.ttir.add_convert_to_ttgpuir(pm, f"musa:{arch}", opt.num_warps, opt.warp_size, opt.num_ctas)
         passes.ttgpuir.add_coalesce(pm)
@@ -1489,9 +1487,14 @@ class MUSABackend(BaseBackend):
             print(ir_text)
 
         capability = _capability_from_arch(arch)
-        # FlagCX-linked kernels: bundled llc crashes in MachineDominatorTree / ISel
-        # at -O1/-O2; -O0 is a known-good workaround until the bitcode/llc gap closes.
-        llc_opt_level = "-O0" if metadata.get("uses_flagcx") else _llc_opt_level(opt)
+        llc_opt_level = _llc_opt_level(opt)
+        if metadata.get("uses_flagcx") and llc_major == 14:
+            # Keep the -O0 workaround for FlagCX kernels that crash optimized
+            # instruction selection. System acquire loads in the barrier need
+            # -O1 so llc can resolve the address space before selecting i64 atomics.
+            system_acquire = re.search(r'\bload atomic (?:volatile )?i64, .*syncscope\("musa_system"\) acquire',
+                                       ir_text)
+            llc_opt_level = "-O1" if system_acquire else "-O0"
         llc_opts = [
             "-march=mtgpu",
             f"-mcpu=mp_{capability}",

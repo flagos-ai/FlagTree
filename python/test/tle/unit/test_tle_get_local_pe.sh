@@ -16,7 +16,7 @@ export FLAGCX_IB_HCA=mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_6,mlx5_7,mlx5_8,mlx5_9
 export FLAGCX_USE_HETERO_COMM=1
 export FLAGCX_MEM_ENABLE=1
 export FLAGCX_VMM_ENABLE=0
-export FLAGCX_P2P_DISABLE=1
+source "$(dirname "${BASH_SOURCE[0]}")/flagcx_d2d_env.sh"
 # Need to preload customized gloo library specified for FlagCX linkage
 #export LD_PRELOAD=/usr/local/lib/libgloo.so
 #export LD_PRELOAD=/usr/local/nccl/build/lib/libnccl.so

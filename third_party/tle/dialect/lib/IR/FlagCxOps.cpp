@@ -55,21 +55,10 @@ LogicalResult FlagCxBarrierOp::verify() {
   auto indexAttr = getIndexAttr();
   auto contextIdAttr = getContextIdAttr();
 
-  auto emitInvalidStrAttr = [&](StringRef attrName, StringRef value,
-                                StringRef expected) -> LogicalResult {
-    return op->emitOpError() << "invalid " << attrName << " '" << value
-                             << "', expected one of: " << expected;
-  };
-
-  StringRef barrierType = barrierTypeAttr.getValue();
-  bool validBarrierType = llvm::StringSwitch<bool>(barrierType)
-                              .Case("arrive", true)
-                              .Case("wait", true)
-                              .Case("sync", true)
-                              .Default(false);
-  if (!validBarrierType)
-    return emitInvalidStrAttr("barrier_type", barrierType,
-                              "arrive, wait, sync");
+  if (failed(DistributedBarrier::verifyBarrierType(
+          op, barrierTypeAttr.getValue(),
+          getTeamKind() == FlagCXTeamKind::INTRA)))
+    return failure();
 
   if (indexAttr.getInt() < 0)
     return op->emitOpError() << "index must be non-negative";

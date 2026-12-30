@@ -4,6 +4,7 @@
 #include "IR/VerfiyUtils.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
+#include "tle/dialect/include/Tools/FlagcxRange.h"
 #include "triton/Dialect/Triton/IR/Types.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "llvm/ADT/DenseSet.h"
@@ -571,8 +572,8 @@ LogicalResult RemotePointersOp::verify() {
     }
     if (!offsetTy.isSignlessInteger(64))
       return emitOpError() << "expects offset to be i64";
+    return flagcx::verifyPointer(*this, getOffset());
   }
-
   return success();
 }
 

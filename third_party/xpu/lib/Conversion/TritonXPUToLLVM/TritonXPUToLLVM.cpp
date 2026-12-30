@@ -1,3 +1,4 @@
+#include "tle/dialect/include/Tools/FlagcxPointerAccess.h"
 #include "triton/Conversion/TritonXPUToLLVM/Passes.h"
 // clang-format off
 #include "mlir/Conversion/MathToLLVM/MathToLLVM.h"
@@ -66,6 +67,13 @@ struct ConvertTritonXPUToLLVM
   void runOnOperation() override {
     MLIRContext *context = &getContext();
     ModuleOp mod = getOperation();
+    if (mod.walk([](triton::xpu::RemotePointerOp op) {
+             return WalkResult(
+                 triton::flagcx::preparePointer<triton::xpu::StoreOp>(
+                     op, /*writeOnly=*/true));
+           })
+            .wasInterrupted())
+      return signalPassFailure();
 
     // XPU has no warp concept, but upstream conversion patterns
     // (e.g. for llvm.mlir.addressof / shared memory base) call

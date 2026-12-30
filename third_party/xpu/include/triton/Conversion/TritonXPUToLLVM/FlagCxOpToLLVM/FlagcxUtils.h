@@ -23,10 +23,6 @@ FailureOr<LLVM::CallOp> getNumPesFuncCall(Operation *op,
                                           Value comm);
 
 FailureOr<LLVM::CallOp>
-getIntraPointerFuncCall(Operation *op, ConversionPatternRewriter &rewriter,
-                        Value memory, Value byteOffset, Value peer);
-
-FailureOr<LLVM::CallOp>
 getIntraBarrierFuncCall(Operation *op, ConversionPatternRewriter &rewriter,
                         Value comm, int32_t coopKind, int32_t barrierIndex,
                         int32_t order, StringRef barrierKind);

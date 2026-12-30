@@ -1,6 +1,7 @@
 from flagtree import _flagprism
 import functools
 import os
+from triton.runtime._distributed import FlagCXLaunch
 import subprocess
 import re
 import triton
@@ -856,6 +857,9 @@ class HIPLauncher(object):
         self.user_arg_count = len(signature)
         if getattr(metadata, "debug_launch_hidden_arg", False):
             signature[len(signature)] = "*i8"
+        self._flagcx = FlagCXLaunch(src, metadata)
+        if self._flagcx.lite:
+            signature = dict(enumerate(("*i64", "*i64", *signature.values())))
         tensordesc_meta = getattr(metadata, "tensordesc_meta", None)
         self.global_scratch_size = getattr(metadata, "global_scratch_size", 0)
         self.global_scratch_align = getattr(metadata, "global_scratch_align", 1)
@@ -868,6 +872,8 @@ class HIPLauncher(object):
         self.profile_scratch_align = metadata.profile_scratch_align
 
     def __call__(self, gridX, gridY, gridZ, stream, function, *args):
+        if self._flagcx:
+            args = self._flagcx.prepare(args, 4)
 
         def allocate_scratch(size, align, allocator):
             if size > 0:

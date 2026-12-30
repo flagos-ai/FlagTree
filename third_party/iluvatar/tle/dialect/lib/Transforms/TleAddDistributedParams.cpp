@@ -21,8 +21,8 @@ void addDistributedParams(MLIRContext *ctx, mlir::triton::FuncOp func) {
   auto oldType = func.getFunctionType();
 
   SmallVector<Type> inputTypes;
-  inputTypes.push_back(i64Ty); // device_comm_ptr
   inputTypes.push_back(i64Ty); // device_mem_ptr
+  inputTypes.push_back(i64Ty); // device_comm_ptr
   llvm::append_range(inputTypes, oldType.getInputs());
 
   func.setFunctionType(
@@ -38,8 +38,8 @@ void addDistributedParams(MLIRContext *ctx, mlir::triton::FuncOp func) {
   };
 
   SmallVector<Attribute> argAttrs;
-  argAttrs.push_back(makeNameAttr("device_comm_ptr"));
   argAttrs.push_back(makeNameAttr("device_mem_ptr"));
+  argAttrs.push_back(makeNameAttr("device_comm_ptr"));
 
   if (auto oldAttrs = func.getArgAttrsAttr())
     llvm::append_range(argAttrs, oldAttrs);
@@ -65,7 +65,21 @@ struct TritonIluvatarTleAddDistributedParams
     ModuleOp m = getOperation();
     MLIRContext *ctx = m.getContext();
 
-    m.walk([&](mlir::triton::FuncOp func) { addDistributedParams(ctx, func); });
+    // Explicit handles need no ABI change. Never rewrite ordinary kernels or
+    // private callees without updating their call sites.
+    m.walk([&](mlir::triton::FuncOp func) {
+      if (!func.isPublic() || func.isExternal())
+        return;
+      bool implicit = false;
+      func.walk([&](GetDeviceIdOp op) { implicit |= !op.getInput(); });
+      func.walk([&](RemotePointersOp op) {
+        implicit |= op.getSpace() == "device" && !op.getSrc();
+      });
+      if (implicit) {
+        addDistributedParams(ctx, func);
+        m->setAttr("tle.flagcx_implicit_args", StringAttr::get(ctx, "1"));
+      }
+    });
   }
 };
 

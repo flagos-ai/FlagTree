@@ -1,7 +1,7 @@
 """Multi-device check that tle.remote(space="device") really reads the peer.
 
 The compile-only coverage lives in test_tle_remote_pointers.py. It can only
-prove that flagcxGetIntraPointerC is called with the right ABI; a lowering that
+prove that flagcxGetIntraPointerWithAccessC is called with the right ABI; a lowering that
 returned the local pointer, or that passed an element index where the ABI wants
 a byte offset, would pass all of it. This file runs the read on two devices and
 checks the values come from the peer rank at the right element.
@@ -73,7 +73,7 @@ def _setup():
     rank = dist.get_rank()
     with torch.cuda.use_mem_pool(mem_pool):
         # torch.arange may return only 512-byte aligned memory, but the FlagCX
-        # symmetric window / flagcxGetIntraPointerC requires 4KB page aligned
+        # symmetric window / flagcxGetIntraPointerWithAccessC requires 4KB page aligned
         # buffers. Clone to force reallocation with proper alignment.
         buf = (torch.arange(N, dtype=torch.float32, device="cuda") + rank * RANK_STRIDE).clone()
     return tle.create_dist_tensor(buf)

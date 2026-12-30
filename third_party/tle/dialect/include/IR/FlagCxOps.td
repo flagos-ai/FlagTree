@@ -61,11 +61,10 @@ def Tle_FlagCxBarrierOp : Tle_Op<"flagcx_barrier"> {
       * flagcxDevBarrierSync(comm, teamKind, index, contextId, coopKind,
                             order, scope)
 
-    The specific runtime routine is selected according to the barrier operation
-    (arrive, wait, or sync). `team_kind` selects the intra-node, inter-node rail,
-    or world communicator team. `index` identifies the barrier channel and
-    `context_id` selects the pre-created network context used by inter/world
-    barriers.
+    Arrive and wait require an intra-node team. Sync also supports the
+    inter-node rail and world communicator teams. `index` identifies the
+    barrier channel and `context_id` selects the pre-created network context
+    used by inter/world barriers.
   }];
 
   let arguments = (ins

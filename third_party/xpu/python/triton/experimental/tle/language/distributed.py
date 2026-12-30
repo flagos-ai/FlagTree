@@ -367,6 +367,9 @@ def remote(tensor, shard_id=None, scope=None, space="cluster", dtype=None, offse
     bits = int(dtype.primitive_bitwidth)
     if bits < 8 or bits % 8:
         raise ValueError("remote pointee type must be byte addressable")
+    offset = _unwrap_if_constexpr(offset)
+    if isinstance(offset, int) and not 0 <= offset <= (2**63 - 1) // (bits // 8):
+        raise ValueError("device remote pointer offset is outside the FlagCX byte range")
     builder = gluon_builder(_semantic, _generator, "create_remote_pointers")
     ptr_type = tl.pointer_type(dtype, 1)
     memory = _unwrap_if_constexpr(tensor)

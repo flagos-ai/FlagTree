@@ -51,9 +51,11 @@ verifyRemoteTransfer(mlir::Operation *op, mlir::Value src, mlir::Value dstMem,
                      FlagCXCoopKind coopKind);
 
 namespace DistributedBarrier {
+llvm::LogicalResult verifyBarrierType(mlir::Operation *op, llvm::StringRef kind,
+                                      bool intra);
 llvm::LogicalResult verifyFlagCxSpace(tle::DistributedBarrierOp op,
                                       mlir::Value src);
-}
+} // namespace DistributedBarrier
 
 namespace Signal {
 /// Shared constraint checks for the signal op family.

@@ -12,9 +12,8 @@ include "IluvatarTleDialect.td"
 // (SignalOpKind, SignalWaitKind) are absent because iluvatar implements no
 // signal op, so binding them would be dead code.
 //
-// The values additionally match flagcxCoopKind_t / flagcxTeamKind_t /
-// flagcxDeviceMemoryOrder_t, which is what lets the barrier lowering forward
-// the enums straight to the FlagCX ABI.
+// Coop and team values match FlagCX. Barrier lowering translates the TLE
+// memory order to the FlagCX device ABI with toFlagcxMemoryOrder.
 def IluvatarTle_FlagCXCoopKindAttr : I32EnumAttr<
   "FlagCXCoopKind", "",
   [

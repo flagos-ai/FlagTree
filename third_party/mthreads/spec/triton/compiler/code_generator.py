@@ -219,7 +219,8 @@ class ContainsReturnChecker(ast.NodeVisitor):
 
 class ASTFunction:
 
-    def __init__(self, ret_types, arg_types, attrs):
+    def __init__(self, ret_types, arg_types, attrs, flagcx_context=None):
+        self.flagcx_context = flagcx_context
         self.ret_types = ret_types
         self.arg_types = arg_types
         self.attrs = attrs
@@ -238,6 +239,9 @@ class ASTFunction:
     def serialize(self, builder: ir.builder):
         # > build mlir function type
         arg_types_ir = self.flatten_ir_types(builder, self.arg_types)
+        if self.flagcx_context is not None:
+            # Both handles must exist before TTIR verifies barriers, signals and copies.
+            arg_types_ir[:0] = [builder.get_int64_ty()] * 2
         ret_types_ir = self.return_types_ir(builder)
         return builder.get_function_ty(arg_types_ir, ret_types_ir)
 
@@ -250,7 +254,7 @@ class ASTFunction:
 
         vals = make_template(self.arg_types)
         handles = [fn.args(i) for i in range(fn.get_num_args())]
-        cursor = 0
+        cursor = 2 if self.flagcx_context is not None else 0
 
         def build_value(path, ty):
             nonlocal cursor, handles
@@ -642,6 +646,10 @@ class CodeGenerator(ast.NodeVisitor):
         self.fn = self.builder.get_or_insert_function(self.module, self.function_name, fn_ty, visibility, self.noinline)
         self.module.push_back(self.fn)
         entry = self.fn.add_entry_block()
+        if self.prototype.flagcx_context is not None:
+            self.module.set_attr("tle.flagcx_implicit_args", self.builder.get_string_attr("1"))
+            self.builder.flagcx_context = self.prototype.flagcx_context
+            self.builder.flagcx_handles = (self.fn.args(0), self.fn.args(1))
         arg_values = self.prototype.deserialize(self.fn)
         if self.caller_context is not None:
             self.caller_context.initialize_callee(self.fn, self.builder)
@@ -1747,7 +1755,11 @@ def ast_to_ttir(fn, src, context, options, codegen_fns, module_map, module=None)
     for path, value in src.constants.items():
         apply_constexpr_types(arg_types, list(path)[::-1], value)
 
-    prototype = ASTFunction([], arg_types, src.attrs)
+    ctx = None
+    if getattr(options, "flagcx_lite", False):
+        from triton.runtime._distributed import single_lite_context
+        ctx = single_lite_context(src.constants.values())
+    prototype = ASTFunction([], arg_types, src.attrs, ctx)
     file_name, begin_line = get_jit_fn_file_line(fn)
     # query function representation
     from collections import namedtuple

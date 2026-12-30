@@ -1,3 +1,5 @@
+import os
+
 import triton.experimental.tle.language as tle
 import pytest
 import torch
@@ -12,14 +14,14 @@ N = 8
 
 
 @triton.jit()
-def _barrier_d2d_kernel(out_ptr, device_dptr: tl.constexpr, mesh: tl.constexpr):
+def _barrier_d2d_kernel(out_ptr, handles, mesh: tl.constexpr, ctx: tl.constexpr = None):
     pid = tl.program_id(0)
-    local_rank = tle.shard_id(mesh, 'device', device_dptr=device_dptr)
+    local_rank = tle.shard_id(mesh, 'device', device_dptr=handles if ctx is None else ctx)
     n_rank = mesh.shape[0]
     peer = (local_rank + 1) % n_rank  # noqa: F841
 
     remote_mem = tle.remote(
-        device_dptr,
+        handles if ctx is None else ctx,
         space="device",
         dtype=tl.float32,
         shard_id=peer,
@@ -27,34 +29,47 @@ def _barrier_d2d_kernel(out_ptr, device_dptr: tl.constexpr, mesh: tl.constexpr):
     )
     val = tl.load(remote_mem)
     tl.store(out_ptr + pid, val)
-    tle.distributed_barrier(mesh, device_dptr=device_dptr, space="device")
+    tle.distributed_barrier(mesh, device_dptr=handles if ctx is None else ctx, space="device")
 
 
-def _ir_verify(output, device_dptr, grid):
-    compiled = _barrier_d2d_kernel.warmup(
-        device_dptr=device_dptr,
-        out_ptr=output,
-        mesh=DEVICE_MESH,
-        grid=(grid, ),
-        num_ctas=1,
-        num_warps=4,
-    )
+def _ir_verify(output, args, grid):
+    from triton._C.libtriton import llvm
+
+    # Linking may inline every FlagCX helper. Check the calls emitted by
+    # lowering before the optimizer can remove them, then run the real kernel.
+    modules = []
+    to_module = llvm.to_module
+
+    def capture_module(*args, **kwargs):
+        module = to_module(*args, **kwargs)
+        modules.append(str(module))
+        return module
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("TRITON_ALWAYS_COMPILE", "1")
+        patch.setattr(llvm, "to_module", capture_module)
+        compiled = _barrier_d2d_kernel.warmup(
+            **args,
+            out_ptr=output,
+            mesh=DEVICE_MESH,
+            grid=(grid, ),
+            num_ctas=1,
+            num_warps=4,
+        )
     assert "distributed_barrier" in compiled.asm["ttgir"]
     assert "remote_pointer" in compiled.asm["ttgir"]
-    llir = compiled.asm.get("ptx", compiled.asm["llir"])
-    assert "flagcxDevBarrierSync" in llir
-    assert "flagcxGetIntraPointerC" in llir
-    if DEVICE in ("musa", "mtgpu"):
-        # MUSA may always-inline FlagCX helpers, so GetIntraRank may only survive
-        # as folded arithmetic; accept either the call or barrier inline body.
-        assert ("flagcxDevCommGetIntraRank" in llir) or ("flagcxTeamTagIntra" in llir)
-    else:
-        assert "flagcxDevCommGetIntraRank" in llir
+    caller = "\n".join(modules)
+    for name in ("flagcxDevBarrierSync", "flagcxDevCommGetIntraRank", "flagcxGetIntraPointerWithAccessC"):
+        calls = [line for line in caller.splitlines() if "call " in line and f"@{name}(" in line]
+        assert calls, (name, caller)
+        if os.getenv("FLAGTREE_BACKEND") == "hcu":
+            assert all(f"@{name}(ptr addrspace(" not in line for line in calls), calls
+            assert f"@{name}(ptr addrspace(" not in compiled.asm["llir"]
 
 
-def _runtime_verify(output, device_dptr, grid, rank, world_size):
+def _runtime_verify(output, args, grid, rank, world_size):
     dist.barrier()
-    _barrier_d2d_kernel[grid](device_dptr=device_dptr, out_ptr=output, mesh=DEVICE_MESH)
+    _barrier_d2d_kernel[grid](**args, out_ptr=output, mesh=DEVICE_MESH)
 
     torch.get_device_module(DEVICE).synchronize()
 
@@ -70,12 +85,6 @@ def _runtime_verify(output, device_dptr, grid, rank, world_size):
         print(f"[Rank {rank}] output[:4] = {output[:4].tolist()}")
         sys.exit(1)
 
-    try:
-        tle.cleanup_communicator()
-    except RuntimeError as err:
-        # FlagCX MUSA currently returns Not supported for CommDestroy.
-        print(f"[Rank {rank}] cleanup ignored: {err}")
-
 
 class TestD2DBarrier:
 
@@ -89,12 +98,14 @@ class TestD2DBarrier:
         with torch.get_device_module(DEVICE).use_mem_pool(mem_pool):
             x = (torch.arange(N, dtype=torch.float32, device=DEVICE) + rank * 1000).clone()
 
-        device_dptr = tle.create_dist_tensor(x)
-        output = torch.zeros(N, dtype=torch.float32, device=DEVICE)
-
-        _ir_verify(output, device_dptr, grid)
-
-        _runtime_verify(output, device_dptr, grid, rank, world_size)
+        ctx = tle.create_dist_tensor(x)
+        try:
+            for args in (dict(handles=ctx.device_handles()), dict(handles=None, ctx=ctx)):
+                output = torch.full((N, ), -1, dtype=torch.float32, device=DEVICE)
+                _ir_verify(output, args, grid)
+                _runtime_verify(output, args, grid, rank, world_size)
+        finally:
+            tle.cleanup_communicator()
 
 
 if __name__ == "__main__":

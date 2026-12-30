@@ -159,7 +159,7 @@ class MThreadsFlagCXRegistrar(FlagCXRegistrar):
             source = Path(self.flagcx_src_dir)
             wrappers = (source / "plugin/interservice/flagcx_wrapper.py", source / "src/flagcx/api.py")
             wrapper = next((path for path in wrappers if path.is_file()), wrappers[0])
-            return {"wrapper": wrapper, "include": self.src_lib_dir.parent / "include"}
+            return self._source_paths(wrapper, self.src_lib_dir.parent / "include")
         include = whl_path / "include"
         if not include.is_dir():
             include = whl_path / "lib" / "include"

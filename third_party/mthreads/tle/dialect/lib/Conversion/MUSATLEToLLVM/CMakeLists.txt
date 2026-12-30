@@ -13,6 +13,8 @@ add_triton_library(MUSATLEToLLVM
 
   DEPENDS
   MUSATLETableGen
+  MUSATableGen
+  MUSAAttrDefsIncGen
 
   LINK_LIBS PUBLIC
   MUSATLEIR

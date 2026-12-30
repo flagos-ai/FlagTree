@@ -4,7 +4,7 @@ from triton._common_ir import ENABLED as COMMON_IR_ENABLED
 from triton import knobs
 from triton.runtime.errors import HSACOError
 from triton.runtime._distributed import DistributedRtContext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Dict, Tuple
 from types import ModuleType
 import hashlib
@@ -122,6 +122,7 @@ class HIPOptions:
     num_stages: int = 2
     num_ctas: int = 1
     extern_libs: dict = None
+    flagcx_lite: bool = field(default_factory=DistributedRtContext.lite_enabled)
     debug: bool = False
     sanitize_overflow: bool = True
     arch: str = None
@@ -545,7 +546,7 @@ class HIPBackend(BaseBackend):
         # Fuse remote transfers before inserting the implicit runtime arguments,
         # while pointer bindings still refer to the original argument indices.
         tle.passes.add_fuse_remote_transfers(pm)
-        if DistributedRtContext().is_lite_mode:
+        if options.flagcx_lite:
             tle.passes.add_params_for_distribution(pm)
         passes.ttir.add_convert_to_ttgpuir(pm, f"hip:{options.arch}", options.num_warps, options.warp_size,
                                            options.num_ctas)
@@ -665,6 +666,7 @@ class HIPBackend(BaseBackend):
         if 1:  #use_async_copy:
             hcu.passes.ttgpuir.add_update_async_wait_count(pm, options.arch)
         pm.run(mod, 'make_ttgir')
+        metadata["flagcx_implicit_args"] = mod.get_operation().get_str_attr("tle.flagcx_implicit_args") == "1"
         diagnostics = mod.get_operation().get_str_attr("hcug.async_load_diagnostics")
         if diagnostics:
             warnings.warn(diagnostics, UserWarning)

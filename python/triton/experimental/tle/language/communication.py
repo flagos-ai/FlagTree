@@ -76,6 +76,7 @@ if enabled:
         FLAGCXLibrary,
         flagcxDevCommRequirements,
         flagcxUniqueId,  # noqa: F401
+        FLAGCX_WIN_ASYMMETRIC,
         FLAGCX_WIN_COLL_SYMMETRIC,
     )
     import tempfile
@@ -251,18 +252,20 @@ def cleanup_communicator():
     device_module = _runtime.device_module() if _runtime is not None else backend_adapter.device_module
     device_module.synchronize()
     dist.barrier()
-    for win, dev_mem, buf_tensor in _dist_resources:
+    for win, dev_mem, ctx in _dist_resources:
         flagcx.flagcxDevMemFreeDevicePtr(dev_mem)
     if dev_comm_dptr is not None:
         flagcx.flagcxDevCommFreeDevicePtr(dev_comm)
-    for win, dev_mem, buf_tensor in _dist_resources:
+    for win, dev_mem, ctx in _dist_resources:
         flagcx.flagcxDevMemDestroy(comm, dev_mem)
     if dev_comm is not None:
         flagcx.flagcxDevCommDestroy(comm, dev_comm)
     if not _is_xpu:
-        for win, dev_mem, buf_tensor in _dist_resources:
+        for win, dev_mem, ctx in _dist_resources:
             flagcx.flagcxCommWindowDeregister(comm, win)
     flagcx.flagcxCommDestroy(comm)
+    for _, _, ctx in _dist_resources:
+        ctx.release()
     _dist_resources.clear()
     comm = None
     dev_comm = None
@@ -326,14 +329,28 @@ def init_communicator(*, backend=None):
     _init_communicator_ = True
 
 
+def _window_registration_flags(backend):
+    flags = getattr(backend, "window_registration_flags", None)
+    if flags is not None:
+        return flags
+    # FlagCX rejects symmetric windows without VMM. Keep its default (VMM
+    # enabled) unless the caller explicitly requests the non-VMM path.
+    if os.environ.get("FLAGCX_VMM_ENABLE") == "0":
+        return FLAGCX_WIN_ASYMMETRIC
+    return FLAGCX_WIN_COLL_SYMMETRIC
+
+
 def create_dist_tensor(buf_tensor):
+    """Create a distributed tensor context and bind it to buf_tensor."""
     global dev_comm, dev_comm_dptr
     buf_ptr = buf_tensor.data_ptr()
     buf_size = buf_tensor.numel() * buf_tensor.element_size()
 
+    # XPU uses the SHMEM allocation directly, without a registered window.
+    win = None
     if not _is_xpu:
         backend = _runtime if _runtime is not None else backend_adapter
-        win_flags = getattr(backend, "window_registration_flags", FLAGCX_WIN_COLL_SYMMETRIC)
+        win_flags = _window_registration_flags(backend)
         win = flagcx.flagcxCommWindowRegister(comm, buf_ptr, buf_size, flags=win_flags)
         print(f"[Rank {rank}] Window registered (flags=0x{win_flags:x})")
 
@@ -365,18 +382,14 @@ def create_dist_tensor(buf_tensor):
     # Get the per-buffer device pointer for Triton.
     dev_mem_dptr = flagcx.flagcxDevMemGetDevicePtr(dev_mem)
     # Keep each allocation alive until its device memory view and window are released.
-    _dist_resources.append((win, dev_mem, buf_tensor))
+    from triton.runtime import DistributedRtContext
+    ctx = DistributedRtContext(dev_mem_dptr.value, dev_comm_dptr.value)
+    ctx.register_buffer(buf_tensor)
+    _dist_resources.append((win, dev_mem, ctx))
     print(f"[Rank {rank}] Device pointers: comm={dev_comm_dptr.value:#x}, "
           f"mem={dev_mem_dptr.value:#x}")
 
     # Synchronize all ranks before kernel launch
     dist.barrier()
 
-    from triton.runtime import DistributedRtContext
-    # Construct as (mem, comm). DistributedRtContext parameter names are
-    # (_comm_ptr, _mem_ptr), so the values land swapped: .comm_ptr is mem and
-    # .mem_ptr is comm. Lite launch therefore injects [comm_ptr, mem_ptr] ==
-    # [mem, comm]; bake paths that index the context see the same order.
-    # Callers pass this whole context as device_dptr under FLAGTREE_LITE_DIST.
-    ctx = DistributedRtContext(dev_mem_dptr.value, dev_comm_dptr.value)
     return ctx

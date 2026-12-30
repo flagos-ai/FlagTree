@@ -3,6 +3,7 @@
 #ifdef __ILUVATAR_TLE__
 #include "Conversion/TleToLLVM.h"
 #include "Dialect.h"
+#include "tle/dialect/include/Tools/FlagcxPointerAccess.h"
 #endif
 #include "Dialect/TritonILUVATARGPU/IR/Dialect.h"
 #include "PatternTritonGPUOpToLLVM.h"
@@ -92,6 +93,17 @@ struct ConvertTritonILUVATARGPUToLLVM
   void runOnOperation() override {
     MLIRContext *context = &getContext();
     ModuleOp mod = getOperation();
+#if defined(__ILUVATAR_TLE__)
+    if (mod.walk([](triton::iluvatar_tle::RemotePointersOp op) {
+             if (op.getSpace() != "device")
+               return WalkResult::advance();
+             return WalkResult(
+                 triton::flagcx::preparePointer<
+                     void, triton::gpu::AsyncCopyGlobalToLocalOp>(op));
+           })
+            .wasInterrupted())
+      return signalPassFailure();
+#endif
 
     ILUVATAR::TargetInfo targetInfo(arch.getValue());
 

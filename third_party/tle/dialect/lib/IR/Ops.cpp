@@ -27,6 +27,7 @@
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "tle/dialect/include/IR/Dialect.h"
 #include "tle/dialect/include/IR/ExactSMEM.h"
+#include "tle/dialect/include/Tools/FlagcxRange.h"
 #include "triton/Dialect/Triton/IR/Types.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
@@ -1462,8 +1463,8 @@ LogicalResult RemotePointersOp::verify() {
     }
     if (!offsetTy.isSignlessInteger(64))
       return emitOpError() << "expects offset to be i64";
+    return flagcx::verifyPointer(*this, getOffset());
   }
-
   return success();
 }
 

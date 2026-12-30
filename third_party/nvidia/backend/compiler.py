@@ -6,11 +6,12 @@ from triton.runtime.errors import PTXASError
 from triton.runtime._distributed import DistributedRtContext
 
 import dataclasses  # flagtree pipeline enhance
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import functools
 from typing import Any, Dict, Tuple, Optional
 from types import ModuleType
 import hashlib
+from triton.experimental._flagcx_config import file_hash
 import re
 import tempfile
 import signal
@@ -95,12 +96,6 @@ def get_features(options, arch: int):
     return features
 
 
-@functools.lru_cache(None)
-def file_hash(path):
-    with open(path, "rb") as f:
-        return hashlib.sha256(f.read()).hexdigest()
-
-
 def sm_arch_from_capability(capability: int):
     # TODO: Handle non-"a" sms
     suffix = "a" if capability >= 90 else ""
@@ -131,6 +126,7 @@ class CUDAOptions:
     max_num_imprecise_acc_default: bool = None
     extern_libs: dict = None
     debug: bool = False
+    flagcx_lite: bool = field(default_factory=DistributedRtContext.lite_enabled)
     backend_name: str = 'cuda'
     sanitize_overflow: bool = True
     arch: str = None
@@ -346,7 +342,7 @@ class CUDABackend(BaseBackend):
         # while pointer provenance and original argument ordinals are intact.
         tle.passes.add_fuse_remote_transfers(pm)
         # flagtree tle distributed
-        if DistributedRtContext().is_lite_mode:
+        if opt.flagcx_lite:
             tle.passes.add_params_for_distribution(pm)
         passes.ttir.add_convert_to_ttgpuir(pm, f"cuda:{capability}", opt.num_warps, 32, opt.num_ctas)
         # flagtree tle: lower tle.extract_tile
@@ -494,6 +490,7 @@ class CUDABackend(BaseBackend):
             passes.ttgpuir.add_expand_concat_dot_operand(pm)
 
         pm.run(mod, 'make_ttgir')
+        metadata["flagcx_implicit_args"] = mod.get_operation().get_str_attr("tle.flagcx_implicit_args") == "1"
         if hasattr(nvidia.passes.ttnvgpuir, "fold_identity_layout_conversions"):
             nvidia.passes.ttnvgpuir.fold_identity_layout_conversions(mod)
         # flagtree pipeline enhance: whether a loop keeps its wgmma accumulator
@@ -654,6 +651,11 @@ class CUDABackend(BaseBackend):
             nvidia.set_nvvm_reflect_ftz(llvm_mod)
 
         if options.extern_libs and nvidia.has_extern_deps(llvm_mod):
+            flagcx = dict(options.extern_libs).get("libflagcx")
+            if flagcx and any(fn.is_declaration() and fn.name.startswith("flagcx") for fn in llvm_mod.get_functions()):
+                from triton.experimental._flagcx_config import validate_link
+                from .distributed import flagcx_rt_conf
+                validate_link("nvidia", flagcx_rt_conf, flagcx, llvm)
             paths = [path for (name, path) in options.extern_libs]
             llvm.link_extern_libs(llvm_mod, paths)
 

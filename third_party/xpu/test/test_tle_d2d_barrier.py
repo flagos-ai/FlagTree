@@ -37,6 +37,12 @@ def _barrier_d2d_kernel(device_dptr, mesh: tl.constexpr):
     tle.distributed_barrier(mesh, device_dptr=device_dptr, space="device")
 
 
+@triton.jit
+def _invalid_peer_read(device_dptr, out_ptr):
+    remote = tle.remote(device_dptr, space="device", dtype=tl.float32, shard_id=1, offset=0)
+    tl.store(out_ptr, tl.load(remote + tl.program_id(0)))
+
+
 def _ir_verify(compiled):
     assert compiled.metadata.xpu_uses_flagcx
     ttxir = compiled.asm.get("ttxir")
@@ -81,6 +87,9 @@ class TestD2DBarrier:
 
         try:
             _runtime_verify(output, device_dptr, grid, rank, world_size)
+            # Compile only. Issuing this load on a C2C mapping is illegal.
+            with pytest.raises(RuntimeError, match="PassManager::run failed|write-only"):
+                _invalid_peer_read.warmup(device_dptr, output, grid=grid, num_ctas=1, num_warps=4)
         finally:
             tle.cleanup_communicator()
 
