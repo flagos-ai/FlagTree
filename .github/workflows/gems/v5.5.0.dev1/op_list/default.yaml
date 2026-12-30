@@ -1,0 +1,19 @@
+# Default FlagGems performance cases.
+# Override with --op-list /path/to/operators.yaml.
+operators:
+  - abs
+  - add
+  - softmax
+  - sum
+  - layer_norm
+  - fused_add_rms_norm
+  - conv2d
+  - scaled_dot_product_attention_forward
+  - mv
+  - cat
+  - gather
+
+# Optional exclusion applied after "operators".
+skip_operators:
+#  - cumsum
+
