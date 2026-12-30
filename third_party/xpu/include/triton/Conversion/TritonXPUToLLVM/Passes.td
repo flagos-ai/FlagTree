@@ -26,6 +26,12 @@ def ConvertTritonXPUToLLVM: Pass<"convert-triton-xpu-to-llvm", "mlir::ModuleOp">
         Option<"isUseMaskZero", "is-use-mask-zero",
                "bool", /*default*/"0",
                "Whether Use Mask Zero Method">,
+        Option<"assertBarrier", "assert-barrier",
+               "bool", /*default*/"0",
+               "Keep the upstream cluster barrier after a tensor-condition "
+               "tt.assert (diagnostics-ordering escape hatch; off by default "
+               "because every XPU core folds the condition and traps on its "
+               "own, so the barrier only serialises the cluster)">,
    ];
 }
 

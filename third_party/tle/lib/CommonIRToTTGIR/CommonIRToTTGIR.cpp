@@ -16,10 +16,15 @@
 #include "triton/Dialect/TritonGPU/IR/AsyncGroup.h"
 #endif
 
+#ifdef __PPU__
+#include "Transforms/TransformAttrs.h"
+#endif
+
 #include "mlir-ext/Dialect/CommonIR/IR/CommonIRDialect.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include <algorithm>
 #include <limits>
 
 namespace mlir::triton {
@@ -322,6 +327,21 @@ convertAllocations(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
     constexpr char autoSharedLayoutAttr[] = "musa_tle.auto_shared_layout";
     if (Attribute layout = op->getAttr(autoSharedLayoutAttr))
       alloc->setAttr(autoSharedLayoutAttr, layout);
+    // Carry the cluster placement attributes onto the native allocation.
+    constexpr char meshShareAttr[] = "ttg.local_alloc.mesh_share";
+    if (Attribute meshShare = op->getAttr(meshShareAttr))
+      alloc->setAttr(meshShareAttr, meshShare);
+    constexpr char meshAxisAttr[] = "ttg.local_alloc.mesh_axis";
+    if (Attribute meshAxis = op->getAttr(meshAxisAttr))
+      alloc->setAttr(meshAxisAttr, meshAxis);
+    if (auto alignment = op->getAttrOfType<IntegerAttr>("alignment")) {
+      // Explicit alignment overrides the layout in getAlignmentOrDefault(), so
+      // preserve the layout's minimum requirement when forwarding the request.
+      auto layout = cast<ttg::SharedEncodingTrait>(memDescType->getEncoding());
+      int32_t effectiveAlignment = std::max(
+          static_cast<int32_t>(alignment.getInt()), layout.getAlignment());
+      alloc.setAlignmentAttr(builder.getI32IntegerAttr(effectiveAlignment));
+    }
 #ifdef USE_MACA
     // Keep explicit layouts fixed during shared layout optimization.
     if (!op->hasAttr("metax.auto_shared_layout"))
@@ -553,6 +573,14 @@ convertTileUsers(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
   bool failedConversion = false;
   OpBuilder builder(module.getContext());
 
+#ifdef __PPU__
+  llvm::SmallPtrSet<Operation *, 4> manualAsyncFunctions;
+  module.walk([&](tile::CopyOp copy) {
+    if (copy->hasAttr("tle.async"))
+      manualAsyncFunctions.insert(copy->getParentOfType<triton::FuncOp>());
+  });
+#endif
+
   module.walk([&](Operation *operation) {
     if (failedConversion)
       return;
@@ -681,17 +709,46 @@ convertTileUsers(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
           failedConversion = true;
           return;
         }
-        if (!mask && (enableAsyncCopy || op->hasAttr("tle.async"))) {
+        bool useAsyncCopy =
+            !mask && (enableAsyncCopy || op->hasAttr("tle.async"));
+#ifdef __PPU__
+        const bool explicitAsync = op->hasAttr("tle.async");
+        if (explicitAsync && !enableAsyncCopy) {
+          op.emitError(
+              "explicit async tile.copy requires a PPU target with cp.async");
+          failedConversion = true;
+          return;
+        }
+        // PPU commit and wait operate on a shared transport queue. Keep
+        // ordinary copies synchronous in functions that explicitly manage that
+        // queue.
+        if (!explicitAsync && manualAsyncFunctions.contains(
+                                  op->getParentOfType<triton::FuncOp>()))
+          useAsyncCopy = false;
+#endif
+        if (useAsyncCopy) {
           auto copy = builder.create<ttg::AsyncCopyGlobalToLocalOp>(
               op.getLoc(), src, dst, Value(), Value(),
               triton::CacheModifier::NONE, triton::EvictionPolicy::NORMAL,
               false);
+#ifdef __PPU__
+          if (explicitAsync) {
+            copy->setAttr(tle::kTleRequiredAsyncCopyAttr,
+                          builder.getUnitAttr());
+            eraseOps.push_back(op);
+            return;
+          }
+#endif
           auto commit = builder.create<ttg::AsyncCommitGroupOp>(
               op.getLoc(), ValueRange{copy.getToken()});
           copies.push_back(copy);
           // tile.copy is synchronous to its users. Keep the completion token
           // explicit so later GPU passes can reason about shared-memory reads.
-          builder.create<ttg::AsyncWaitOp>(op.getLoc(), commit.getResult(), 0);
+          [[maybe_unused]] auto wait = builder.create<ttg::AsyncWaitOp>(
+              op.getLoc(), commit.getResult(), 0);
+#ifdef __PPU__
+          wait->setAttr(tle::kPPUCommonIRCopyWaitAttr, builder.getUnitAttr());
+#endif
         } else {
           if (mask && !other) {
             Type valueType = getPointeeValueType(src.getType());

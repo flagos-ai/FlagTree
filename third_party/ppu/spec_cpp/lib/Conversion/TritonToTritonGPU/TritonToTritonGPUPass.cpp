@@ -1026,6 +1026,9 @@ void populateTritonPatterns(TritonGPUTypeConverter &typeConverter,
       GenericOpPattern<triton::gpu::LocalLoadOp>,
       GenericOpPattern<triton::gpu::AsyncCopyGlobalToLocalOp>,
 #endif
+#ifdef __FLAGTREE_COMMON_IR__
+      GenericOpPattern<triton::gpu::AsyncCopyGlobalToLocalOp>,
+#endif
       TritonExpandDimsPattern,
       TritonTransPattern,
       TritonDotPattern,

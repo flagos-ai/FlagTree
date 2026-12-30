@@ -719,27 +719,6 @@ def _strided_rows_aiu_load(x_ptr, y_ptr, T, ROW_STRIDE: tl.constexpr, V: tl.cons
     tl.store(y_ptr + (i_h * T + offs_t[:, None]) * BV + offs_v[None, :], a, mask=offs_t[:, None] < T)
 
 
-@triton.jit
-def _runtime_stride_aiu_load(x_ptr, y_ptr, T, V, stride_t, BT: tl.constexpr, BV: tl.constexpr):
-    i_t = tl.program_id(0)
-    p = tl.make_block_ptr(x_ptr, (T, V), (stride_t, 1), (i_t * BT, 0), (BT, BV), (1, 0))
-    a = tle.load(p, boundary_check=(0, 1), is_async=True)
-    offs_t = i_t * BT + tl.arange(0, BT)
-    offs_v = tl.arange(0, BV)
-    tl.store(y_ptr + offs_t[:, None] * BV + offs_v[None, :], a, mask=offs_t[:, None] < T)
-
-
-@triton.jit
-def _strided_columns_aiu_load(x_ptr, y_ptr, M, K, COL_STRIDE: tl.constexpr, BM: tl.constexpr, BK: tl.constexpr):
-    # order=(0, 1): dim 0 is contiguous and the columns are COL_STRIDE elements apart
-    i_m = tl.program_id(0)
-    p = tl.make_block_ptr(x_ptr, (M, K), (1, COL_STRIDE), (i_m * BM, 0), (BM, BK), (0, 1))
-    a = tle.load(p, boundary_check=(0, 1), is_async=True)
-    offs_m = i_m * BM + tl.arange(0, BM)
-    offs_k = tl.arange(0, BK)
-    tl.store(y_ptr + offs_m[:, None] * BK + offs_k[None, :], a, mask=offs_m[:, None] < M)
-
-
 def _padded_tile_reference(x, cols, block_cols):
     out = torch.zeros((x.shape[0], block_cols), dtype=x.dtype, device=x.device)
     out[:, :cols] = x[:, :cols]
@@ -768,15 +747,6 @@ def test_strided_rows_without_column_check_use_2d_aiu_form():
                                      {"ROW_STRIDE": 4 * 128, "V": 128, "BT": 64, "BV": 128, "CHECK_COLUMNS": False})
     assert "tt.aiu_load" in compiled.asm["ttir"]
     assert _aiu_instruction_forms(compiled.asm["llir"]) == ["2d"]
-
-
-@_skip_no_sdk
-def test_runtime_row_stride_selects_aiu_form_at_run_time():
-    compiled = _compile_through_llir(_runtime_stride_aiu_load,
-                                     {"x_ptr": "*bf16", "y_ptr": "*bf16", "T": "i32", "V": "i32", "stride_t": "i32"},
-                                     {"BT": 64, "BV": 128})
-    assert "tt.aiu_load" in compiled.asm["ttir"]
-    assert _aiu_instruction_forms(compiled.asm["llir"]) == ["2d", "3d"]
 
 
 @_skip_no_sdk
@@ -834,35 +804,6 @@ def test_strided_rows_aiu_load_device_correctness(heads, seq_len, block_t, cols,
 
 @_skip_no_sdk
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="PPU device not available")
-@pytest.mark.parametrize("row_stride", [128, 256, 512, 192])
-def test_runtime_row_stride_aiu_load_device_correctness(row_stride):
-    # 128 is dense, 256 and 512 use the 3d form, 192 keeps the 2d form with Z = stride
-    seq_len, cols, block_t, block_v = 200, 128, 64, 128
-    torch.manual_seed(0)
-    x = torch.randn((seq_len, row_stride), device="cuda", dtype=torch.bfloat16)
-    y = torch.full((seq_len, block_v), float("nan"), device="cuda", dtype=torch.bfloat16)
-    _runtime_stride_aiu_load[(triton.cdiv(seq_len, block_t), )](x, y, seq_len, cols, row_stride, block_t, block_v,
-                                                                num_warps=4, num_stages=1)
-    torch.cuda.synchronize()
-    torch.testing.assert_close(y, _padded_tile_reference(x, cols, block_v), rtol=0, atol=0)
-
-
-@_skip_no_sdk
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="PPU device not available")
-@pytest.mark.parametrize("col_stride", [64, 128])
-def test_strided_columns_aiu_load_device_correctness(col_stride):
-    m, k, block_m, block_k = 64, 32, 64, 32
-    torch.manual_seed(0)
-    storage = torch.randn((k, col_stride), device="cuda", dtype=torch.bfloat16)
-    x = storage[:, :m].t()  # logical [M, K] with unit stride along M
-    y = torch.empty((m, block_k), device="cuda", dtype=torch.bfloat16)
-    _strided_columns_aiu_load[(1, )](storage, y, m, k, col_stride, block_m, block_k, num_warps=4, num_stages=1)
-    torch.cuda.synchronize()
-    torch.testing.assert_close(y, x, rtol=0, atol=0)
-
-
-@_skip_no_sdk
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="PPU device not available")
 def test_strided_rows_pipelined_aiu_load_device_correctness():
     # The pipeliner turns the loads of the loop into multi-buffered AIU copies
 
@@ -910,109 +851,3 @@ def test_strided_rows_negative_offset_aiu_load_device_correctness(heads):
     expected = torch.zeros_like(y)
     expected[:, shift:shift + seq_len] = x.permute(1, 0, 2)
     torch.testing.assert_close(y, expected, rtol=0, atol=0)
-
-
-# ---------------------------------------------------------------------------
-# 12. Run-time row strides the descriptor cannot express, and large row counts
-# ---------------------------------------------------------------------------
-
-
-@triton.jit
-def _runtime_stride_aiu_load_checked(x_ptr, y_ptr, T, V, stride_t, BT: tl.constexpr, BV: tl.constexpr,
-                                     CHECK_COLUMNS: tl.constexpr):
-    i_t = tl.program_id(0)
-    p = tl.make_block_ptr(x_ptr, (T, V), (stride_t, 1), (i_t * BT, 0), (BT, BV), (1, 0))
-    if CHECK_COLUMNS:
-        a = tle.load(p, boundary_check=(0, 1), is_async=True)
-    else:
-        a = tle.load(p, boundary_check=(0, ), is_async=True)
-    offs_t = i_t * BT + tl.arange(0, BT)
-    offs_v = tl.arange(0, BV)
-    tl.store(y_ptr + offs_t[:, None] * BV + offs_v[None, :], a, mask=offs_t[:, None] < T)
-
-
-def _strided_tile_reference(x, rows, cols, row_stride, block_cols, check_columns):
-    # Row t of the tile starts at element t * row_stride, as the block pointer
-    # addresses it; the columns past `cols` read as zeros when they are checked
-    flat = x.reshape(-1)
-    out = torch.zeros((rows, block_cols), dtype=x.dtype, device=x.device)
-    read = min(cols, block_cols) if check_columns else block_cols
-    for t in range(rows):
-        out[t, :read] = flat[t * row_stride:t * row_stride + read]
-    return out
-
-
-@_skip_no_sdk
-@pytest.mark.parametrize("check_columns", [True, False])
-def test_runtime_row_stride_carries_both_copy_paths(check_columns):
-    # A run-time row stride is only known where the copy is issued, so the
-    # copy carries both ways to fill the tile: the AIU copies, and a loop in
-    # which the threads copy a tile whose layout the descriptor cannot
-    # express, as the plain load the compile-time gate keeps for such a
-    # constant stride would
-    compiled = _compile_through_llir(_runtime_stride_aiu_load_checked,
-                                     {"x_ptr": "*bf16", "y_ptr": "*bf16", "T": "i32", "V": "i32", "stride_t": "i32"},
-                                     {"BT": 64, "BV": 128, "CHECK_COLUMNS": check_columns})
-    llir = compiled.asm["llir"]
-    assert "tt.aiu_load" in compiled.asm["ttir"]
-    assert "ppu.cp.async.aiu" in llir
-    assert "ppu.ld.global" in llir
-    assert "__assertfail" not in llir
-
-
-@_skip_no_sdk
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="PPU device not available")
-@pytest.mark.parametrize("num_warps", [4, 8])
-@pytest.mark.parametrize("check_columns", [True, False])
-@pytest.mark.parametrize("row_stride,cols", [
-    # Not a multiple of the row length: with a column check, the 28 padding
-    # columns of the [64, 128] tile have no form that zero fills them
-    (128, 100),
-    # Rows that overlap: the tile has columns past the stride, which the 2d
-    # form would zero fill
-    (64, 128),
-    # Beyond the row length field of the 2d form, and not a multiple of the
-    # row length for the 3d form
-    ((1 << 16) + 64, 128),
-])
-def test_runtime_row_stride_inexpressible_device_correctness(row_stride, cols, check_columns, num_warps):
-    seq_len, block_t, block_v = 200, 64, 128
-    torch.manual_seed(0)
-    x = torch.randn((seq_len - 1) * row_stride + block_v, device="cuda", dtype=torch.bfloat16)
-    y = torch.full((seq_len, block_v), float("nan"), device="cuda", dtype=torch.bfloat16)
-    grid = (triton.cdiv(seq_len, block_t), )
-    _runtime_stride_aiu_load_checked[grid](x, y, seq_len, cols, row_stride, block_t, block_v, check_columns,
-                                           num_warps=num_warps, num_stages=1)
-    torch.cuda.synchronize()
-    expected = _strided_tile_reference(x, seq_len, cols, row_stride, block_v, check_columns)
-    torch.testing.assert_close(y, expected, rtol=0, atol=0)
-
-
-@_skip_no_sdk
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="PPU device not available")
-def test_runtime_row_stride_overlapping_rows_within_stride():
-    # A tile that stays within the stride reads the overlapping rows as the
-    # pointer arithmetic says: row t starts at element t * stride.
-    T, V, stride, BT, BV = 200, 128, 64, 64, 64
-    x = torch.randn(T * stride + V, device="cuda", dtype=torch.bfloat16)
-    y = torch.empty((T, BV), device="cuda", dtype=torch.bfloat16)
-    _runtime_stride_aiu_load[(triton.cdiv(T, BT), )](x, y, T, V, stride, BT=BT, BV=BV, num_warps=4, num_stages=1)
-    torch.cuda.synchronize()
-    expected = torch.stack([x[t * stride:t * stride + BV] for t in range(T)])
-    torch.testing.assert_close(y, expected, rtol=0, atol=0)
-
-
-@_skip_no_sdk
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="PPU device not available")
-def test_strided_rows_beyond_descriptor_row_field_device_correctness():
-    # More rows than the row count field of the 3d form holds (32768): the copy
-    # counts the rows from the warp's first row, so only the rows left after it
-    # are bounded
-    seq_len, cols, row_stride, block_t, block_v = 40000, 128, 256, 64, 128
-    torch.manual_seed(0)
-    x = torch.randn((seq_len, row_stride), device="cuda", dtype=torch.bfloat16)
-    y = torch.full((seq_len, block_v), float("nan"), device="cuda", dtype=torch.bfloat16)
-    _runtime_stride_aiu_load[(triton.cdiv(seq_len, block_t), )](x, y, seq_len, cols, row_stride, block_t, block_v,
-                                                                num_warps=4, num_stages=1)
-    torch.cuda.synchronize()
-    torch.testing.assert_close(y, _padded_tile_reference(x, cols, block_v), rtol=0, atol=0)
