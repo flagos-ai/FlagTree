@@ -160,7 +160,8 @@ def test_invalid_constant_slot(monkeypatch, slot, error):
 def test_bitcode_without_host_bindings(monkeypatch, tmp_path, source):
     from triton.backends.mthreads import distributed
 
-    for key in ("FLAGCX_MODULE_PATH", "FLAGCX_PATH", "FLAGCX_BITCODE_PATH"):
+    for key in ("FLAGCX_MODULE_PATH", "FLAGCX_PATH", "FLAGCX_BITCODE_PATH", "USE_FLAGCX", "USE_DIST", "USE_DISTRIBUTED",
+                "USE_TLE_DIST", "USE_TLE_DISTRIBUTED"):
         monkeypatch.delenv(key, raising=False)
     if source == "wheel":
         package = tmp_path / "flagcx"
