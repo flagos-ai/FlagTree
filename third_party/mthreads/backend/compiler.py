@@ -1258,7 +1258,7 @@ class MUSABackend(BaseBackend):
         passes.ttir.add_convert_to_ttgpuir(pm, f"musa:{arch}", opt.num_warps, opt.warp_size, opt.num_ctas)
         passes.ttgpuir.add_coalesce(pm)
         passes.ttgpuir.add_f32_dot_tc(pm, emu_tf32)
-        passes.ttgpuir.add_remove_layout_conversions(pm)
+        passes.ttgpuir.add_remove_layout_conversions(pm, knobs.musa.rlc_enhance)
         passes.ttgpuir.add_optimize_thread_locality(pm)
 
         if hasattr(mthreads.passes.ttgpuir, "add_tle_optimize_local_pointer_async_stores"):
@@ -1280,7 +1280,7 @@ class MUSABackend(BaseBackend):
         if hasattr(mthreads.passes.ttgpuir, "add_tle_lower_pipe"):
             mthreads.passes.ttgpuir.add_tle_lower_pipe(pm)
         mthreads.passes.ttgpuir.add_accelerate_matmul(pm)
-        passes.ttgpuir.add_remove_layout_conversions(pm)
+        passes.ttgpuir.add_remove_layout_conversions(pm, knobs.musa.rlc_enhance)
         mthreads.passes.ttgpuir.add_optimize_dot_operands(pm)
         mthreads.passes.ttgpuir.add_optimize_descriptor_encoding(pm)
         passes.ttir.add_loop_aware_cse(pm)
@@ -1309,7 +1309,7 @@ class MUSABackend(BaseBackend):
         passes.ttgpuir.add_coalesce_async_copy(pm)
         mthreads.passes.ttgpuir.add_tme_lowering(pm)
         mthreads.passes.ttgpuir.add_canonicalize_sqmma_result_conversions(pm)
-        passes.ttgpuir.add_remove_layout_conversions(pm)
+        passes.ttgpuir.add_remove_layout_conversions(pm, knobs.musa.rlc_enhance)
         mthreads.passes.ttgpuir.add_issue_barrier_insertion(pm)
         passes.ttgpuir.add_reduce_data_duplication(pm)
         passes.ttgpuir.add_reorder_instructions(pm)

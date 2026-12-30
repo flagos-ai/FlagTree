@@ -78,8 +78,25 @@ void init_triton_passes_ttgpuir(py::module &&m) {
   ADD_PASS_OPTION_WRAPPER_1("add_f32_dot_tc", createTritonGPUF32DotTC, bool);
   ADD_PASS_OPTION_WRAPPER_1("add_optimize_dot_operands",
                             createTritonGPUOptimizeDotOperands, bool);
-  ADD_PASS_WRAPPER_0("add_remove_layout_conversions",
-                     createTritonGPURemoveLayoutConversions);
+#ifdef __FLAGTREE_RLC_ENHANCE__
+  m.def(
+      "add_remove_layout_conversions",
+      [](mlir::PassManager &pm, bool enhance) {
+        TritonGPURemoveLayoutConversionsOptions options;
+        options.enableRlcEnhance = enhance;
+        pm.addPass(createTritonGPURemoveLayoutConversions(options));
+      },
+      py::arg("pm"), py::arg("enable_rlc_enhance") = false);
+#else  // __FLAGTREE_RLC_ENHANCE__
+  // flagtree rlc enhance: same signature with or without the macro
+  m.def(
+      "add_remove_layout_conversions",
+      [](mlir::PassManager &pm, bool enhance) {
+        (void)enhance;
+        pm.addPass(createTritonGPURemoveLayoutConversions());
+      },
+      py::arg("pm"), py::arg("enable_rlc_enhance") = false);
+#endif // __FLAGTREE_RLC_ENHANCE__
   ADD_PASS_WRAPPER_0("add_reduce_data_duplication",
                      createTritonGPUReduceDataDuplication);
   ADD_PASS_WRAPPER_0("add_allocate_warp_groups",
