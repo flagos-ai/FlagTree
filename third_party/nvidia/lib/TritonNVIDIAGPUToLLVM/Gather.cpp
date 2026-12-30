@@ -268,8 +268,6 @@ getSlotChoices(Value index, const LinearLayout &layout, unsigned axis) {
 }
 
 bool useWarpRows(GatherOp op, unsigned slots) {
-  if (slots == 1)
-    return true;
   auto src = op.getSrc().getType();
   auto idx = op.getIndices().getType();
   // A dynamic position is not necessarily expensive: it may change only
@@ -277,6 +275,9 @@ bool useWarpRows(GatherOp op, unsigned slots) {
   // bit proof only when it can turn a rejected plan into a cheaper one.
   if (fitsRegisterBudget(src, idx, slots, false, false))
     return true;
+  // One candidate per row can still require many live rows per thread.
+  if (slots == 1)
+    return false;
   auto choices =
       getSlotChoices(op.getIndices(), gpu::toLinearLayout(src), op.getAxis());
   return !choices.empty() &&

@@ -27,6 +27,7 @@
 #include <numeric>
 
 #include "mlir/IR/ImplicitLocOpBuilder.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Support/LLVM.h"
@@ -148,6 +149,23 @@ static bool canChangeGatherLayout(GatherOp op) {
   return !op.getEfficientLayout();
 }
 
+// Match a permutation of the low coordinate bits. The caller must still
+// prove that these are exactly the physical lane bits.
+static bool isLowBitXor(Value index, unsigned lanes) {
+  auto op = index.getDefiningOp<arith::XOrIOp>();
+  if (!op)
+    return false;
+  for (unsigned i : {0u, 1u}) {
+    auto range = op->getOperand(i).getDefiningOp<MakeRangeOp>();
+    APInt mask;
+    if (range && range.getStart() == 0 &&
+        matchPattern(op->getOperand(1 - i), m_ConstantInt(&mask)) &&
+        !mask.isZero() && mask.ult(lanes))
+      return true;
+  }
+  return false;
+}
+
 // Reinterpret a vector, including a vector wrapped in unit dimensions, as
 // [warp, position]. There must be no data movement in either view. Compare
 // physical bases before rewriting, without relying on dimension order or
@@ -172,20 +190,33 @@ exposeWarpRows(GatherOp op, RewriterBase &rewriter, GatherPolicy policy,
   auto lane = b.getStringAttr("lane");
   auto reg = b.getStringAttr("register");
   unsigned rows = layout.getInDimSize(warp);
-  unsigned vec = layout.getInDimSize(reg);
-  unsigned width = 32 * vec;
-  if (rows < 2 || layout.getInDimSize(lane) != 32 ||
-      uint64_t(rows) * width != uint64_t(src.getNumElements()) || vec > 4)
+  unsigned lanes = layout.getInDimSize(lane);
+  unsigned slots = layout.getInDimSize(reg);
+  unsigned width = lanes * slots;
+  if (rows < 2 || lanes != 32 ||
+      uint64_t(rows) * width != uint64_t(src.getNumElements()))
     return failure();
   auto row = b.getStringAttr("row");
   auto col = b.getStringAttr("column");
   auto view = layout.reshapeOuts({{col, width}, {row, rows}});
-  if (!view.sublayoutIsZero({reg, lane}, row) ||
-      !view.sublayoutIsZero(warp, col))
-    return failure();
-  auto proof = proveGatherRows(op, width, vec);
+  if (slots > 4 || !view.sublayoutIsZero({reg, lane}, row) ||
+      !view.sublayoutIsZero(warp, col)) {
+    // Outer register bits can select another row in the same warp. Keep
+    // those bits and the warp fixed, with one source slot per lane per row.
+    if (src.getRank() != 1 || !layout.isInvertible() ||
+        !isLowBitXor(op.getIndices(), lanes))
+      return failure();
+    rows *= slots;
+    width = lanes;
+    slots = 1;
+    auto inner = layout.reshapeOuts({{col, width}, {row, rows}});
+    if (!inner.sublayoutIsZero(lane, row) ||
+        !inner.sublayoutIsZero({reg, warp}, col))
+      return failure();
+  }
+  auto proof = proveGatherRows(op, width, slots);
   if (proof == GatherRowProof::Unknown ||
-      (policy.useWarpRows && !policy.useWarpRows(op, vec)))
+      (policy.useWarpRows && !policy.useWarpRows(op, slots)))
     return failure();
 
   // Reuse this proof and the masked offsets only within the current
