@@ -42,8 +42,8 @@ Each backend is based on different versions of Triton, and therefore resides in 
 All these protected branches have equal status. CI/CD runners are provisioned for every backend listed in the table.
 Some backends support multiple Triton versions; only the latest version is shown in the table.
 
-|Branch  |Vendor|Backend|Triton<br>version|User Guide  |
-|:-------|:-----|:------|:----------------|:-----------|
+|Branch  |Vendor|Backend|Triton|User Guide  |
+|:-------|:-----|:------|:-----|:-----------|
 |[main](https://github.com/flagos-ai/flagtree/tree/main)|NVIDIA<br>NVIDIA TileIR<br>AMD<br>Enflame（燧原）<br>ILUVATAR（天数智芯）<br>HYGON（海光信息）<br>Moore Threads（摩尔线程）<br>DAMO ACADEMY（阿里达摩院）<br>Huawei Ascend（华为昇腾）<br>Huixi（辉羲智能）<br>MetaX（沐曦股份）<br>Sunrise（曦望芯科）<br>KLX<br>T-Head（平头哥）<br>SpacemiT（进迭时空）<br>Tsingmicro（清微智能）<br>EVAS Intelligence（奕行智能）|[nvidia](/third_party/nvidia/)<br>[tileir](/third_party/tileir/)<br>[amd](/third_party/amd/)<br>[enflame](/third_party/enflame/)<br>[iluvatar](/third_party/iluvatar/)<br>[hcu](/third_party/hcu/)<br>[mthreads](/third_party/mthreads/)<br>[damoacademy](/third_party/thrive/)<br>[ascend](/third_party/ascend/)<br>[rpu](/third_party/rpu/)<br>[metax](/third_party/metax/)<br>[sunrise](/third_party/sunrise/)<br>[xpu](/third_party/xpu/)<br>[ppu](/third_party/ppu/)<br>[spacemit](/third_party/spacemit/)<br>[tsingmicro](/third_party/tsingmicro/)<br>[evas](/third_party/evas/)|3.6|[nvidia guide](https://github.com/flagos-ai/FlagTree/wiki/User-manual-for-nvidia)<br>[tileir guide](https://github.com/flagos-ai/FlagTree/wiki/User-manual-for-tileir)<br>[amd guide](https://github.com/flagos-ai/FlagTree/wiki/User-manual-for-amd)<br>[enflame guide](https://github.com/flagos-ai/FlagTree/wiki/User-manual-for-enflame)<br>[iluvatar guide](https://github.com/flagos-ai/FlagTree/wiki/User-manual-for-iluvatar)<br>[hcu guide](https://github.com/flagos-ai/FlagTree/wiki/User-manual-for-hcu)<br>[mthreads guide](https://github.com/flagos-ai/FlagTree/wiki/User-manual-for-mthreads)<br>-<br>[ascend guide](https://github.com/flagos-ai/FlagTree/wiki/User-manual-for-ascend)<br>[rpu guide](https://github.com/flagos-ai/FlagTree/wiki/User-manual-for-rpu)<br>[metax guide](https://github.com/flagos-ai/FlagTree/wiki/User-manual-for-metax)<br>[sunrise guide](https://github.com/flagos-ai/FlagTree/wiki/User-manual-for-sunrise)<br>[xpu guide](https://github.com/flagos-ai/FlagTree/wiki/User-manual-for-xpu)<br>[ppu guide](https://github.com/flagos-ai/FlagTree/wiki/User-manual-for-ppu)<br>[spacemit guide](https://github.com/flagos-ai/FlagTree/wiki/User-manual-for-spacemit)<br>[tsingmicro guide](https://github.com/flagos-ai/FlagTree/wiki/User-manual-for-tsingmicro)<br>[evas guide](https://github.com/flagos-ai/FlagTree/wiki/User-manual-for-evas)|
 |[triton_v3.8.x](https://github.com/flagos-ai/flagtree/tree/triton_v3.8.x)|Intellifusion（云天励飞）|[intellifusion](https://github.com/flagos-ai/FlagTree/blob/triton_v3.8.x/third_party/intellifusion/)|3.8|-|
 |[triton_v3.7.x](https://github.com/flagos-ai/flagtree/tree/triton_v3.7.x)|Tsingmicro（清微智能）|[tsingmicro](https://github.com/flagos-ai/FlagTree/blob/triton_v3.7.x/third_party/tsingmicro/)|3.7|[tsingmicro guide](https://github.com/flagos-ai/FlagTree/wiki/User-manual-for-tsingmicro)|
@@ -53,22 +53,22 @@ Some backends support multiple Triton versions; only the latest version is shown
 
 FlagTree extension components are currently available on some backends:
 
-|Backend|Triton<br>version|[TLE<br>Lite](https://github.com/flagos-ai/FlagTree/wiki/TLE#32-tle-lite)|[TLE<br>Struct](https://github.com/flagos-ai/FlagTree/wiki/TLE#33-tle-struct)|[TLE<br>Raw](https://github.com/flagos-ai/FlagTree/wiki/TLE-Raw)|CommonIR|
-|:------|:------|:------|:------|:------|:------|
-|[nvidia](/third_party/nvidia/)|3.6|✅|✅|✅|✅|
-|[amd](/third_party/amd/)|3.6|✅|✅|||
-|[enflame](/third_party/enflame/)|3.6|✅|✅|✅|✅|
-|[iluvatar](/third_party/iluvatar/)|3.6|✅|✅|✅|✅|
-|[hcu](/third_party/hcu/)|3.6|✅|✅|✅|✅|
-|[mthreads](/third_party/mthreads/)|3.6|✅|✅||✅|
-|[thrive](/third_party/thrive/)|3.6|✅|✅|||
-|[metax](/third_party/metax/)|3.6|✅|✅||✅|
-|[sunrise](/third_party/sunrise/)|3.6|✅|✅|||
-|[xpu](/third_party/xpu/)|3.6||✅|✅||
-|[ppu](/third_party/ppu/)|3.6|✅|✅|✅||
-|[spacemit](/third_party/spacemit/)|3.6|✅||||
-|[tsingmicro](/third_party/tsingmicro/)|3.7|✅|✅|||
-|[ascend](/third_party/ascend/)|3.5||✅|✅|✅|
+|Backend|Triton|[TLE](https://github.com/flagos-ai/FlagTree/wiki/TLE)|[TLE<br>Raw](https://github.com/flagos-ai/FlagTree/wiki/TLE-Raw)|[CommonIR](https://github.com/flagos-ai/FlagTree/wiki/CommonIR)|[FlagOSTune](https://github.com/flagos-ai/FlagTree/wiki/FlagOSTune)|[FlagMega](https://github.com/flagos-ai/FlagMega/blob/main/docs/README.md)|[FlagPrism](https://github.com/flagos-ai/FlagPrism/blob/main/docs/CHIP_VENDOR_ADAPTATION_REQUIREMENTS.md)|AABS|
+|:------|:------|:------|:------|:------|:------|:------|:------|:------|
+|[nvidia](/third_party/nvidia/)|3.6|✅|✅|✅|✅|✅|✅|✅|
+|[amd](/third_party/amd/)|3.6|✅||✅||✅|✅|✅|
+|[enflame](/third_party/enflame/)|3.6|✅|✅|✅|||✅|✅|
+|[iluvatar](/third_party/iluvatar/)|3.6|✅|✅|✅||✅|✅|✅|
+|[hcu](/third_party/hcu/)|3.6|✅|✅|✅|✅||✅|✅|
+|[mthreads](/third_party/mthreads/)|3.6|✅||✅|✅||✅||
+|[thrive](/third_party/thrive/)|3.6|✅||||||✅|
+|[metax](/third_party/metax/)|3.6|✅||✅|✅|✅|✅|✅|
+|[sunrise](/third_party/sunrise/)|3.6|✅||||||✅|
+|[xpu](/third_party/xpu/)|3.6|✅|✅||||||
+|[ppu](/third_party/ppu/)|3.6|✅|✅|✅|✅|||✅|
+|[spacemit](/third_party/spacemit/)|3.6|✅||||||✅|
+|[tsingmicro](/third_party/tsingmicro/)|3.7|✅||||||✅|
+|[ascend](/third_party/ascend/)|3.5|✅|✅|✅|✅|✅|✅||
 
 ## TLE (Triton Language Extensions)
 
@@ -100,10 +100,14 @@ The following uses the mm operator under some shapes called in the Qwen model as
 ## Latest News
 
 * 2026/12/09 Added the [evas](/third_party/evas/) backend integration (based on Triton 3.6) and added CI/CD.
+* 2026/11/30 Introduced [FlagMega](https://github.com/flagos-ai/FlagMega) and integrated multi-backend CI.
 * 2026/11/12 Added the [intellifusion](https://github.com/flagos-ai/FlagTree/tree/triton_v3.8.x/third_party/intellifusion/) backend integration (based on Triton 3.8) and added CI/CD.
 * 2026/09/10 Upgraded the [tsingmicro](/third_party/tsingmicro/) backend to Triton 3.6 and added CI/CD.
+* 2026/08/27 Introduced [CommonIR](https://github.com/flagos-ai/FlagTree/wiki/CommonIR).
 * 2026/08/21 [amd](/third_party/amd/) backend support for TLE and added CI/CD.
 * 2026/08/18 Added the [spacemit](/third_party/spacemit/) backend integration (based on Triton 3.6) and added CI/CD.
+* 2026/08/13 Introduced [FlagPrism](https://github.com/flagos-ai/FlagPrism).
+* 2026/08/06 Introduced [FlagOSTune](https://github.com/flagos-ai/FlagTree/wiki/FlagOSTune).
 * 2026/08/04 Added the [ppu](/third_party/ppu/) backend integration (based on Triton 3.6) and added CI/CD.
 * 2026/07/07 Added the NVIDIA [tileir](/third_party/tileir/) backend integration (based on Triton 3.6) and added CI/CD.
 * 2026/07/03 Upgraded the [iluvatar](/third_party/iluvatar/) backend to Triton 3.6 and added CI/CD.
@@ -116,6 +120,7 @@ The following uses the mm operator under some shapes called in the Qwen model as
 * 2026/06/01 Added the [damoacademy](/third_party/thrive/) backend integration (based on Triton 3.6) and added CI/CD.
 * 2026/05/12 Upgraded the [mthreads](/third_party/mthreads/) backend to Triton 3.6 and added CI/CD.
 * 2026/05/07 Upgraded the [hcu](/third_party/hcu/) backend to Triton 3.6 and added CI/CD.
+* 2026/04/30 Introduced AABS optimization module (Auto-Adjust Block Size).
 * 2026/04/24 Upgraded the [mthreads](https://github.com/flagos-ai/FlagTree/tree/triton_v3.2.x/third_party/mthreads/) backend to Triton 3.2 and added CI/CD.
 * 2026/04/17 Upgraded the [enflame](/third_party/enflame/) backend to Triton 3.6 and added CI/CD.
 * 2026/03/13 Upgraded the [enflame](https://github.com/flagos-ai/FlagTree/tree/triton_v3.5.x/third_party/enflame/) backend to Triton 3.5 and added CI/CD.

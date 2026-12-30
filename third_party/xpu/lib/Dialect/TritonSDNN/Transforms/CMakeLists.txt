@@ -1,3 +1,16 @@
+# The pinned 0.3.6.9.2 package and the new package have distinct pass sets.
+# Keep validation strict for both, including a partially updated installation.
+set(_transform_dir "${XPU_SDNN_ROOT}/lib/Dialect/TritonSDNN/Transforms")
+if(EXISTS "${_transform_dir}/CombinePatternsArch5.cpp.o")
+  set(_versioned_passes CombinePatternsArch5 FlattenMxScale LowerDotScaled
+      MxTmLayout EventColoring EWLiteScheduling FuseMmaVectorBias RemoveDsOp
+      StructuredIds InjectDMAFormat MxScaleLayout)
+else()
+  set(_versioned_passes MergeLoopDma ManualIssue UniformGatherBroadcast)
+endif()
+list(TRANSFORM _versioned_passes PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")
+list(TRANSFORM _versioned_passes APPEND ".cpp.o")
+
 add_xpu_sdnn_object(TritonSDNNTransforms
   ${CMAKE_CURRENT_SOURCE_DIR}/TritonSDNNConversion.cpp.o
   ${CMAKE_CURRENT_SOURCE_DIR}/Bufferize.cpp.o
@@ -8,19 +21,10 @@ add_xpu_sdnn_object(TritonSDNNTransforms
   ${CMAKE_CURRENT_SOURCE_DIR}/LegalizePatterns.cpp.o
   ${CMAKE_CURRENT_SOURCE_DIR}/MergeExternEW.cpp.o
   ${CMAKE_CURRENT_SOURCE_DIR}/CombinePatterns.cpp.o
-  ${CMAKE_CURRENT_SOURCE_DIR}/CombinePatternsArch5.cpp.o
   ${CMAKE_CURRENT_SOURCE_DIR}/CombineBefore.cpp.o
   ${CMAKE_CURRENT_SOURCE_DIR}/ResolveLayoutConflict.cpp.o
-  # sync source d116bdf4: Combine.cpp removed; new Transforms added
-  # sync source 031faee1: 7 Transforms added (LegalizePatterns,
-  #   CombinePatternsArch5, HoistIfBuffer, EventColoring, StructuredIds,
-  #   FusePtrBitcastRetype, SdnnArchSpecArch3) -- present in the
-  #   xpu-sdnn-objects v0.3.6.9.2 bundle, so xpu_check_object_file_list
-  #   requires them here
-  ${CMAKE_CURRENT_SOURCE_DIR}/FlattenMxScale.cpp.o
   ${CMAKE_CURRENT_SOURCE_DIR}/FusePtrBitcastRetype.cpp.o
-  ${CMAKE_CURRENT_SOURCE_DIR}/LowerDotScaled.cpp.o
-  ${CMAKE_CURRENT_SOURCE_DIR}/MxTmLayout.cpp.o
+  ${_versioned_passes}
   ${CMAKE_CURRENT_SOURCE_DIR}/SdnnArchSpecArch3.cpp.o
   ${CMAKE_CURRENT_SOURCE_DIR}/WrapFallbackCompute.cpp.o
   ${CMAKE_CURRENT_SOURCE_DIR}/HoistDS.cpp.o
@@ -31,23 +35,16 @@ add_xpu_sdnn_object(TritonSDNNTransforms
   ${CMAKE_CURRENT_SOURCE_DIR}/LoopUnroll.cpp.o
   ${CMAKE_CURRENT_SOURCE_DIR}/CoprocessorInterleaving.cpp.o
   ${CMAKE_CURRENT_SOURCE_DIR}/Pipeline.cpp.o
-  ${CMAKE_CURRENT_SOURCE_DIR}/EventColoring.cpp.o
-  ${CMAKE_CURRENT_SOURCE_DIR}/EWLiteScheduling.cpp.o
   ${CMAKE_CURRENT_SOURCE_DIR}/MultipleBuffer.cpp.o
   ${CMAKE_CURRENT_SOURCE_DIR}/HoistLoopInvariantDma.cpp.o
   ${CMAKE_CURRENT_SOURCE_DIR}/FuseReluActivation.cpp.o
   ${CMAKE_CURRENT_SOURCE_DIR}/EliminateMmaAccZero.cpp.o
-  ${CMAKE_CURRENT_SOURCE_DIR}/FuseMmaVectorBias.cpp.o
   ${CMAKE_CURRENT_SOURCE_DIR}/OptimizeRcLayout.cpp.o
   ${CMAKE_CURRENT_SOURCE_DIR}/LowerRcSubview.cpp.o
   ${CMAKE_CURRENT_SOURCE_DIR}/KLoopAccModification.cpp.o
   ${CMAKE_CURRENT_SOURCE_DIR}/Utility.cpp.o
   ${CMAKE_CURRENT_SOURCE_DIR}/SchedulePrintOp.cpp.o
-  ${CMAKE_CURRENT_SOURCE_DIR}/RemoveDsOp.cpp.o
   ${CMAKE_CURRENT_SOURCE_DIR}/StripAllOp.cpp.o
-  ${CMAKE_CURRENT_SOURCE_DIR}/StructuredIds.cpp.o
-  ${CMAKE_CURRENT_SOURCE_DIR}/InjectDMAFormat.cpp.o
-  ${CMAKE_CURRENT_SOURCE_DIR}/MxScaleLayout.cpp.o
 
   LINK_LIBS
   TritonIR
