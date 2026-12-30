@@ -627,26 +627,26 @@ class HIPBackend(BaseBackend):
         # end flagtree tle
         fp8_layouts = (options.arch == "gfx938" and not options.wasp_enabled and options.warp_size == 64
                        and options.num_ctas == 1)
-        if fp8_layouts and options.fp8_warps_m:
-            mod.set_attr("hcug.fp8_warps_m", ir.builder(mod.context).get_int32_attr(options.fp8_warps_m))
-        if fp8_layouts and options.fold_load_to_dot_operand:
-            mod.set_attr("hcug.fp8_direct", ir.builder(mod.context).get_unit_attr())
+        mode = options.gemm_buffer_mode
+        fp8_affine = fp8_layouts and mode in ("double", "single", "auto")
+        # Persist the read capability across TTGIR serialization for LLVM lowering.
         if fp8_layouts and options.lds_dot_operands:
             mod.set_attr("hcug.fp8_matrix_read", ir.builder(mod.context).get_unit_attr())
-        if fp8_layouts and options.gemm_buffer_mode in ("double", "single", "auto"):
-            mod.set_attr("hcug.fp8_affine", ir.builder(mod.context).get_unit_attr())
         hcu.passes.ttgpuir.add_accelerate_matmul(pm, options.arch, options.matrix_instr_nonkdim, options.kpack,
-                                                 options.mmac_layout_force)
+                                                 options.mmac_layout_force,
+                                                 fp8_warps_m=options.fp8_warps_m if fp8_layouts else 0)
         passes.ttgpuir.add_remove_layout_conversions(pm)
+        # Match the scaled FP8 store before the generic epilogue changes its layout.
         if fp8_layouts and options.fp8_warp_epilogue:
-            mod.set_attr("hcug.fp8_warp_epilogue", ir.builder(mod.context).get_unit_attr())
-            hcu.passes.ttgpuir.add_optimize_epilogue(pm)
+            hcu.passes.ttgpuir.add_optimize_epilogue(pm, fp8_wave_store=True)
         if options.optimize_epilogue:
             hcu.passes.ttgpuir.add_optimize_epilogue(pm)
         if options.lds_dot_operands:
             passes.ttgpuir.add_optimize_dot_operands(pm, False)
             mod.set_attr("hcu.ds_read_m32x16", ir.builder(mod.context).get_unit_attr())
-        hcu.passes.ttgpuir.add_optimize_dot_operands(pm, options.arch, options.fold_load_to_dot_operand)
+        hcu.passes.ttgpuir.add_optimize_dot_operands(pm, options.arch, options.fold_load_to_dot_operand,
+                                                     fp8_direct=fp8_layouts and options.fold_load_to_dot_operand,
+                                                     fp8_affine=fp8_affine)
 
         hcu.passes.ttgpuir.add_mls_encoding_insertion(pm)
         passes.ttgpuir.add_remove_layout_conversions(pm)
@@ -660,8 +660,9 @@ class HIPBackend(BaseBackend):
 
         global_prefetch = getattr(knobs.hcu, "global_prefetch", 0)
         local_prefetch = getattr(knobs.hcu, "local_prefetch", 0)
-        mode = options.gemm_buffer_mode
         use_async_copy = knobs.hcu.use_async_copy if mode == "default" else mode != "sync"
+        if fp8_affine:
+            mod.set_attr("hcug.fp8_affine", ir.builder(mod.context).get_unit_attr())
         if mode in ("single", "auto") and options.num_stages == 2:
             policy = 1 if mode == "single" else 2
             mod.set_attr("hcug.gemm_slots", ir.builder(mod.context).get_int32_attr(policy))
@@ -715,15 +716,13 @@ class HIPBackend(BaseBackend):
         if knobs.hcu.use_buffer_ops:
             hcu.passes.ttgpuir.add_canonicalize_pointers(pm)
             passes.common.add_canonicalizer(pm)
-            if fp8_layouts and options.fp8_a_cache_swizzle:
-                mod.set_attr("hcug.fp8_a_cache_swizzle", ir.builder(mod.context).get_unit_attr())
-            if fp8_layouts and options.fp8_b_cache_swizzle:
-                mod.set_attr("hcug.fp8_b_cache_swizzle", ir.builder(mod.context).get_unit_attr())
             hcu.passes.ttgpuir.add_convert_to_buffer_ops(
                 pm,
                 options.arch,
                 knobs.hcu.use_buffer_atomics,
                 knobs.hcu.buffer_ops_analyze_small_tensor_range,
+                fp8_a_cache_swizzle=fp8_layouts and options.fp8_a_cache_swizzle,
+                fp8_b_cache_swizzle=fp8_layouts and options.fp8_b_cache_swizzle,
             )
 
         hcu.passes.ttgpuir.add_fold_true_cmpi(pm)

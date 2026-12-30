@@ -60,18 +60,24 @@ def TritonHCUGPUAccelerateMatmul : Pass<"tritonhcugpu-accelerate-matmul", "mlir:
            "KWidth / kBase">,
     Option<"mmacLayoutForce", "mmac-layout-force",
            "int32_t", /*default*/"-1",
-           "enforce mmac layout">
+           "enforce mmac layout">,
+    Option<"fp8WarpsM", "fp8-warps-m", "int32_t", "0",
+           "gfx938 FP8 MMAC waves along M. Zero keeps the automatic layout.">
   ];
 }
 
 def TritonHCUGPUOptimizeEpilogue : Pass<"tritonhcugpu-optimize-epilogue", "mlir::ModuleOp"> {
-  let summary = "Optimize epilogue: (1) Store accumulators directly without going thorough SMEM in epilogue.";
-
+  let summary = "Store accumulators directly without staging through shared memory";
   let description = [{
+    In FP8 wave mode, rewrite scaled BF16 stores within a wave. Run the
+    default mode afterwards to optimize any remaining eligible stores.
   }];
-
-  let dependentDialects = [];
-
+  let dependentDialects = ["mlir::triton::gpu::TritonGPUDialect",
+                           "mlir::triton::TritonDialect"];
+  let options = [
+    Option<"fp8WaveStore", "fp8-wave-store", "bool", "false",
+           "Optimize only wave-local scaled FP8 epilogues.">
+  ];
 }
 
 def TritonHCUGPUHoistLayoutConversions : Pass<"tritonhcugpu-hoist-layout-conversions", "mlir::triton::FuncOp"> {
@@ -159,7 +165,11 @@ def TritonHCUGPUConvertToBufferOps : Pass<"tritonhcugpu-convert-buffer-ops", "ml
            "Allow buffer atomic operations when the hardware supports it.">,
     Option<"analyzeSmallTensorOfst", "analyze-small-tensor-ofst",
           "bool", /*default=*/"false",
-           "Whether to still analyze index range for tensors whose base has tt.pointer_range = 32 specialization. If false load/store from such tensors will go down buffer ops without analzying index range.">
+           "Whether to still analyze index range for tensors whose base has tt.pointer_range = 32 specialization. If false load/store from such tensors will go down buffer ops without analyzing index range.">,
+    Option<"fp8ACacheSwizzle", "fp8-a-cache-swizzle", "bool", "false",
+           "Tag eligible gfx938 FP8 A loads with a proven cache stride.">,
+    Option<"fp8BCacheSwizzle", "fp8-b-cache-swizzle", "bool", "false",
+           "Tag eligible gfx938 FP8 B loads with a proven cache stride.">
   ];
 }
 
@@ -295,7 +305,11 @@ def TritonHCUGPUOptimizeDotOperands : Pass<"tritonhcugpu-optimize-dot-operands",
     // wider K extent makes the operand's layout unreadable.
     Option<"foldLoadToDotOperand", "fold-load-to-dot-operand", "bool",
            /*default=*/"false",
-           "Load directly into the dot operand layout instead of via LDS.">
+           "Load directly into the dot operand layout instead of via LDS.">,
+    Option<"fp8Direct", "fp8-direct", "bool", "false",
+           "Plan wave-private gfx938 FP8 loads using the MMAC consumer layout.">,
+    Option<"fp8Affine", "fp8-affine", "bool", "false",
+           "Fold provably full FP8 masks before affine LDS address analysis.">
   ];
 }
 

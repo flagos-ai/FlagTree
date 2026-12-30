@@ -9,7 +9,7 @@
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Tools/GenericSwizzling.h"
-#include <cstdlib>
+#include "triton/Tools/Sys/GetEnv.hpp"
 #include <limits>
 
 // This pass computes, for each AsyncWait, the number of outstanding async
@@ -550,8 +550,8 @@ struct TritonHCUGPUUpdateAsyncWaitCountPass
     }
     // Model the actual allocated layout after scheduling. This estimates
     // conflicts for ordinary vector reads only, not matrix instructions.
-    const char *dump = std::getenv("HCU_DUMP_GEMM_PLAN");
-    if (archGenerationName == "gfx938" && dump && StringRef(dump) == "1")
+    if (archGenerationName == "gfx938" &&
+        mlir::triton::tools::getBoolEnv("HCU_DUMP_GEMM_PLAN"))
       m.walk([&](ttg::LocalLoadOp read) {
         auto src = read.getSrc().getType();
         auto dst = read.getType();

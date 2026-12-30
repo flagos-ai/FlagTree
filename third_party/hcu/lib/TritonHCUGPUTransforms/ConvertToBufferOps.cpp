@@ -878,11 +878,10 @@ struct TritonHCUGPUConvertToBufferOpsPass
 
     if (applyPatternsGreedily(mod, std::move(patterns)).failed())
       return signalPassFailure();
-    bool enableA = !!mod->removeAttr("hcug.fp8_a_cache_swizzle");
-    bool enableB = !!mod->removeAttr("hcug.fp8_b_cache_swizzle");
-    if (archGenerationName == "gfx938" && (enableA || enableB))
+    if (archGenerationName == "gfx938" &&
+        (fp8ACacheSwizzle || fp8BCacheSwizzle))
       mod.walk([&](tt::hcugpu::BufferLoadOp load) {
-        tagFp8CacheStride(load, enableA, enableB);
+        tagFp8CacheStride(load, fp8ACacheSwizzle, fp8BCacheSwizzle);
       });
   }
 };

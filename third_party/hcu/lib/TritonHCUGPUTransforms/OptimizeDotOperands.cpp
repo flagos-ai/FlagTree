@@ -14,6 +14,7 @@
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Tools/LayoutUtils.h"
 #include "triton/Tools/LinearLayout.h"
+#include "triton/Tools/Sys/GetEnv.hpp"
 #include <memory>
 #include <optional>
 
@@ -340,9 +341,9 @@ public:
     ttg::ConvertLayoutOp::getCanonicalizationPatterns(patterns, context);
     if (failed(applyPatternsGreedily(m, std::move(patterns))))
       return signalPassFailure();
-    bool direct = bool(m->removeAttr("hcug.fp8_direct"));
-    if (archGenerationName == "gfx938" &&
-        (direct || m->hasAttr("hcug.fp8_affine")))
+    if (archGenerationName != "gfx938")
+      return;
+    if (fp8Direct || fp8Affine)
       m.walk([](tt::LoadOp load) {
         auto result = dyn_cast<RankedTensorType>(load.getType());
         if (result && result.getRank() == 2 &&
@@ -352,11 +353,9 @@ public:
           load.getMaskMutable().clear();
         }
       });
-    m->removeAttr("hcug.fp8_warps_m");
-    const char *env = std::getenv("HCU_DUMP_GEMM_PLAN");
-    bool dump = env && StringRef(env) == "1";
-    if (archGenerationName == "gfx938" && (direct || dump))
-      planFP8(m, direct, dump);
+    bool dump = mlir::triton::tools::getBoolEnv("HCU_DUMP_GEMM_PLAN");
+    if (fp8Direct || dump)
+      planFP8(m, fp8Direct, dump);
   }
 };
 

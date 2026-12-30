@@ -307,13 +307,15 @@ class TritonHCUGPUOptimizeEpiloguePass
           TritonHCUGPUOptimizeEpiloguePass> {
 
 public:
+  using Base::Base;
+
   void runOnOperation() override {
     MLIRContext *context = &getContext();
     ModuleOp m = getOperation();
 
     mlir::RewritePatternSet patterns(context);
 
-    if (m->removeAttr("hcug.fp8_warp_epilogue"))
+    if (fp8WaveStore)
       patterns.add<WaveFP8Store>(context);
     else
       patterns.add<BypassEpilogueSMEM>(context);
