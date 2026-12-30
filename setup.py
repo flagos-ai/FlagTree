@@ -69,6 +69,7 @@ except ImportError:
 
 sys.path.insert(0, os.path.dirname(__file__))
 from python.setup_tools import setup_helper as helper
+from python.setup_tools.llvm_download import download_llvm_archive, llvm_download_url
 # flagtree: stubgen import
 from python.setup_tools.stubgen import auto_generate_stubs_from_install_extension
 
@@ -361,18 +362,31 @@ def get_thirdparty_packages(packages: list):
             # print(f'downloading and extracting {p.url} ...')
             print(f'{YELLOW}downloading and extracting {p.url} to {package_root_dir} ... {NC}', file=sys.stderr,
                   flush=True)  # flagtree
-            with open_url(p.url) as response:
-                if p.url.endswith(".zip"):
-                    file_bytes = BytesIO(response.read())
-                    with zipfile.ZipFile(file_bytes, "r") as file:
-                        file.extractall(path=package_root_dir)
-                else:
-                    with tarfile.open(fileobj=response, mode="r|*") as file:
-                        # Use extractall without filter for Python version < 3.12 compatibility
+            if p.package == "llvm" and p.url:
+                # Keep the partial archive outside package_root_dir, which is
+                # removed when an extracted dependency is invalid or incomplete.
+                archive = download_llvm_archive(llvm_download_url(p.url), Path(triton_cache_path) / "llvm-downloads")
+                try:
+                    with tarfile.open(archive, mode="r:gz") as file:
                         if hasattr(tarfile, 'data_filter'):
                             file.extractall(path=package_root_dir, filter="data")
                         else:
                             file.extractall(path=package_root_dir)
+                finally:
+                    archive.unlink(missing_ok=True)
+            else:
+                with open_url(p.url) as response:
+                    if p.url.endswith(".zip"):
+                        file_bytes = BytesIO(response.read())
+                        with zipfile.ZipFile(file_bytes, "r") as file:
+                            file.extractall(path=package_root_dir)
+                    else:
+                        with tarfile.open(fileobj=response, mode="r|*") as file:
+                            # Use extractall without filter for Python version < 3.12 compatibility
+                            if hasattr(tarfile, 'data_filter'):
+                                file.extractall(path=package_root_dir, filter="data")
+                            else:
+                                file.extractall(path=package_root_dir)
             # write version url to package_dir
             with open(os.path.join(package_dir, "version.txt"), "w") as f:
                 f.write(p.url)
