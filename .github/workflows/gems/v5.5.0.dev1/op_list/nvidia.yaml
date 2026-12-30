@@ -1,4 +1,4 @@
-# NVIDIA FlagGems performance cases for CI. 
+# NVIDIA FlagGems performance cases for CI.
 # Override with --op-list /path/to/operators.yaml.
 operators:
   - abs
@@ -16,4 +16,3 @@ operators:
 # Optional exclusion applied after "operators".
 skip_operators:
 #  - cumsum
-
