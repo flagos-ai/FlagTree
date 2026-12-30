@@ -474,6 +474,8 @@ static LogicalResult convertSubviews(ModuleOp module,
   return failure(result.wasInterrupted());
 }
 
+static Value getSharedAllocation(Value value);
+
 static LogicalResult
 convertTileUsers(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
                  SmallVectorImpl<Operation *> &eraseOps, bool enableAsyncCopy,
@@ -557,6 +559,15 @@ convertTileUsers(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
       builder.setInsertionPoint(op);
       if (isa<ttg::MemDescType>(dst.getType())) {
         if (failed(checkCopy(op, src, cast<ttg::MemDescType>(dst.getType())))) {
+          failedConversion = true;
+          return;
+        }
+        // tile.copy always covers the full carrier. Logical pointer copies
+        // use the native path, which preserves their requested shape.
+        Value root = getSharedAllocation(dst);
+        if (root && root.getDefiningOp()->hasAttr("tle.logical_alloc_shape")) {
+          op.emitError(
+              "logical pointer copy shape must match the logical stage shape");
           failedConversion = true;
           return;
         }

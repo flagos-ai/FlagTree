@@ -120,3 +120,28 @@ def _logical_tma_offsets_kernel(src, OFFSETS: tl.constexpr):
 def test_logical_tma_rejects_invalid_offsets(offsets, message):
     with pytest.raises(triton.CompilationError, match=message):
         _logical_tma_offsets_kernel.warmup(torch.float16, offsets, grid=(1, ))
+
+
+@triton.jit
+def _masked_full_copy_kernel(src, ROWS: tl.constexpr, STAGES: tl.constexpr):
+    if STAGES:
+        buffers = tle.gpu.alloc([STAGES, ROWS, 256], tl.float16)
+        buf = buffers.slot(STAGES - 1)
+    else:
+        buf = tle.gpu.alloc([ROWS, 256], tl.float16)
+    rows = tl.arange(0, 128)
+    ptrs = src + rows[:, None] * 256 + tl.arange(0, 256)[None, :]
+    tle.gpu.copy(ptrs, buf, [128, 256], mask=rows[:, None] < 80, other=1.0)
+
+
+@pytest.mark.skip_if_tle_unsupported("gpu.alloc", "gpu.copy", "gpu.buffered_tensor.slot")
+@pytest.mark.parametrize("stages", [0, 2])
+def test_logical_pointer_copy_rejects_padded_shape(stages, capfd):
+    with pytest.raises(RuntimeError, match="PassManager::run failed"):
+        _masked_full_copy_kernel.warmup(torch.float16, 80, stages, grid=(1, ))
+    assert "logical pointer copy shape must match the logical stage shape" in capfd.readouterr().err
+
+
+@pytest.mark.skip_if_tle_unsupported("gpu.alloc", "gpu.copy")
+def test_masked_full_copy_to_dense_buffer():
+    _masked_full_copy_kernel.warmup(torch.float16, 128, 0, grid=(1, ))
