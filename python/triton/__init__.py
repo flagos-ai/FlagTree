@@ -22,6 +22,12 @@
 """isort:skip_file"""
 __version__ = '3.6.0'
 
+# flagtree: refuse to run on a half-overwritten tree (several distributions
+# providing triton/). Must come before anything that imports compiled modules.
+from triton._flagtree_install_check import check_install as _check_install
+
+_check_install()
+
 from triton._flagtree_spec import spec_call
 
 # ---------------------------------------

@@ -167,7 +167,7 @@ python3 -m pip install -r python/requirements.txt
 ```shell
 # Set FLAGTREE_BACKEND using the backend name from the table above
 export FLAGTREE_BACKEND=${backend_name}  # Do not set it on nvidia
-python3 -m pip install . --no-build-isolation -v  # Install flagtree and uninstall triton
+python3 -m pip install . --no-build-isolation -v
 ```
 
 安装 `flagtree` 后，可通过下列命令查看：
@@ -175,6 +175,81 @@ python3 -m pip install . --no-build-isolation -v  # Install flagtree and uninsta
 ```shell
 python3 -m pip show flagtree
 python3 -c 'import triton; print(triton.__path__)'
+```
+
+FlagTree 提供 `triton` 这个导入包，因此不能和其他提供 `triton` 的发行包（上游 `triton`、
+`pytorch-triton-rocm` 等）装在同一个环境里。检测到混装时，`import triton` 会报错，列出冲突的
+发行包和修复命令；设置 `FLAGTREE_ALLOW_MIXED_TRITON=1` 可把报错降为警告。源码构建不会替你
+卸载上游 Triton，请先手动卸载。
+
+### 安装发布的 wheel
+
+发布的 wheel 在 FlagOS 包索引上，同时还有一个只含元数据、不安装任何文件的 `triton` wheel：
+每个 Triton 版本一个，所有后端共用，版本号就是 torch 要求的那个版本，如
+`triton-3.6.0+flagtree`。`flagtree` 依赖它，所以 pip 会在安装 FlagTree 之前卸载已有的上游
+Triton；之后 torch、vLLM 要求 `triton==3.6.0` 时会认为依赖已满足，不会再把上游 Triton 装回来。
+发布时也可以不带占位包（delivery 输入 `TRITON_SHIM=false`），这样的 `flagtree` 不声明任何
+Triton 依赖，下文描述的行为都不适用。
+`python3 -m pip show flagtree` 的 `Requires` 里出现 `triton`，说明用的是带占位包的版本。
+
+```shell
+python3 -m pip install flagtree==0.8.0+iluvatar3.6 \
+    --index-url https://resource.flagos.net/repository/flagos-pypi-hosted/simple
+```
+
+**卸载时要两个一起卸。** pip 不会自动移除不再需要的依赖，只卸 `flagtree` 会留下孤立的占位包：
+这时 `pip check` 仍然认为环境正常，但 `import triton` 已经失败，torch 会误以为 Triton 可用。
+
+```shell
+python3 -m pip uninstall -y flagtree triton
+```
+
+这个 `triton` 占位包只发布在上述索引上。从其他索引（PyPI 或镜像）安装下载好的 `flagtree`
+wheel 文件时，会因为解析不到 `triton==...+flagtree...` 而失败。离线机器请在能访问索引的机器上
+下载两个 wheel，再从目录安装：
+
+```shell
+# 在能访问索引的机器上；如果和目标机器的 Python/平台不同，加 --python-version/--platform --only-binary=:all:
+python3 -m pip download flagtree==0.8.0+iluvatar3.6 -d ./flagtree-wheels \
+    --index-url https://resource.flagos.net/repository/flagos-pypi-hosted/simple
+# 在目标机器上
+python3 -m pip install --no-index --find-links ./flagtree-wheels flagtree==0.8.0+iluvatar3.6
+```
+
+#### 与 torch、vLLM 一起使用
+
+每个 FlagTree 发布版只对应**一个** Triton 版本，即占位包名字里的版本，例如
+`triton-3.6.0+flagtree` 对应 `3.6.0`。它适用于恰好要求这个版本的 torch；vLLM 钉住
+torch 的版本，所以同样适用。安装 torch 前可以先查看它要求的 Triton：
+
+```shell
+python3 -m pip install torch==<版本> --dry-run --report /tmp/torch.json \
+    --index-url https://download.pytorch.org/whl/cu128
+python3 -c "import json; r = json.load(open('/tmp/torch.json')); \
+print([d for i in r['install'] if i['metadata']['name'] == 'torch' \
+for d in i['metadata'].get('requires_dist', []) if 'triton' in d])"
+```
+
+- **torch 要求相同版本**（`triton==3.6.0`）：在 FlagTree 之前或之后安装都可以。pip 认为依赖已由
+  占位包满足，不会碰 FlagTree；之后执行 `pip install -U torch`、安装依赖 torch 的库也一样。
+- **torch 要求其他版本**（`triton==3.7.0`、`triton==3.5.0`）：不支持这种组合。在 FlagTree 之后
+  安装时，pip 会把占位包换成上游 Triton，并把它的文件写到 FlagTree 的目录上，只给出警告。请改用
+  对应 Triton 线的 FlagTree（`main` 对应 Triton 3.6，`triton_v3.5.x` 对应 Triton 3.5……）。
+- **torch 要求的包名不同**（官方 ROCm 版 torch 要求 `pytorch-triton-rocm`；CPU 版和源码构建的
+  torch 不要求任何 Triton）：占位包覆盖不到。没有要求时不会冲突；要求 `pytorch-triton-rocm` 时，
+  `import triton` 会报告混装。
+
+不要在只提供上游 Triton 的索引上执行 `pip install --force-reinstall torch`：它会重装所有依赖，
+把上游 Triton 装回来。确实需要时，请把 FlagOS 索引也加上。
+
+安装 torch 或 vLLM 后请执行 `python3 -m pip check`。如果它报告 `flagtree` 需要
+`triton==...+flagtree...` 但装的是另一个 Triton，说明 FlagTree 已被覆盖。恢复方法：
+
+```shell
+python3 -m pip uninstall -y torch triton
+python3 -m pip install --force-reinstall flagtree==0.8.0+iluvatar3.6 \
+    --index-url https://resource.flagos.net/repository/flagos-pypi-hosted/simple
+# 然后安装一个要求占位包所对应 Triton 版本的 torch
 ```
 
 如需在构建 FlagTree 时下载指定版本的 [FlagMega](https://github.com/flagos-ai/FlagMega) 源码，并将其作为独立的包安装，请执行：

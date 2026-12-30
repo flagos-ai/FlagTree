@@ -167,7 +167,7 @@ General building and installation procedure (Recommended for environments with g
 ```shell
 # Set FLAGTREE_BACKEND using the backend name from the table above
 export FLAGTREE_BACKEND=${backend_name}  # Do not set it on nvidia
-python3 -m pip install . --no-build-isolation -v  # Install flagtree and uninstall triton
+python3 -m pip install . --no-build-isolation -v
 ```
 
 After installing `flagtree`, you can check it with:
@@ -175,6 +175,98 @@ After installing `flagtree`, you can check it with:
 ```shell
 python3 -m pip show flagtree
 python3 -c 'import triton; print(triton.__path__)'
+```
+
+FlagTree provides the `triton` import package, so it cannot share an
+environment with another distribution that does (upstream `triton`,
+`pytorch-triton-rocm`, ...). If one is found, `import triton` fails with the
+list of conflicting distributions and the commands to fix it; set
+`FLAGTREE_ALLOW_MIXED_TRITON=1` to downgrade that error to a warning. A source
+build does not remove an upstream Triton for you: uninstall it first.
+
+### Install a released wheel
+
+Released wheels are published on the FlagOS package index, alongside a
+metadata-only `triton` wheel that installs no files -- one per Triton version,
+shared by every backend, named after the version torch asks for:
+`triton-3.6.0+flagtree`. `flagtree` depends on it, so pip removes an upstream
+Triton before installing FlagTree, and torch or vLLM requiring `triton==3.6.0`
+find it satisfied instead of pulling upstream Triton back in. A release can be
+published without it (delivery input `TRITON_SHIM=false`); that `flagtree`
+declares no Triton requirement, and none of the behaviour described below
+applies. `python3 -m pip show flagtree` lists `triton` under `Requires` when
+the placeholder is in use.
+
+```shell
+python3 -m pip install flagtree==0.8.0+iluvatar3.6 \
+    --index-url https://resource.flagos.net/repository/flagos-pypi-hosted/simple
+```
+
+Uninstall both together. pip never removes a dependency on its own, so
+uninstalling `flagtree` alone leaves the placeholder behind, and `pip check`
+still reports a healthy environment while `import triton` already fails --
+torch would then believe Triton is available when it is not:
+
+```shell
+python3 -m pip uninstall -y flagtree triton
+```
+
+The `triton` placeholder is published only there, so installing a downloaded
+`flagtree` wheel file from another index (PyPI or a mirror) fails to resolve
+`triton==...+flagtree...`. For an offline machine, download both wheels where
+the index is reachable and install from the directory:
+
+```shell
+# on a machine that can reach the index; add --python-version/--platform
+# --only-binary=:all: when it differs from the target
+python3 -m pip download flagtree==0.8.0+iluvatar3.6 -d ./flagtree-wheels \
+    --index-url https://resource.flagos.net/repository/flagos-pypi-hosted/simple
+# on the target machine
+python3 -m pip install --no-index --find-links ./flagtree-wheels flagtree==0.8.0+iluvatar3.6
+```
+
+#### Using FlagTree with torch and vLLM
+
+Each FlagTree release targets **one** Triton version: the version in its
+placeholder's name, `3.6.0` in `triton-3.6.0+flagtree`. It works
+with a torch that requires exactly that version, and vLLM pins torch, so the
+same holds for it. Check what a torch requires before installing it:
+
+```shell
+python3 -m pip install torch==<version> --dry-run --report /tmp/torch.json \
+    --index-url https://download.pytorch.org/whl/cu128
+python3 -c "import json; r = json.load(open('/tmp/torch.json')); \
+print([d for i in r['install'] if i['metadata']['name'] == 'torch' \
+for d in i['metadata'].get('requires_dist', []) if 'triton' in d])"
+```
+
+- **The torch requires the same version** (`triton==3.6.0`): it can be
+  installed before or after FlagTree. pip finds the requirement satisfied by
+  the placeholder and leaves FlagTree alone, also for later `pip install -U
+  torch` and for libraries that depend on torch.
+- **The torch requires another version** (`triton==3.7.0`, `triton==3.5.0`):
+  this combination is not supported. Installed after FlagTree, pip replaces the
+  placeholder with upstream Triton and writes its files over FlagTree's, with
+  only a warning. Use the FlagTree build of the matching Triton line instead
+  (`main` is Triton 3.6, `triton_v3.5.x` is Triton 3.5, ...).
+- **The torch requires a differently named package** (official ROCm torch
+  requires `pytorch-triton-rocm`; CPU and source builds of torch require none):
+  the placeholder does not cover it. Without a requirement nothing conflicts;
+  with `pytorch-triton-rocm`, `import triton` reports the mixed install.
+
+Do not use `pip install --force-reinstall torch` with an index that serves only
+upstream Triton: it reinstalls every dependency and puts upstream Triton back.
+Include the FlagOS index when you need it.
+
+Run `python3 -m pip check` after installing torch or vLLM. If it reports that
+`flagtree` requires `triton==...+flagtree...` but another Triton is installed,
+FlagTree has been overwritten. To recover:
+
+```shell
+python3 -m pip uninstall -y torch triton
+python3 -m pip install --force-reinstall flagtree==0.8.0+iluvatar3.6 \
+    --index-url https://resource.flagos.net/repository/flagos-pypi-hosted/simple
+# then install a torch that requires the placeholder's Triton version
 ```
 
 To fetch the pinned [FlagMega](https://github.com/flagos-ai/FlagMega) source during the build and install it as a separate package:
