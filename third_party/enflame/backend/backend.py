@@ -14,6 +14,7 @@
 # limitations under the License.
 #
 import os
+from triton.runtime._distributed import FlagCXLaunch
 import re
 import shutil
 import sysconfig
@@ -739,9 +740,8 @@ class GcuLauncher(object):
             ptr_int_args = set(metadata.get('ptr_int_args', ()))
         else:
             ptr_int_args = set(getattr(metadata, 'ptr_int_args', ()))
-        self._lite_constants = None
-        if getattr(metadata, "flagcx_implicit_args", False):
-            self._lite_constants = tuple(constants.values())
+        self._flagcx = FlagCXLaunch(src, metadata)
+        if self._flagcx.lite:
             signature = {i: ty for i, ty in enumerate(["*i64", "*i64"] + list(signature.values()))}
 
             # Constant keys are indices or index paths (tuples) into the kernel
@@ -768,10 +768,8 @@ class GcuLauncher(object):
             raise OutOfResources(grid_1, 255, "grid.y")
         if grid_2 > 255:
             raise OutOfResources(grid_2, 255, "grid.z")
-        if self._lite_constants is not None:
-            from triton.runtime._distributed import lite_launch_args
-            handles = lite_launch_args(args[9:], self._lite_constants)
-            args = (*args[:9], *handles, *args[9:])
+        if self._flagcx:
+            args = self._flagcx.prepare(args, 9)
         self.launch(*args, **kwargs)
 
 

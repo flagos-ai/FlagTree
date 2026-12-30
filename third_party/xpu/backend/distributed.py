@@ -91,8 +91,7 @@ def register_implicit_context(ctx):
 def clear_implicit_context():
     global _implicit_context
     if _implicit_context is not None:
-        cls = type(_implicit_context)
-        cls._init_count = max(0, cls._init_count - 1)
+        _implicit_context.release()
     _implicit_context = None
 
 

@@ -267,12 +267,7 @@ def make_ttir(mod, metadata, options):
     passes.common.add_inliner(pm)
     if COMMON_IR_ENABLED:
         tle.passes.commonir.add_to_ttgir(pm, False)
-    # flagtree tle distributed: prepend the two device-pointer parameters to
-    # every kernel, following the nvidia/iluvatar route. The GCU launcher
-    # (GcuLauncher) adds the matching "*i64" slots; jit.run supplies the two
-    # values in front of the bound arguments.
-    metadata["flagcx_implicit_args"] = options.flagcx_lite
-    if metadata["flagcx_implicit_args"]:
+    if options.flagcx_lite:
         add_params = getattr(getattr(tle, "passes", None), "add_params_for_distribution", None)
         if add_params is None:
             raise RuntimeError("TLE distributed parameters require add_params_for_distribution "
@@ -295,6 +290,7 @@ def make_ttir(mod, metadata, options):
         pm.run(mod)
     else:
         pm.run(mod, "ttir")
+    metadata["flagcx_implicit_args"] = mod.get_operation().get_str_attr("tle.flagcx_implicit_args") == "1"
     return mod
 
 

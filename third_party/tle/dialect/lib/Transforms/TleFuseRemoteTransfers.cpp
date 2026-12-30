@@ -795,7 +795,19 @@ struct TritonTleFuseRemoteTransfers
       }
 
       unsigned localArgNumber = localExpr.localArg.getArgNumber();
-      if (std::optional<int64_t> memHandle = getConstantI64(marker.getSrc()))
+      // MUSA supplies the two leading handle arguments before TTIR
+      // verification. Record user ordinals and reserve handle zero for the live
+      // Lite context.
+      if (module->hasAttr("tle.flagcx_implicit_args")) {
+        if (localArgNumber < 2 || marker.getSrc() != func.getArgument(0) ||
+            marker.getComm() != func.getArgument(1)) {
+          marker.emitOpError(
+              "expected the Lite memory and communicator arguments");
+          return signalPassFailure();
+        }
+        localBindings.emplace_back(isPut ? 's' : 'd', localArgNumber - 2, 0);
+      } else if (std::optional<int64_t> memHandle =
+                     getConstantI64(marker.getSrc()))
         localBindings.emplace_back(isPut ? 's' : 'd', localArgNumber,
                                    *memHandle);
       store.erase();

@@ -67,6 +67,8 @@ void addDistributedParams(MLIRContext *ctx, mlir::triton::FuncOp func) {
 
   if (auto oldAttrs = func.getArgAttrsAttr())
     llvm::append_range(argAttrs, oldAttrs);
+  else
+    argAttrs.append(oldType.getNumInputs(), DictionaryAttr::get(ctx));
 
   func.setArgAttrsAttr(ArrayAttr::get(ctx, argAttrs));
 
@@ -85,7 +87,21 @@ struct TritonTleAddDistributedParams
     ModuleOp m = getOperation();
     MLIRContext *ctx = m.getContext();
 
-    m.walk([&](mlir::triton::FuncOp func) { addDistributedParams(ctx, func); });
+    // Explicit handles need no ABI change. Never rewrite ordinary kernels or
+    // private callees without updating their call sites.
+    m.walk([&](mlir::triton::FuncOp func) {
+      if (!func.isPublic() || func.isExternal())
+        return;
+      bool implicit = false;
+      func.walk([&](GetDeviceIdOp op) { implicit |= !op.getInput(); });
+      func.walk([&](RemotePointersOp op) {
+        implicit |= op.getSpace() == "device" && !op.getSrc();
+      });
+      if (implicit) {
+        addDistributedParams(ctx, func);
+        m->setAttr("tle.flagcx_implicit_args", StringAttr::get(ctx, "1"));
+      }
+    });
   }
 };
 

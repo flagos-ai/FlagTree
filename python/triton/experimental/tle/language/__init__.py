@@ -91,13 +91,7 @@ if FLAGTREE_BACKEND == "ascend":
     def cleanup_communicator(peer_mem):
         return _ascend_communication().cleanup_communicator(peer_mem)
 else:
-
-    def create_dist_tensor(buf_tensor):
-        """Create a distributed tensor context and bind it to ``buf_tensor``."""
-        ctx = communication.create_dist_tensor(buf_tensor)
-        ctx.register_buffer(buf_tensor)
-        return ctx
-
+    create_dist_tensor = communication.create_dist_tensor
 
 _EXTENSION_APIS = frozenset({
     "make_tensor_view",

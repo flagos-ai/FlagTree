@@ -9,7 +9,7 @@ from triton.runtime.build import compile_module_from_src
 from triton.runtime import _allocation
 from triton.backends.compiler import GPUTarget
 from triton.backends.driver import GPUDriver
-from triton.runtime._distributed import lite_launch_args
+from triton.runtime._distributed import FlagCXLaunch
 # FlagPrism: load the backend-neutral debugger launch gateway for CUDA kernels.
 from flagtree import _flagprism
 
@@ -799,9 +799,8 @@ class CudaLauncher(object):
         # end FlagPrism
         # Include memory and comm before building both the PyArg format and
         # the tensor descriptor indices. Neither is a user argument.
-        self._lite_constants = None
-        if getattr(metadata, "flagcx_implicit_args", False):
-            self._lite_constants = tuple(getattr(src, "constants", {}).values())
+        self._flagcx = FlagCXLaunch(src, metadata)
+        if self._flagcx.lite:
             signature = dict(enumerate(("*i64", "*i64", *signature.values())))
         tensordesc_meta = getattr(metadata, "tensordesc_meta", None)
         src = make_launcher(constants, signature, tensordesc_meta)
@@ -824,9 +823,8 @@ class CudaLauncher(object):
 
     def __call__(self, gridX, gridY, gridZ, stream, function, *args):
         # Both JIT and compiled[grid] enter here with the original user args.
-        if self._lite_constants is not None:
-            handles = lite_launch_args(args[4:], self._lite_constants)
-            args = (*args[:4], *handles, *args[4:])
+        if self._flagcx:
+            args = self._flagcx.prepare(args, 4)
 
         def allocate_scratch(size, align, allocator):
             if size > 0:

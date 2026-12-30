@@ -90,12 +90,11 @@ def _parse_src_arg(builder, src, index=0):
                 return builder.get_int64(el)
         if isinstance(src, DistributedRtContext):
             # MUSA rejects baking absolute device VAs as inttoptr immediates.
-            # With FLAGTREE_LITE_DIST, omit the operand so FlagCX lowering reads
-            # the lite-injected leading i64 args instead. Other backends still bake.
+            # The MUSA entry function has real SSA arguments before TTIR verification.
             from triton._flagtree_backend import FLAGTREE_BACKEND
             if FLAGTREE_BACKEND in ("mthreads", "musa", "mtgpu"):
-                if builder.options.flagcx_lite:
-                    return None
+                if getattr(builder, "flagcx_context", None) is src:
+                    return builder.flagcx_handles[index]
                 raise TypeError("On MUSA/mthreads, pass DistributedRtContext as "
                                 "tl.constexpr device_dptr only with FLAGTREE_LITE_DIST=1 "
                                 "so runtime injects device_comm/mem instead of baking VA.")

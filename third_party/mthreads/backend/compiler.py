@@ -1251,11 +1251,7 @@ class MUSABackend(BaseBackend):
         tle_mod = getattr(mthreads, "tle", None)
         if tle_mod is not None and hasattr(tle_mod, "passes"):
             tle_mod.passes.add_fuse_remote_transfers(pm)
-            # Fuse first so buffer bindings use the original user argument indices.
-            metadata["flagcx_implicit_args"] = opt.flagcx_lite and hasattr(tle_mod.passes,
-                                                                           "add_params_for_distribution")
-            if metadata["flagcx_implicit_args"]:
-                tle_mod.passes.add_params_for_distribution(pm)
+        metadata["flagcx_implicit_args"] = mod.get_operation().get_str_attr("tle.flagcx_implicit_args") == "1"
 
         passes.ttir.add_convert_to_ttgpuir(pm, f"musa:{arch}", opt.num_warps, opt.warp_size, opt.num_ctas)
         passes.ttgpuir.add_coalesce(pm)
@@ -1492,7 +1488,7 @@ class MUSABackend(BaseBackend):
 
         capability = _capability_from_arch(arch)
         llc_opt_level = _llc_opt_level(opt)
-        if metadata.get("uses_flagcx"):
+        if metadata.get("uses_flagcx") and llc_major == 14:
             # Keep the -O0 workaround for FlagCX kernels that crash optimized
             # instruction selection. System acquire loads in the barrier need
             # -O1 so llc can resolve the address space before selecting i64 atomics.

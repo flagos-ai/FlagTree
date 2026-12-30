@@ -178,7 +178,19 @@ def test_nvidia_build_cache_and_retry(build, monkeypatch):
         registrar.run()
 
 
+@pytest.mark.parametrize("key", ["USE_UCX", "USE_MPI", "USE_IBUC", "USE_SHCA", "UCX_HOME", "MPI_HOME"])
+def test_network_build_options_invalidate_cache(build, monkeypatch, key):
+    registrar = build.registrar("nvidia", "FlagCXRegistrar")
+    monkeypatch.setenv(key, "0")
+    commands = registrar.get_compile_cmds()
+    old = registrar._bundle_cache_path(commands)
+    monkeypatch.setenv(key, "1")
+    assert old != registrar._bundle_cache_path(commands)
+
+
 def test_nvidia_build_script(build, tmp_path, monkeypatch):
+    # Shell startup scripts can override the fixture's PATH and invoke the real make.
+    monkeypatch.delenv("BASH_ENV", raising=False)
     root = tmp_path / "project"
     for name in ("scripts/build-flagcx-project.sh", "cmake/flagcx-hash.txt", "python/setup_tools/utils/default.py"):
         (root / name).parent.mkdir(parents=True, exist_ok=True)

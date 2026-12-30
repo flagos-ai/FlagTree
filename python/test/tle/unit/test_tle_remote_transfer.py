@@ -259,13 +259,51 @@ def test_lite_launch_binds_memory_before_communicator(monkeypatch):
     monkeypatch.setenv("FLAGTREE_LITE_DIST", "1")
     ctx = _mock_context()
     assert lite_launch_args([ctx, 3, ctx]) == (0x2000, 0x1000)
-    assert lite_launch_args([3]) == (None, None)
+    with pytest.raises(ValueError, match="registered FlagCX"):
+        lite_launch_args([3])
     with pytest.raises(ValueError, match="single FlagCX context"):
         lite_launch_args([ctx, _mock_context()])
     monkeypatch.delenv("FLAGTREE_LITE_DIST")
     assert lite_launch_args([3], [ctx]) == (0x2000, 0x1000)
     with pytest.raises(ValueError, match="registered FlagCX"):
         lite_launch_args([DistributedRtContext()])
+
+
+def test_context_release_is_idempotent(monkeypatch):
+    monkeypatch.setattr(DistributedRtContext, "_init_count", 0)
+    monkeypatch.setenv("FLAGTREE_LITE_DIST", "1")
+    first = DistributedRtContext(0x2000, 0x1000)
+    second = DistributedRtContext(0x3000, 0x1000)
+    assert not first.is_lite_mode
+    first.release()
+    first.release()
+    assert second.is_lite_mode
+    with pytest.raises(ValueError, match="registered FlagCX"):
+        lite_launch_args([first])
+    second.release()
+    assert DistributedRtContext._init_count == 0
+
+
+@triton.jit
+def _ordinary_kernel(buffer):
+    tl.store(buffer, tl.load(buffer) + 1)
+
+
+def test_lite_ordinary_kernel_keeps_signature(target, monkeypatch):
+    monkeypatch.setattr(DistributedRtContext, "_init_count", 1)
+    monkeypatch.setenv("FLAGTREE_LITE_DIST", "1")
+    backend = make_backend(target)
+    options = backend.parse_options({})
+    context = ir.context()
+    ir.load_dialects(context)
+    backend.load_dialects(context)
+    source = ASTSource(_ordinary_kernel, {"buffer": "*fp32"})
+    mod = source.make_ir(target, options, backend.get_codegen_implementation(options), backend.get_module_map(),
+                         context)
+    metadata = {}
+    mod = backend.make_ttir(mod, metadata, options, target.arch)
+    backend.make_ttgir(mod, metadata, options, target.arch)
+    assert not metadata["flagcx_implicit_args"]
 
 
 def test_lite_cache_keys_follow_effective_mode(monkeypatch):
@@ -322,6 +360,30 @@ def test_lite_launcher_signature(monkeypatch, lite):
     launcher(1, 1, 1, 0, None, None, None, None, None, 3, "desc")
     assert generated["args"][cuda._BASE_ARGS_FORMAT_LEN:] == prefix + (3, "desc_expanded")
     assert launcher.user_arg_count == 2
+
+
+@pytest.mark.parametrize("lite", [False, True])
+def test_compiled_launch_checks_bound_buffer(monkeypatch, lite):
+    from triton.backends.nvidia import driver as cuda
+    ctx = _mock_context()
+    ctx.register_buffer(SimpleNamespace(data_ptr=lambda: 0x3000))
+    calls = []
+    monkeypatch.setattr(cuda, "library_dirs", lambda: [])
+    monkeypatch.setattr(cuda, "compile_module_from_src",
+                        lambda **kw: SimpleNamespace(launch=lambda *args: calls.append(args)))
+    meta = SimpleNamespace(global_scratch_size=0, global_scratch_align=1, profile_scratch_size=0,
+                           profile_scratch_align=1, launch_cooperative_grid=False, launch_pdl=False,
+                           flagcx_implicit_args=lite, tle_remote_buffer_bindings="s:0:0" if lite else "s:0:8192")
+    src = SimpleNamespace(signature={0: "constexpr", 1: "*fp32"}, constants={(0, ): ctx})
+    launcher = cuda.CudaLauncher(src, meta)
+    kernel = SimpleNamespace(_init_handles=lambda: None, launch_metadata=lambda *args: None, run=launcher,
+                             function=None, packed_metadata=None)
+    runner = CompiledKernel.__getitem__(kernel, (1, 1, 1))
+    with pytest.raises(ValueError, match="does not match"):
+        runner(ctx, 0x4000, stream=0)
+    assert not calls
+    runner(ctx, 0x3000, stream=0)
+    assert len(calls) == 1
 
 
 def test_legacy_remote_bindings_validate_second_buffer():

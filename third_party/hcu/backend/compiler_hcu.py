@@ -546,8 +546,7 @@ class HIPBackend(BaseBackend):
         # Fuse remote transfers before inserting the implicit runtime arguments,
         # while pointer bindings still refer to the original argument indices.
         tle.passes.add_fuse_remote_transfers(pm)
-        metadata["flagcx_implicit_args"] = options.flagcx_lite
-        if metadata["flagcx_implicit_args"]:
+        if options.flagcx_lite:
             tle.passes.add_params_for_distribution(pm)
         passes.ttir.add_convert_to_ttgpuir(pm, f"hip:{options.arch}", options.num_warps, options.warp_size,
                                            options.num_ctas)
@@ -667,6 +666,7 @@ class HIPBackend(BaseBackend):
         if 1:  #use_async_copy:
             hcu.passes.ttgpuir.add_update_async_wait_count(pm, options.arch)
         pm.run(mod, 'make_ttgir')
+        metadata["flagcx_implicit_args"] = mod.get_operation().get_str_attr("tle.flagcx_implicit_args") == "1"
         diagnostics = mod.get_operation().get_str_attr("hcug.async_load_diagnostics")
         if diagnostics:
             warnings.warn(diagnostics, UserWarning)

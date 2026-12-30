@@ -133,13 +133,19 @@ class FlagCXRegistrar:
             key: os.getenv(key)
             for key in ("DEVICE_HOME", "CCL_HOME", "CUDA_MAJOR", "CUDA_MINOR", "NVCC", "DEVICE_COMPILER_GENCODE",
                         "BITCODE_LIB_ARCH", "BITCODE_CXX_STD", "DEVICE_API_BACKEND", "USE_SHMEM", "USE_XPUNETIO",
-                        "SHMEM_HOME", "GDA_PROVIDER_HOME", "CLANG", "OPT", "LLVM_DIS", "LLVM_AS", "LLVM_LINK")
+                        "SHMEM_HOME", "GDA_PROVIDER_HOME", "CLANG", "OPT", "LLVM_DIS", "LLVM_AS", "LLVM_LINK",
+                        "USE_MPI", "MPI_HOME", "USE_UCX", "UCX_HOME", "USE_IBUC", "USE_SHCA", "USE_GLOO",
+                        "HOST_CCL_HOME", "HOST_COMPILER", "USE_SHARED_P2P_ENGINE", "USE_BOOTSTRAP")
         }
         if self.backend_name == "nvidia":
             # The standalone IR makefile selects its default arch from nvcc.
             nvcc = Path(os.getenv("DEVICE_HOME") or "/usr/local/cuda") / "bin/nvcc"
             if nvcc.is_file():
                 config["nvcc"] = (str(nvcc.resolve()), nvcc.stat().st_mtime_ns)
+        for key, default in (("CLANG", "clang"), ("OPT", "opt"), ("HOST_COMPILER", "g++")):
+            if tool := shutil.which(os.environ.get(key) or default):
+                binary = Path(tool).resolve()
+                config[key + "_identity"] = (str(binary), binary.stat().st_mtime_ns)
         # Parallelism does not affect compatibility.
         rules = [cmd[:1] + cmd[3:] if cmd[1:2] == ["-j"] else cmd for cmd in commands]
         key = json.dumps([self.backend_name, self.flagcx_revision, rules, config], sort_keys=True)

@@ -342,8 +342,7 @@ class CUDABackend(BaseBackend):
         # while pointer provenance and original argument ordinals are intact.
         tle.passes.add_fuse_remote_transfers(pm)
         # flagtree tle distributed
-        metadata["flagcx_implicit_args"] = opt.flagcx_lite
-        if metadata["flagcx_implicit_args"]:
+        if opt.flagcx_lite:
             tle.passes.add_params_for_distribution(pm)
         passes.ttir.add_convert_to_ttgpuir(pm, f"cuda:{capability}", opt.num_warps, 32, opt.num_ctas)
         # flagtree tle raw
@@ -491,6 +490,7 @@ class CUDABackend(BaseBackend):
             passes.ttgpuir.add_expand_concat_dot_operand(pm)
 
         pm.run(mod, 'make_ttgir')
+        metadata["flagcx_implicit_args"] = mod.get_operation().get_str_attr("tle.flagcx_implicit_args") == "1"
         if hasattr(nvidia.passes.ttnvgpuir, "fold_identity_layout_conversions"):
             nvidia.passes.ttnvgpuir.fold_identity_layout_conversions(mod)
         # flagtree pipeline enhance: whether a loop keeps its wgmma accumulator

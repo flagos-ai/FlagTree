@@ -24,7 +24,6 @@ if flagcx_rt_conf.is_available:
 
     def create_dist_tensor(buf_tensor):
         ctx = communication.create_dist_tensor(buf_tensor)
-        ctx.register_buffer(buf_tensor)
         register_implicit_context(ctx)
         return ctx
 

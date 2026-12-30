@@ -33,6 +33,12 @@ class DistributedRtContext:
         self._mem_ptr = _mem_ptr
         self._registered_buffer = None
 
+    def release(self):
+        """Retire the registration once, even when a compiled kernel still holds this context."""
+        if self._comm_ptr is not None and self._mem_ptr is not None:
+            type(self)._init_count -= 1
+        self._comm_ptr = self._mem_ptr = self._registered_buffer = None
+
     def register_buffer(self, buffer) -> None:
         self._registered_buffer = buffer
 
@@ -147,18 +153,22 @@ def lite_cache_key(key, enabled=None):
     # environment. Lite kernels take two extra arguments even for the same IR.
     if enabled is None:
         enabled = DistributedRtContext.lite_enabled()
-    return key + "-flagtree-lite-v2" if enabled else key
+    return key + "-flagtree-lite-v3" if enabled else key
+
+
+def single_lite_context(values):
+    contexts = _collect_distributed_contexts(values)
+    if len(contexts) > 1:
+        raise ValueError("lite mode requires a single FlagCX context")
+    return contexts[0] if contexts else None
 
 
 def lite_launch_args(values, constants=()):
     """Resolve the two leading arguments for an already compiled Lite kernel."""
-    contexts = _collect_distributed_contexts(values) or _collect_distributed_contexts(constants)
-    if not contexts:
-        # The pass also adds two unused arguments to ordinary kernels.
-        return (None, None)
-    if len(contexts) != 1:
-        raise ValueError("lite mode requires a single FlagCX context")
-    handles = contexts[0].device_handles()
+    ctx = single_lite_context(values) or single_lite_context(constants)
+    if ctx is None:
+        raise ValueError("lite mode requires a registered FlagCX context")
+    handles = ctx.device_handles()
     if not all(handles):
         raise ValueError("lite mode requires registered FlagCX memory and communicator handles")
     return handles
@@ -182,11 +192,16 @@ def validate_remote_buffer_bindings(
     encoded_bindings,
     kernel_name: str,
     arg_names=None,
+    *,
+    lite=False,
 ) -> None:
     if not encoded_bindings:
         return
 
-    contexts_by_handle = {int(ctx[0]): ctx for ctx in contexts}
+    contexts_by_handle = {int(ctx[0]): ctx for ctx in contexts if ctx[0]}
+    if lite and len(contexts_by_handle) == 1:
+        # A zero binding denotes the live memory argument of a Lite kernel.
+        contexts_by_handle[0] = next(iter(contexts_by_handle.values()))
     try:
         parsed_bindings = _parse_remote_buffer_bindings(encoded_bindings)
     except RuntimeError:
@@ -243,4 +258,34 @@ def validate_remote_launch_bindings(kernel, bound_args, specialization):
         encoded_bindings,
         kernel.name,
         tuple(name for name, _ in runtime_items),
+        lite=getattr(kernel.metadata, "flagcx_implicit_args", False),
     )
+
+
+class FlagCXLaunch:
+    """Resolve user arguments before the backend expands descriptors or adds hidden slots."""
+
+    def __init__(self, src, metadata):
+        self.lite = getattr(metadata, "flagcx_implicit_args", False)
+        self.bindings = getattr(metadata, "tle_remote_buffer_bindings", None)
+        if self.bindings is None:
+            self.bindings = getattr(metadata, "tle_node_buffer_bindings", "")
+        if not self:
+            return
+        self.constants = _collect_distributed_contexts(getattr(src, "constants", {}).values())
+        self.runtime = [(i, name) for i, (name, ty) in enumerate(src.signature.items()) if ty != "constexpr"]
+        self.name = getattr(src, "name", getattr(metadata, "name", "<compiled>"))
+
+    def __bool__(self):
+        return bool(self.lite or self.bindings)
+
+    def prepare(self, args, prefix):
+        values = args[prefix:]
+        if self.bindings:
+            contexts = _collect_distributed_contexts(values) or self.constants
+            runtime = tuple(values[i] for i, _ in self.runtime if i < len(values))
+            validate_remote_buffer_bindings(contexts, runtime, self.bindings, self.name,
+                                            tuple(name for _, name in self.runtime), lite=self.lite)
+        if self.lite:
+            return (*args[:prefix], *lite_launch_args(values, self.constants), *values)
+        return args

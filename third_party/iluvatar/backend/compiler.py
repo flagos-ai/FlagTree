@@ -354,8 +354,7 @@ class CorexBackend(BaseBackend):
         dump_enabled = pm.enable_debug()
         emuTF32 = (capability // 10 >= 8)
         # flagtree tle distributed
-        metadata["flagcx_implicit_args"] = has_tle_pass("add_params_for_distribution") and opt.flagcx_lite
-        if metadata["flagcx_implicit_args"]:
+        if has_tle_pass("add_params_for_distribution") and opt.flagcx_lite:
             tle.passes.add_params_for_distribution(pm)
         passes.ttir.add_convert_to_ttgpuir(pm, f"cuda:{capability}", opt.num_warps, opt.warp_size, opt.num_ctas)
         # flagtree tle raw
@@ -452,6 +451,7 @@ class CorexBackend(BaseBackend):
         passes.common.add_canonicalizer(pm)
 
         pm.run(mod, 'make_ttgir')
+        metadata["flagcx_implicit_args"] = mod.get_operation().get_str_attr("tle.flagcx_implicit_args") == "1"
         metadata["tensordesc_meta"] = mod.get_tensordesc_metadata()
         return mod
 
