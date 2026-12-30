@@ -323,8 +323,16 @@ OpFoldResult BroadcastOp::fold(FoldAdaptor adaptor) {
 
 LogicalResult DistributedBarrierOp::verify() {
   auto kind = getKindAttr().getValue();
-  if (kind != "sync" && kind != "arrive" && kind != "wait")
-    return emitOpError("kind must be sync, arrive, or wait");
+  bool directed = kind == "peer_ready" || kind == "peer_done";
+  if (!directed && kind != "sync" && kind != "sync_remote" &&
+      kind != "arrive" && kind != "wait" && kind != "rendezvous" &&
+      kind != "rendezvous_arrive")
+    return emitOpError("unknown distributed barrier kind");
+  auto distance = getPeerDistanceAttr().getInt();
+  if (directed && (distance <= 0 || getOrderAttr().getInt() != 3))
+    return emitOpError("peer exchange requires positive distance and acq_rel");
+  if (!directed && distance != 0)
+    return emitOpError("peerDistance is valid only for peer_ready and peer_done");
   auto coopKind = getCoopKindAttr().getInt();
   if (coopKind < 0 || coopKind > 2)
     return emitOpError("coopKind must be thread (0), warp (1), or block (2)");
@@ -334,6 +342,10 @@ LogicalResult DistributedBarrierOp::verify() {
   if (order < 0 || order > 3)
     return emitOpError(
         "order must be relaxed (0), acquire (1), release (2), or acq_rel (3)");
+  if ((kind == "arrive" || kind == "rendezvous_arrive") && order == 1)
+    return emitOpError("arrive cannot use acquire ordering");
+  if (kind == "wait" && order == 2)
+    return emitOpError("wait cannot use release ordering");
   return success();
 }
 

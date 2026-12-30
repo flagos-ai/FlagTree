@@ -18,7 +18,7 @@ struct DistributedBarrierOpConversion
     auto call = triton::xpu::getIntraBarrierFuncCall(
         op, rewriter, adaptor.getComm(), op.getCoopKindAttr().getInt(),
         op.getBarrierIndexAttr().getInt(), op.getOrderAttr().getInt(),
-        op.getKindAttr().getValue());
+        op.getKindAttr().getValue(), op.getPeerDistanceAttr().getInt());
     if (failed(call))
       return failure();
     rewriter.eraseOp(op);

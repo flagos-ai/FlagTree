@@ -266,17 +266,41 @@ def _enum_value(options, value, name):
 
 @builtin
 def distributed_barrier(mesh=None, device_dptr=None, *, space=None, barrier_kind="sync", group_kind="block",
-                        barrier_index=0, order="acq_rel", _semantic=None, _generator=None):
-    """Synchronize an intra-node FlagCX device group using an explicit comm."""
+                        barrier_index=0, order="acq_rel", peer_distance=0, _semantic=None, _generator=None):
+    """Synchronize an intra-node FlagCX device group using an explicit comm.
+
+    Use rendezvous only when the caller has no pending transfers to drain.
+    It exchanges arrivals with the requested memory ordering. Pair
+    rendezvous_arrive with wait on the same channel. Use sync after peer
+    writes to retain the normal XSHMEM completion path. Use sync_remote
+    only if this group has no pending transfers to its own PE. It still
+    drains every remote team member before posting arrivals.
+
+    peer_ready and peer_done form an acq_rel exchange for a cyclic
+    permutation, not a team barrier. All ranks use the same channel and
+    distance d in [1, size). After peer_ready write only to rank + d
+    modulo size. peer_done drains that destination and waits for rank - d.
+    No other transfers may be outstanding on the participating group.
+    """
     mesh = _unwrap_if_constexpr(mesh)
     space = _unwrap_if_constexpr(space)
     if space != "device" or not isinstance(mesh, device_mesh) or "device" not in mesh.dim_names:
         raise NotImplementedError("XPU TLE supports only an explicit device-space barrier on a device mesh")
+    peer_distance = _unwrap_if_constexpr(peer_distance)
+    kind = _unwrap_if_constexpr(barrier_kind)
+    if kind in ("peer_ready", "peer_done"):
+        if not 0 < peer_distance < mesh.shape[mesh.dim_names.index("device")]:
+            raise ValueError("peer_distance must be in [1, device count)")
+        if _unwrap_if_constexpr(order) != "acq_rel":
+            raise ValueError("peer exchange requires acq_rel")
+    elif peer_distance != 0:
+        raise ValueError("peer_distance requires peer_ready or peer_done")
     builder = gluon_builder(_semantic, _generator, "create_distributed_barrier")
     builder.create_distributed_barrier(_parse_src_arg(builder, device_dptr, 1, "comm"),
-                                       _unwrap_if_constexpr(barrier_kind),
+                                       kind,
                                        _enum_value(_COOP_KINDS, group_kind, "group_kind"),
-                                       _unwrap_if_constexpr(barrier_index), _enum_value(_MEMORY_ORDERS, order, "order"))
+                                       _unwrap_if_constexpr(barrier_index), _enum_value(_MEMORY_ORDERS, order, "order"),
+                                       peer_distance)
 
 
 def _scalar_int_handle(value, name, dtype, _semantic):
