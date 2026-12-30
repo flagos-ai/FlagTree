@@ -53,7 +53,7 @@ Some backends support multiple Triton versions; only the latest version is shown
 
 FlagTree extension components are currently available on some backends:
 
-|Backend|[TLE](https://github.com/flagos-ai/FlagTree/wiki/TLE)|[TLE<br>Raw](https://github.com/flagos-ai/FlagTree/wiki/TLE-Raw)|[CommonIR](https://github.com/flagos-ai/FlagTree/wiki/CommonIR)|[FlagOSTune](https://github.com/flagos-ai/FlagTree/wiki/FlagOSTune)|[FlagMega](https://github.com/flagos-ai/FlagMega/blob/main/docs/README.md)|[FlagPrism](https://github.com/flagos-ai/FlagPrism/blob/main/docs/CHIP_VENDOR_ADAPTATION_REQUIREMENTS.md)|AABS|
+|Backend|Triton<br>version|[TLE](https://github.com/flagos-ai/FlagTree/wiki/TLE)|[TLE<br>Raw](https://github.com/flagos-ai/FlagTree/wiki/TLE-Raw)|[CommonIR](https://github.com/flagos-ai/FlagTree/wiki/CommonIR)|[FlagOSTune](https://github.com/flagos-ai/FlagTree/wiki/FlagOSTune)|[FlagMega](https://github.com/flagos-ai/FlagMega/blob/main/docs/README.md)|[FlagPrism](https://github.com/flagos-ai/FlagPrism/blob/main/docs/CHIP_VENDOR_ADAPTATION_REQUIREMENTS.md)|AABS|
 |:------|:------|:------|:------|:------|:------|:------|:------|:------|
 |[nvidia](/third_party/nvidia/)|3.6|✅|✅|✅|✅|✅|✅|✅|
 |[amd](/third_party/amd/)|3.6|✅||||✅|✅|✅|
