@@ -5,6 +5,7 @@ else()
 endif()
 
 add_triton_library(TritonToTritonGPU
+    PlanWarpSpecializePartitions.cpp
     RelayoutTritonGPU.cpp
     TritonGPUConversion.cpp
     TritonToTritonGPUPass.cpp

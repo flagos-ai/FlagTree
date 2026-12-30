@@ -2,7 +2,6 @@
 
 import triton
 import triton.language as tl
-from triton.backends.hcu.warp_specialize import replica_count, replica_id
 import triton.experimental.tle.language as tle
 from triton.experimental.tle.language.gpu.types import swizzled_shared_layout
 
@@ -67,20 +66,15 @@ def _panel(private, ring, t, stride, rows, acc, BK: tl.constexpr, SLOTS: tl.cons
 @triton.jit
 def _consumer(private, c, ring, stride, rounds, depth, M: tl.constexpr, N: tl.constexpr, BM: tl.constexpr,
               BN: tl.constexpr, BK: tl.constexpr, SLOTS: tl.constexpr, SPLIT_N: tl.constexpr, FUSED: tl.constexpr,
-              OFFSET: tl.constexpr, HEIGHT: tl.constexpr, WIDTH: tl.constexpr, LATE: tl.constexpr,
-              STRIPE: tl.constexpr):
-    if STRIPE:
-        offset = replica_id() * STRIPE
-    else:
-        offset = OFFSET
-    mi = (0 if SPLIT_N else offset) + tl.arange(0, HEIGHT)
-    ni = (offset if SPLIT_N else 0) + tl.arange(0, WIDTH)
+              OFFSET: tl.constexpr, HEIGHT: tl.constexpr, WIDTH: tl.constexpr, LATE: tl.constexpr):
+    mi = (0 if SPLIT_N else OFFSET) + tl.arange(0, HEIGHT)
+    ni = (OFFSET if SPLIT_N else 0) + tl.arange(0, WIDTH)
     m = tl.program_id(0) * BM + mi
     n = tl.program_id(1) * BN + ni
     rows = n if SPLIT_N else m
-    if SPLIT_N and (STRIPE or N % BN != 0 or OFFSET + WIDTH > BN):
+    if SPLIT_N and (N % BN != 0 or OFFSET + WIDTH > BN):
         rows = tl.where(n < N, n, 0)
-    if not SPLIT_N and (STRIPE or M % BM != 0 or OFFSET + HEIGHT > BM):
+    if not SPLIT_N and (M % BM != 0 or OFFSET + HEIGHT > BM):
         rows = tl.where(m < M, m, 0)
     acc = tl.zeros((HEIGHT, WIDTH), tl.float32)
     if FUSED:
@@ -92,15 +86,7 @@ def _consumer(private, c, ring, stride, rounds, depth, M: tl.constexpr, N: tl.co
         for p in range(depth):
             acc = _panel(private, ring, rounds + p, stride, rows, acc, BK, SLOTS, SPLIT_N, LATE, False, False)
     out = c + m[:, None] * N + n[None, :]
-    if STRIPE:
-        valid_m = (mi < BM) & (m < M)
-        valid_n = (ni < BN) & (n < N)
-        if SPLIT_N:
-            valid_n = valid_n & (ni < offset + STRIPE)
-        else:
-            valid_m = valid_m & (mi < offset + STRIPE)
-        tl.store(out, acc, valid_m[:, None] & valid_n[None, :])
-    elif M % BM == 0 and N % BN == 0 and HEIGHT <= BM and WIDTH <= BN and OFFSET == 0:
+    if M % BM == 0 and N % BN == 0 and HEIGHT <= BM and WIDTH <= BN and OFFSET == 0:
         tl.store(out, acc)
     else:
         tl.store(out, acc, ((mi < BM) & (m < M))[:, None] & ((ni < BN) & (n < N))[None, :])
@@ -110,7 +96,7 @@ def _consumer(private, c, ring, stride, rounds, depth, M: tl.constexpr, N: tl.co
 def _ws_gemm(a, b, c, stride, rounds, depth, M: tl.constexpr, N: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
              BK: tl.constexpr, SLOTS: tl.constexpr, SPLIT_N: tl.constexpr, FUSED: tl.constexpr,
              MAIN: tl.constexpr, TAIL: tl.constexpr, SHARED: tl.constexpr, TAIL_WAVES: tl.constexpr,
-             LOAD_WAVES: tl.constexpr, TAIL_REGS: tl.constexpr, STRIPE: tl.constexpr):
+             LOAD_WAVES: tl.constexpr, TAIL_REGS: tl.constexpr, DEFAULT_WAVES: tl.constexpr):
     ring = tle.gpu.alloc([SLOTS, SHARED, BK], tl.float8e4nv, nv_mma_shared_layout=False)
     if SPLIT_N:
         private, src = b, a
@@ -125,17 +111,17 @@ def _ws_gemm(a, b, c, stride, rounds, depth, M: tl.constexpr, N: tl.constexpr, B
         TW: tl.constexpr = TAIL if SPLIT_N else SHARED
         tle.gpu.warp_specialize([
             (_consumer, (private, c, ring, stride, rounds, depth, M, N, BM, BN, BK, SLOTS, SPLIT_N, FUSED,
-                         0, H, W, False, STRIPE)),
+                         0, H, W, False)),
             (_consumer, (private, c, ring, stride, rounds, depth, M, N, BM, BN, BK, SLOTS, SPLIT_N, FUSED,
-                         MAIN, TH, TW, True, 0)),
+                         MAIN, TH, TW, True)),
             (_producer, (src, ring, stride, rounds, depth, SIZE, STEP, SHARED, BK, SLOTS, SPLIT_N, FUSED)),
-        ], [TAIL_WAVES, LOAD_WAVES], [TAIL_REGS, 64])
+        ], [TAIL_WAVES, LOAD_WAVES], [TAIL_REGS, 64], default_num_warps=DEFAULT_WAVES)
     else:
         tle.gpu.warp_specialize([
             (_consumer, (private, c, ring, stride, rounds, depth, M, N, BM, BN, BK, SLOTS, SPLIT_N, FUSED,
-                         0, H, W, False, STRIPE)),
+                         0, H, W, False)),
             (_producer, (src, ring, stride, rounds, depth, SIZE, STEP, SHARED, BK, SLOTS, SPLIT_N, FUSED)),
-        ], [LOAD_WAVES], [64])
+        ], [LOAD_WAVES], [64], default_num_warps=DEFAULT_WAVES)
 
 
 # A 128-byte FP8 row has eight 16-byte vectors. Swizzle the K vector
@@ -389,7 +375,8 @@ def ws_gemm(a, b, c, *, M, N, K, BM, BN, BK, lds_slots, default_warps, worker_wa
         raise ValueError("worker_warps must be a producer count or a (consumer, producer) pair")
     if any(type(x) is not int or x < 1 for x in (M, N, K, BM, BN, BK, lds_slots)):
         raise ValueError("matrix, tile and LDS slot dimensions must be positive integers")
-    replicas = replica_count(default_warps)
+    if type(default_warps) is not int or default_warps not in (1, 2, 4, 6, 8):
+        raise ValueError("default_warps must be 1, 2, 4, 6 or 8")
     if any(type(w) is not int or w not in (1, 2, 4, 8) for w in worker_warps):
         raise ValueError("worker wave counts must be a power of two")
     loaders = worker_warps[-1]
@@ -420,14 +407,6 @@ def ws_gemm(a, b, c, *, M, N, K, BM, BN, BK, lds_slots, default_warps, worker_wa
     shared = bm_pad if split_n else bn_pad
     main = bn_pad if split_n else bm_pad
     extra = 0
-    stripe = 0
-    if replicas > 1:
-        if tail:
-            raise ValueError("replicated default groups require a single producer worker")
-        stripe = triton.cdiv(private, replicas)
-        main = triton.next_power_of_2(stripe)
-        if main < 16:
-            raise ValueError("each layout replica needs at least one MMAC stripe")
     if tail:
         if private < 32:
             raise ValueError("two consumer groups require at least two stripes")
@@ -436,7 +415,7 @@ def ws_gemm(a, b, c, *, M, N, K, BM, BN, BK, lds_slots, default_warps, worker_wa
         target = private * default_warps / consumers
         main = min((1 << i for i in range(4, (private - 1).bit_length())), key=lambda x: abs(x - target))
         extra = triton.next_power_of_2(private - main)
-    if (main // 16) * (shared // 16) < default_warps // replicas or (extra // 16) * (shared // 16) < tail:
+    if (main // 16) * (shared // 16) < default_warps or (extra // 16) * (shared // 16) < tail:
         raise ValueError("too few MMAC tiles for the requested consumer waves")
     if lds_slots * shared * BK > lds_limit:
         raise ValueError("shared ring exceeds 64 KiB LDS")
@@ -493,4 +472,4 @@ def ws_gemm(a, b, c, *, M, N, K, BM, BN, BK, lds_slots, default_warps, worker_wa
                 a, b, c, scale_a, scale_b, stride, steps - 1, N, static_panels,
                 num_warps=default_warps, num_stages=1, kpack=2, mmac_layout_force=3)
         return _ws_gemm[grid](a, b, c, stride, steps - depth, depth, M, N, BM, BN, BK, lds_slots, split_n,
-                              fused, main, extra, shared, tail, loaders, tail_regs, stripe, num_warps=default_warps, num_stages=1)
+                              fused, main, extra, shared, tail, loaders, tail_regs, default_warps, num_stages=1)

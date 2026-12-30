@@ -10,9 +10,7 @@ import triton.experimental.tle.language as tle
 from triton._flagtree_backend import FLAGTREE_BACKEND
 
 if FLAGTREE_BACKEND == "hcu":
-    from triton.backends.hcu.warp_specialize import replica_id
     from _ws_gemm_kernels import _WIDE_LAYOUT, _panel, _stage, ws_gemm
-    from triton.language.extra.hip import libdevice
 
 pytestmark = pytest.mark.skipif(
     FLAGTREE_BACKEND != "hcu" or not torch.cuda.is_available()
@@ -46,9 +44,12 @@ def _run(consumers, steps, bn=64, bk=64, fused=False, grid=(1, 1), tail_regs=224
                     fused=fused, tail_regs=tail_regs)
     assert kernel.metadata.shared == 2 * bk * bn
     ttgir = kernel.asm["ttgir"]
-    assert f"warpGroupStartIds = array<i32: {default}>" in ttgir
-    assert f"warpsPerCTA = [{default & -default}, 1]" in ttgir
-    assert "partition1(" not in ttgir
+    if consumers == 6:
+        _check_six_partitions(kernel, "m", 128, 64, bn)
+    else:
+        assert f"warpGroupStartIds = array<i32: {default}>" in ttgir
+        assert f"warpsPerCTA = [{default}, 1]" in ttgir
+        assert "partition1(" not in ttgir
     return kernel
 
 
@@ -71,7 +72,7 @@ def test_fused_handoff(steps):
 def test_wide(consumers):
     kernel = _run(consumers, 5, bn=256, bk=128)
     assert "ttg.memdesc_trans" in kernel.asm["ttgir"]
-    assert kernel.asm["ttgir"].count("ttg.hcu.early-release") == 1
+    assert kernel.asm["ttgir"].count("ttg.hcu.early-release") == (2 if consumers == 6 else 1)
     assert re.search(r"\.private_segment_fixed_size:\s+0\b", kernel.asm["amdgcn"])
 
 
@@ -160,55 +161,72 @@ def test_invalid_config(slots, default, workers, error):
         _check(128, 128, 128, 128, 128, 128, slots, default, workers)
 
 
-@triton.jit
-def _record_consumer(out):
-    # Each two-wave replica writes 128 distinct lane IDs.
-    idx = replica_id() * 128 + tl.arange(0, 128)
-    tl.store(out + idx, libdevice.thread_idx(0))
-    tl.debug_barrier()
-
-
-@triton.jit
-def _record_worker(out):
-    tl.store(out + 384 + tl.arange(0, 256), libdevice.thread_idx(0))
-    tl.debug_barrier()
-
-
-@triton.jit
-def _record_launch(out):
-    tle.gpu.warp_specialize([(_record_consumer, (out,)), (_record_worker, (out,))], [4], [64])
-
-
-def test_exact_wave_dispatch():
-    out = torch.full((640,), -1, dtype=torch.int32, device="cuda")
-    kernel = _record_launch[(1,)](out, num_warps=6, num_stages=1)
-    assert kernel.metadata.num_warps == 10
-    assert "warpGroupStartIds = array<i32: 6>" in kernel.asm["ttgir"]
-    assert "ttg.hcu.replicas = 3" in kernel.asm["ttgir"]
-    assert "partition1(" not in kernel.asm["ttgir"]
-    # Check every hardware thread ID independently of the lane layout.
-    for start, end in [(0, 128), (128, 256), (256, 384), (384, 640)]:
-        assert torch.equal(out[start:end].sort().values, torch.arange(start, end, device="cuda", dtype=torch.int32))
-
-
-@pytest.mark.parametrize("bm,bn,axis,grid", [
-    (192, 256, "m", [2, 1]),
-    (128, 192, "n", [1, 2]),
-    (128, 128, "m", [2, 1]),
-])
-def test_exact_six_gemm(bm, bn, axis, grid):
-    kernel = _check(2 * bm - 7, 2 * bn - 3, 311, bm, bn, 64, 3, 6, 4, axis=axis)
+def _check_six_partitions(kernel, axis, main, tail, shared):
+    # One logical consumer in TTIR, two physical consumer layouts in TTGIR.
+    ttir = kernel.asm["ttir"]
     ir = kernel.asm["ttgir"]
-    assert '"ttg.hcu.default-waves" = 6' in ir
-    assert "warpGroupStartIds = array<i32: 6>" in ir
-    assert "partition1(" not in ir
-    assert f"warpsPerCTA = {grid}" in ir.split("#mma = ")[1].splitlines()[0]
+    assert "partition1(" not in ttir and "partition0(" in ttir
+    assert '"ttg.hcu.logical-default-waves" = 6' in ttir
+    assert "warpGroupStartIds = array<i32: 4, 6>" in ir
+    assert "partition2(" not in ir and "replica" not in ir
+    assert kernel.metadata.num_warps == 10
+    first, workers = ir.split("partition0(", 1)
+    second, producer = workers.split("partition1(", 1)
+    assert "num_warps(2)" in second and "num_warps(4)" in producer
+    assert "tt.dot " not in producer
+    assert f"end = {main + tail} : i32, start = {main} : i32" in second
+    for part, width, waves in [(first, main, 4), (second, tail, 2)]:
+        shape = f"{width}x{shared}" if axis == "m" else f"{shared}x{width}"
+        grid = [waves, 1] if axis == "m" else [1, waves]
+        dots = [line for line in part.splitlines() if "tt.dot " in line]
+        assert dots
+        for line in dots:
+            layout = re.search(rf"-> tensor<{shape}xf32, (#\w+)>", line)
+            assert layout and any(defn.startswith(layout[1] + " = #ttg.amd_mfma") and
+                                  f"warpsPerCTA = {grid}" in defn for defn in ir.splitlines())
+        assert "tt.store " in part or "hcug.buffer_store " in part
+        assert part.count("ttg.local_barrier") == producer.count("ttg.local_barrier")
 
 
-def test_reject_implicit_replication(capfd):
+@pytest.mark.parametrize("bm,bn,axis,main,tail", [
+    (192, 256, "m", 128, 64),
+    (128, 192, "n", 128, 64),
+    (128, 128, "m", 64, 64),
+    (192, 192, "m", 128, 64),
+    (192, 192, "n", 128, 64),
+])
+def test_exact_six_gemm(bm, bn, axis, main, tail):
+    kernel = _check(2 * bm - 7, 2 * bn - 3, 311, bm, bn, 64, 3, 6, 4, axis=axis)
+    _check_six_partitions(kernel, axis, main, tail, triton.next_power_of_2(bn if axis == "m" else bm))
+
+
+def test_six_double_buffer():
+    kernel = _check(384, 512, 1280, 192, 256, 128, 2, 6, 4)
+    _check_six_partitions(kernel, "m", 128, 64, 256)
+    assert kernel.metadata.shared == 65536
+    assert kernel.n_spills == 0
+
+
+def test_six_unmasked_output():
+    kernel = _check(128, 128, 256, 128, 128, 64, 2, 6, 4, axis="m")
+    _check_six_partitions(kernel, "m", 64, 64, 128)
+
+
+@triton.jit
+def _unsplittable(n):
+    tle.gpu.warp_specialize([(_barriers, (n, False)), (_barriers, (n, False))],
+                            [4], [64], default_num_warps=6)
+
+
+def test_reject_unsplittable_consumer(capfd):
     with pytest.raises(RuntimeError, match="PassManager"):
+        _unsplittable.warmup(5, grid=(1,), num_stages=1)
+    assert "six-wave consumer requires a dot" in capfd.readouterr().err
+
+
+def test_reject_non_power_of_two_layout():
+    with pytest.raises(AssertionError, match="num_warps must be a power of 2"):
         _bad_ws.warmup(5, 4, False, False, grid=(1,), num_warps=6, num_stages=1)
-    assert "replica_id" in capfd.readouterr().err
 
 
 def _check_lds_overlap(asm, panels):
@@ -276,6 +294,25 @@ def _fp8_reader(a, c, ring, BM: tl.constexpr, BN: tl.constexpr):
 def _fp8_wait_probe(a, b, c, BM: tl.constexpr, BN: tl.constexpr):
     ring = tle.gpu.alloc([2, BN, 128], tl.float8e4nv, layout=_WIDE_LAYOUT, nv_mma_shared_layout=False)
     tle.gpu.warp_specialize([(_fp8_reader, (a, c, ring, BM, BN)), (_fp8_writer, (b, ring, BN))], [4], [64])
+
+
+@triton.jit
+def _reader_with_effect(a, c, ring):
+    _fp8_reader(a, c, ring, 128, 128)
+    tl.atomic_add(c, 1.0)
+
+
+@triton.jit
+def _unsafe_split(a, b, c):
+    ring = tle.gpu.alloc([2, 128, 128], tl.float8e4nv, layout=_WIDE_LAYOUT, nv_mma_shared_layout=False)
+    tle.gpu.warp_specialize([(_reader_with_effect, (a, c, ring)), (_fp8_writer, (b, ring, 128))],
+                            [4], [64], default_num_warps=6)
+
+
+def test_reject_duplicate_consumer_effect(capfd):
+    with pytest.raises(RuntimeError, match="PassManager"):
+        _unsafe_split.warmup(torch.float8_e4m3fn, torch.float8_e4m3fn, torch.float32, grid=(1,), num_stages=1)
+    assert "without other side effects" in capfd.readouterr().err
 
 
 @pytest.mark.parametrize("waves,bn,window", [(2, 128, 4), (4, 128, 4), (4, 256, 8), (8, 256, 0)])

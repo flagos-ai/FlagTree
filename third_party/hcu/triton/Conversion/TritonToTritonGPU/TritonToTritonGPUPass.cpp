@@ -1,3 +1,4 @@
+#include "PlanWarpSpecializePartitions.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
@@ -1242,41 +1243,24 @@ public:
     MLIRContext *context = &getContext();
     ModuleOp mod = getOperation();
     Builder b(&getContext());
-    // A physical partition may contain several identical power-of-two
-    // layouts. Six physical waves use three copies of a two-wave layout.
-    // Only the physical width contributes to dispatch and launch bounds.
-    const unsigned physical = numWarps;
-    const unsigned layout = physical & -physical;
-    const bool replicated = layout != physical;
-    SmallVector<triton::ExternElementwiseOp> replicaIds;
-    mod.walk([&](triton::ExternElementwiseOp op) {
-      if (op.getSymbol() == "__hcu_ws_replica_id")
-        replicaIds.push_back(op);
-    });
-    if (replicated || !replicaIds.empty()) {
-      if (this->target.getValue() != "hip:gfx938" || replicaIds.empty()) {
-        mod.emitError("non-power-of-two num_warps requires gfx938 explicit WS "
-                      "and a default partition using replica_id()");
-        return signalPassFailure();
-      }
-      for (auto op : replicaIds) {
-        auto ws = op->getParentOfType<WarpSpecializeOp>();
-        if (!ws || !ws.getDefaultRegion().isAncestor(op->getParentRegion()) ||
-            op->getNumOperands() || !op.getType().isInteger(32)) {
-          op.emitError("replica_id() requires the gfx938 WS default partition");
+    unsigned layout = numWarps;
+    bool splitConsumer = false;
+    SmallVector<WarpSpecializeOp> specializations;
+    mod.walk([&](WarpSpecializeOp op) { specializations.push_back(op); });
+    if (specializations.size() == 1 && this->target.getValue() == "hip:gfx938") {
+      auto ws = specializations.front();
+      if (auto logical = ws->getAttrOfType<IntegerAttr>(
+              "ttg.hcu.logical-default-waves")) {
+        int64_t width = logical.getInt();
+        splitConsumer = width == 6;
+        if (width < 1 || width > 8 ||
+            (!splitConsumer && !llvm::isPowerOf2_64(width))) {
+          ws.emitOpError("invalid logical default wave count");
           return signalPassFailure();
         }
-        OpBuilder builder(op);
-        auto loc = op.getLoc();
-        auto i32 = builder.getI32Type();
-        Value tid = mlir::gpu::ThreadIdOp::create(builder, loc,
-                                                   mlir::gpu::Dimension::x);
-        tid = arith::IndexCastOp::create(builder, loc, i32, tid);
-        Value width = arith::ConstantIntOp::create(
-            builder, loc, layout * threadsPerWarp, 32);
-        Value id = arith::DivUIOp::create(builder, loc, tid, width);
-        op.getResult().replaceAllUsesWith(id);
-        op.erase();
+        // Only the first physical partition supplies the module layout.
+        // The planner adds the remaining two waves as an isolated worker.
+        layout = splitConsumer ? 4 : width;
       }
     }
     mod->setAttr(AttrNumWarpsName, b.getI32IntegerAttr(layout));
@@ -1316,8 +1300,6 @@ public:
       return applyPartialConversion(roots, target, std::move(patterns));
     };
 
-    SmallVector<WarpSpecializeOp> specializations;
-    mod.walk([&](WarpSpecializeOp op) { specializations.push_back(op); });
     if (!specializations.empty() && this->target.getValue() == "hip:gfx938") {
       auto ws = specializations.front();
       auto func = ws->getParentOfType<triton::FuncOp>();
@@ -1352,9 +1334,10 @@ public:
         ws.emitOpError("gfx938 requires scalar or shared-memory captures");
         return signalPassFailure();
       }
-      int64_t total = physical;
-      ws->setAttr("ttg.hcu.default-waves", b.getI32IntegerAttr(physical));
-      ws->setAttr("ttg.hcu.replicas", b.getI32IntegerAttr(physical / layout));
+      if (splitConsumer && failed(splitSixWaveConsumer(ws)))
+        return signalPassFailure();
+      int64_t total = layout;
+      ws->setAttr("ttg.hcu.default-waves", b.getI32IntegerAttr(layout));
       SmallVector<int32_t> starts;
       for (auto [region, count] :
            llvm::zip(ws.getPartitionRegions(), ws.getPartitionNumWarps())) {

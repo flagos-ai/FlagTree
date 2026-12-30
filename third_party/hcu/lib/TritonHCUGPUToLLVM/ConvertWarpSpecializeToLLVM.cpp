@@ -350,9 +350,8 @@ static LogicalResult lowerStaticWaveGroups(LLVM::LLVMFuncOp func) {
     return ws.emitOpError("missing validated gfx938 wave groups");
 
   auto physical = ws->getAttrOfType<IntegerAttr>("ttg.hcu.default-waves");
-  auto replicas = ws->getAttrOfType<IntegerAttr>("ttg.hcu.replicas");
-  if (!physical || !replicas || physical.getInt() != starts->front() ||
-      physical.getInt() != replicas.getInt() * lookupNumWarps(ws))
+  if (!physical || physical.getInt() != starts->front() ||
+      physical.getInt() != lookupNumWarps(ws))
     return ws.emitOpError("inconsistent physical and layout wave counts");
 
   SmallVector<Region *> groups{&ws.getDefaultRegion()};

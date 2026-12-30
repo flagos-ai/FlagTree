@@ -209,10 +209,7 @@ class HIPOptions:
         gfx_major = int(self.arch[3:-2])  # Drop "gfx" prefix and minor/patch number
         warp_size = 32 if gfx_major >= 10 else 64
         object.__setattr__(self, 'warp_size', warp_size)
-        # gfx938 can dispatch an exact non-power-of-two default group.
-        # The conversion pass checks that the kernel uses replicated WS.
-        exact_ws = self.arch == "gfx938" and 0 < self.num_warps < 16
-        assert exact_ws or (self.num_warps > 0 and (self.num_warps & (self.num_warps - 1)) == 0), \
+        assert self.num_warps > 0 and (self.num_warps & (self.num_warps - 1)) == 0, \
             "num_warps must be a power of 2"
 
         if (self.arch == 'gfx950') and (self.kpack != 1):
