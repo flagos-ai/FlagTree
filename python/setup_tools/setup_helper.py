@@ -737,10 +737,13 @@ def generate_backend_intrinsic_tables():
 
 def get_package_data(backends):
     hook_call = get_hook_instance("get_package_data")
-    if not hook_call:
-        return {}
-    write_flagtree_backend_file()
-    return hook_call(backends)
+    data = {}
+    if hook_call:
+        write_flagtree_backend_file()
+        data = hook_call(backends)
+    data["triton.experimental.tle.raw.include"] = ["*.hpp"]
+    data["triton.experimental.tle.raw.include.tle_raw"] = ["*.hpp"]
+    return data
 
 
 def get_excluded_package_data():
