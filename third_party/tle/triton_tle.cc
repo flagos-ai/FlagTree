@@ -1575,11 +1575,35 @@ void init_tle_raw_passes(py::module &&m) {
                      mlir::triton::tle::createTleDSLRegionInline);
 }
 
+namespace {
+struct OwningLLVMModuleOp : public ModuleOp {
+  OwningLLVMModuleOp(ModuleOp mod, py::object context)
+      : ModuleOp(mod), context(std::move(context)) {}
+  OwningLLVMModuleOp(OwningLLVMModuleOp &&other) noexcept
+      : ModuleOp(other), context(std::move(other.context)) {
+    static_cast<ModuleOp &>(other) = ModuleOp();
+  }
+  OwningLLVMModuleOp(const OwningLLVMModuleOp &) = delete;
+  OwningLLVMModuleOp &operator=(const OwningLLVMModuleOp &) = delete;
+  OwningLLVMModuleOp &operator=(OwningLLVMModuleOp &&) = delete;
+  ~OwningLLVMModuleOp() {
+    if (getOperation() && !getOperation()->getBlock()) {
+      getOperation()->erase();
+    }
+  }
+
+private:
+  py::object context;
+};
+} // namespace
+
 void init_llvm(py::module &&m) {
+  py::class_<OwningLLVMModuleOp, ModuleOp>(
+      m, "_owning_module", py::module_local(), py::dynamic_attr());
   m.def(
       "parse_llvm_ir",
       [](std::string_view text, llvm::LLVMContext &llvmContext,
-         mlir::MLIRContext &mlirContext) -> mlir::ModuleOp {
+         mlir::MLIRContext &mlirContext) -> OwningLLVMModuleOp {
         std::unique_ptr<llvm::MemoryBuffer> buffer =
             llvm::MemoryBuffer::getMemBuffer(text);
         llvm::SMDiagnostic error;
@@ -1607,9 +1631,13 @@ void init_llvm(py::module &&m) {
             temporary_global->eraseFromParent();
           }
         }
-        return mlir::translateLLVMIRToModule(std::move(llvmModule),
-                                             &mlirContext)
-            ->clone();
+        auto module =
+            mlir::translateLLVMIRToModule(std::move(llvmModule), &mlirContext);
+        if (!module)
+          throw std::runtime_error("Failed to import LLVM IR into MLIR.");
+        return OwningLLVMModuleOp(
+            module.release(),
+            py::cast(&mlirContext, py::return_value_policy::reference));
       });
 }
 
