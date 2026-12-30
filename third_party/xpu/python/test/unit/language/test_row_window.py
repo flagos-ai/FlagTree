@@ -36,13 +36,16 @@ def _check_row_stores(asm, store, size, cols, width):
     # between the final input DMA and the first output DMA.
     loads = list(re.finditer(r'^\s*l_gm2lm\b', asm, re.M))
     copies = list(re.finditer(r'^\s*s_lm2gm\b', asm, re.M))
-    # A masked tile can run in two passes of one row per core, or transfer
-    # two rows together. Derive the row count independently of scalar stores.
-    rows = len(copies)
-    assert rows in (1, 2)
-    # A masked row may load each valid column separately while still
-    # writing the result in a single DMA. Exclude padded columns.
-    assert len(loads) == rows or (rows == 1 and len(loads) == width)
+    # Count rows independently of the scalar stores under test. With
+    # per-element predicates, only valid columns generate DMAs in either
+    # direction. A block copy instead transfers one row at a time.
+    if len(copies) in (width, 2 * width):
+        rows = len(copies) // width
+        assert len(loads) == len(copies)
+    else:
+        rows = len(copies)
+        assert rows in (1, 2)
+        assert len(loads) == rows or (rows == 1 and len(loads) == width)
     assert loads[-1].end() < copies[0].start()
     body = asm[loads[-1].end():copies[0].start()]
     pattern = r'^\s*' + re.escape(store) + r'\s+r\d+,\s*(-?\d+)\((r\d+)\)\s*$'

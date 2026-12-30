@@ -55,18 +55,17 @@ def test_err_static_assert():
 
 
 def test_err_in_unary_op():
-    # Currently Triton can't evaluate `not` of a tuple at compile time.  That's
-    # ok, but the error message needs to point to the correct spot.
+    # A tuple has a truth value but does not support unary negation.
     @triton.jit
     def kernel():
-        not (0, 0)
+        -(0, 0)
 
     with pytest.raises(CompilationError) as e:
-        triton.compile(triton.compiler.ASTSource(fn=kernel, signature={}, constants={}))
+        triton.compile(triton.compiler.ASTSource(fn=kernel, signature={}, constexprs={}))
 
     try:
         assert e.value.__cause__ is None
-        assert "at 2:4:" in str(e.value), "error should point to the `not`"
+        assert "at 2:4:" in str(e.value), "error should point to the unary `-`"
         assert "<source unavailable>" not in str(e.value)
     except AssertionError as assertion_err:
         raise assertion_err from e.value

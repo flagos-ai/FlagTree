@@ -76,6 +76,7 @@ from .eager import canonical_grid, validate_registered_writes
 _module_cache = OrderedDict()
 _device_module_caches = {}
 _active_modules = {}
+_graph_pinned_modules = set()
 _module_cache_lock = threading.RLock()
 _quarantined_modules = {}
 
@@ -134,6 +135,30 @@ def _remove_from_cache(cache_key, module):
         if cache is not None and cache.get(cache_key) is module:
             del cache[cache_key]
             _module_footprints.pop(id(module), None)
+
+
+def _active_capture_stream(device_index):
+    """Return the active torch-lpu capture stream handle if capturing, else 0."""
+    torch_mod = sys.modules.get("torch")
+    lpu = getattr(torch_mod, "lpu", None)
+    if lpu is None:
+        return 0
+    is_capturing = getattr(lpu, "is_current_stream_capturing", None)
+    if not callable(is_capturing):
+        return 0
+    try:
+        if not is_capturing():
+            return 0
+        stream = lpu.current_stream(device_index)
+        return int(getattr(stream, "lpu_stream", 0) or 0)
+    except Exception:
+        return 0
+
+
+def unpin_graph_modules():
+    """Release LRU eviction pins placed on modules captured into LPU graphs."""
+    with _module_cache_lock:
+        _graph_pinned_modules.clear()
 
 
 def _wait_for_input_stream(device_index):
@@ -258,6 +283,7 @@ class _DualDieParallelScope:
     def __init__(self, device=None):
         self.device = _current_device() if device is None else operator.index(device)
         self._token = None
+        self._capture_stream = 0
         self._active_dies = set()
         self._stream_sync_targets = OrderedDict()
         self._pinned_args = []
@@ -269,9 +295,11 @@ class _DualDieParallelScope:
     def __enter__(self):
         if _active_parallel_scope.get() is not None:
             raise RuntimeError("Nested EVAS dual_die_parallel scopes are not supported")
-        lpu = getattr(sys.modules.get("torch"), "lpu", None)
-        if lpu is not None and callable(getattr(lpu, "synchronize", None)):
-            lpu.synchronize(self.device)
+        self._capture_stream = _active_capture_stream(self.device)
+        if not self._capture_stream:
+            lpu = getattr(sys.modules.get("torch"), "lpu", None)
+            if lpu is not None and callable(getattr(lpu, "synchronize", None)):
+                lpu.synchronize(self.device)
         self._token = _active_parallel_scope.set(self)
         return self
 
@@ -309,6 +337,13 @@ class _DualDieParallelScope:
         self._die_writes[1].clear()
 
     def synchronize(self, *, run_exit_hooks=True):
+        if self._capture_stream:
+            hooks = list(self._pending_exit_hooks)
+            self._clear_state()
+            if run_exit_hooks:
+                for hook, launch_metadata in hooks:
+                    hook(launch_metadata)
+            return
         if not self._active_dies and not self._pinned_modules:
             self._clear_state()
             return
@@ -387,17 +422,18 @@ def recover_launcher_modules():
 
 def _recover_modules(selected=None):
     for key, module in list(_quarantined_modules.values()):
-        if key in _active_modules or (selected is not None and key != selected):
+        if key in _active_modules or key in _graph_pinned_modules or (selected is not None and key != selected):
             continue
         _unload_sdk_module(key, module)
         _remove_from_cache(key, module)
 
 
 def _evict_module(device_index=0):
-    # Callers hold the lock; active and recursively used modules cannot be evicted.
+    # Callers hold the lock; active, graph-pinned, and recursively used modules
+    # cannot be evicted.
     cache = _cache_for_device(device_index)
     for key, module in cache.items():
-        if key not in _active_modules:
+        if key not in _active_modules and key not in _graph_pinned_modules:
             _unload_sdk_module(key, module)
             del cache[key]
             _module_footprints.pop(id(module), None)
@@ -499,6 +535,47 @@ def _launch_cached_module(key, name, cache_path, elf, args, device_index=0):
     """
     cache_key, module, _ = _acquire_cached_module(device_index, key, name, cache_path, elf)
     return _run_sync_module_call(cache_key, module, module.launch, args)
+
+
+def _launch_cached_module_capture(
+    key,
+    name,
+    cache_path,
+    elf,
+    dimensions,
+    metadata,
+    launch_metadata,
+    bound_arguments,
+    *,
+    device_index=0,
+    die=None,
+    capture_stream=0,
+):
+    """Submit a cached SDK module asynchronously onto an active LPU capture stream."""
+    config = hardware.EPOCH100
+    if die is not None:
+        cluster_num = config.clusters_per_die
+        affinitymap = config.die_affinity_mask(die)
+    else:
+        cluster_num = config.total_clusters
+        affinitymap = 0  # evAffinityMapDefault
+    cache_key, module, _ = _acquire_cached_module(device_index, key, name, cache_path, elf)
+    with _module_cache_lock:
+        _graph_pinned_modules.add(cache_key)
+    native_args = (
+        *dimensions,
+        metadata,
+        launch_metadata,
+        None,
+        None,
+        device_index,
+        cluster_num,
+        affinitymap,
+        capture_stream,
+        0,
+        *bound_arguments,
+    )
+    return _run_sync_module_call(cache_key, module, module.launch_affinity, native_args)
 
 
 def _launch_cached_module_affinity(
@@ -888,6 +965,27 @@ class _Launcher:
                 self._extension_cache.setdefault(ext_key, cached)
                 cached = self._extension_cache[ext_key]
         key, name, path = cached
+        capture_stream = (parallel_scope._capture_stream
+                          if parallel_scope is not None else _active_capture_stream(device))
+        if capture_stream:
+            if cpu_groups:
+                raise ValueError("EVAS LPU graph capture does not support CPU-staged tensors")
+            result = _launch_cached_module_capture(
+                key,
+                name,
+                path,
+                image,
+                dimensions,
+                metadata,
+                launch_metadata,
+                arguments,
+                device_index=device,
+                die=die,
+                capture_stream=capture_stream,
+            )
+            if parallel_scope is not None and launch_exit_hook is not None:
+                parallel_scope._pending_exit_hooks.append((launch_exit_hook, launch_metadata))
+            return result
         if not skip_input_wait and parallel_scope is None and any(
                 roles[pos] != "none" and getattr(getattr(arguments[pos], "device", None), "type", None) == "lpu"
                 for pos in self._launch_ptr_positions):
@@ -1436,15 +1534,15 @@ static PyObject* launch_common(PyObject* args, LaunchState &state, bool with_aff
     const bool valid_single_die = (cluster_num == {config.clusters_per_die}) && is_single_die_mask;
     const bool valid_full_device =
         (cluster_num == {config.total_clusters}) &&
-        (kernel_affinitymap == evAffinityMapDefault || kernel_affinitymap == valid_die_mask) &&
-        stream_arg == 0ULL && do_sync != 0;
+        (kernel_affinitymap == evAffinityMapDefault || kernel_affinitymap == valid_die_mask);
     if (!valid_single_die && !valid_full_device) {{
       PyErr_SetString(PyExc_ValueError, "EVAS launch_affinity received an invalid cluster_num/affinitymap combination");
       return NULL;
     }}
     if (!do_sync) {{
-      if (!valid_single_die || stream_arg == 0ULL) {{
-        PyErr_SetString(PyExc_ValueError, "EVAS asynchronous launch_affinity requires a single-die affinity stream");
+      if (stream_arg == 0ULL) {{
+        PyErr_SetString(PyExc_ValueError,
+                        "EVAS asynchronous launch_affinity requires a non-zero stream (single-die affinity stream or capture stream)");
         return NULL;
       }}
       if (launch_exit_hook != Py_None) {{

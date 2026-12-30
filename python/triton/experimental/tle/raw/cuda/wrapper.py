@@ -25,8 +25,6 @@ bit patterns, and booleans as uint8_t. LLVM call lowering must implement
 the matching bit casts and boolean conversions.
 """
 
-import re
-
 
 def _abi_(type_name):
     if type_name == "i1":
@@ -50,9 +48,7 @@ def _abi_(type_name):
 
 def generate_raw_wrappers(function_name, wrappers):
     function_name = function_name.removeprefix("::")
-    if not re.fullmatch(r"(?:[A-Za-z_]\w*::)*[A-Za-z_]\w*", function_name):
-        raise ValueError("raw wrappers require a C++ function name, not a mangled symbol")
-    parts = ["\n#include <stdint.h>\n#include <tuple>\n#include <type_traits>\n"]
+    parts = ["\n#include <stdint.h>\n#include <tle_raw/call.hpp>\n"]
 
     for wrapper in wrappers:
         symbol = wrapper["symbol"]
@@ -60,12 +56,9 @@ def generate_raw_wrappers(function_name, wrappers):
         namespace = f"{symbol}_types"
         # Derive non-fragment parameter types from the user's function, including pointer address spaces.
         declarations = [
-            f"\nnamespace {namespace} {{", "template<class> struct signature;",
-            "template<class R, class... A> struct signature<R(*)(A...)> {",
-            "  using arguments = std::tuple<A...>; using result = R; };",
-            "template<class R, class... A> struct signature<R(*)(A...) noexcept>", "  : signature<R(*)(A...)> {};",
-            f"using fn = signature<decltype(&::{function_name})>;",
-            "template<int I> using arg = typename std::tuple_element<I, typename fn::arguments>::type;",
+            f"\nnamespace {namespace} {{",
+            f"using fields = ::tle_raw::internal::call_impl::ExpandedArguments<decltype(&::{function_name})>;",
+            "template<int I> using arg = typename std::tuple_element<I, fields>::type;",
             "template<class To, class From>", "__device__ __forceinline__ To bit_cast(From value) {",
             '  static_assert(sizeof(To) == sizeof(From), "raw wrapper bit widths must match");',
             '  static_assert(std::is_trivially_copyable<To>::value && std::is_trivially_copyable<From>::value,',
@@ -136,6 +129,8 @@ def generate_raw_wrappers(function_name, wrappers):
                 else:
                     call_args.append(name)
                 native_index += 1
+        declarations.append(
+            f'static_assert(std::tuple_size<fields>::value == {native_index}, "raw field count mismatch");')
         declarations.append("}\n")
 
         parts.extend(declarations)
@@ -145,9 +140,9 @@ def generate_raw_wrappers(function_name, wrappers):
             parts.extend([f"struct {return_type} {{", *fields, "};"])
         parts.append(f'extern "C" __device__ {return_type} {symbol}({", ".join(parameters)}) {{')
         parts.extend(setup)
-        # Force the original device function into this wrapper while Clang sees
-        # the literal fragment lengths, rather than deferring this to Triton.
-        parts.append(f"  [[clang::always_inline]] ::{function_name}({', '.join(call_args)});")
+        # Keep fragment lengths visible to Clang when inlining the selected entry.
+        parts.append(f"  constexpr auto entry = ::tle_raw::internal::call_impl::Entry<&::{function_name}>::fn;")
+        parts.append(f"  [[clang::always_inline]] entry({', '.join(call_args)});")
         if fields:
             parts.append(f"  return {{{', '.join(returned)}}};")
         parts.append("}\n")
