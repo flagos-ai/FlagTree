@@ -133,6 +133,9 @@ void init_triton_hcu_passes_ttgpuir(py::module &&m) {
   ADD_PASS_OPTION_WRAPPER_1("add_update_async_wait_count",
                             mlir::createTritonHCUGPUUpdateAsyncWaitCount,
                             std::string);
+  ADD_PASS_OPTION_WRAPPER_3("add_optimize_fp8_staging",
+                            mlir::createTritonHCUGPUOptimizeFP8Staging,
+                            const std::string &, const std::string &, int32_t);
   m.def("add_in_thread_transpose", [](mlir::PassManager &pm) {
     pm.addNestedPass<mlir::triton::FuncOp>(
         mlir::createTritonHCUGPUInThreadTranspose());

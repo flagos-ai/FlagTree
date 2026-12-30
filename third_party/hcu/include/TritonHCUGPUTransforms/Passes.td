@@ -279,6 +279,28 @@ def TritonHCUGPUUpdateAsyncWaitCount: Pass<"tritonhcugpu-update-async-wait-count
   ];
 }
 
+def TritonHCUGPUOptimizeFP8Staging : Pass<"tritonhcugpu-optimize-fp8-staging", "mlir::ModuleOp"> {
+  let summary = "Optimize gfx938 FP8 buffer addresses and LDS staging";
+  let description = [{
+    Run after async wait counts are finalized. Mark copies with proven linear
+    row offsets and, for eligible two-stage loops, reuse a single LDS slot
+    after all waves have read the previous tile.
+  }];
+
+  let dependentDialects = ["mlir::arith::ArithDialect", "mlir::gpu::GPUDialect",
+                           "mlir::triton::gpu::TritonGPUDialect",
+                           "mlir::triton::hcugpu::TritonHCUGPUDialect"];
+
+  let options = [
+    Option<"archGenerationName", "arch-generation-name", "std::string",
+           "std::string{}", "GFX generation name of target device.">,
+    Option<"bufferMode", "buffer-mode", "std::string", "std::string{}",
+           "FP8 GEMM buffer policy (default, sync, double, single or auto).">,
+    Option<"numStages", "num-stages", "int32_t", "2",
+           "Number of stages used by the software pipeline.">
+  ];
+}
+
 def TritonHCUFoldTrueCmpI: Pass<"tritonhcugpu-fold-true-cmpi", "mlir::ModuleOp"> {
   let summary = "Fold true arith.cmpi to %true";
 

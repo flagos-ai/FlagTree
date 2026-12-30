@@ -661,11 +661,6 @@ class HIPBackend(BaseBackend):
         global_prefetch = getattr(knobs.hcu, "global_prefetch", 0)
         local_prefetch = getattr(knobs.hcu, "local_prefetch", 0)
         use_async_copy = knobs.hcu.use_async_copy if mode == "default" else mode != "sync"
-        if fp8_affine:
-            mod.set_attr("hcug.fp8_affine", ir.builder(mod.context).get_unit_attr())
-        if mode in ("single", "auto") and options.num_stages == 2:
-            policy = 1 if mode == "single" else 2
-            mod.set_attr("hcug.gemm_slots", ir.builder(mod.context).get_int32_attr(policy))
 
         # The `local-prefetch` scheduling variant requires turning on buffer ops.
         if options.schedule_hint == "local-prefetch":
@@ -729,8 +724,9 @@ class HIPBackend(BaseBackend):
         passes.common.add_canonicalizer(pm)
         passes.common.add_cse(pm)
         passes.common.add_symbol_dce(pm)
-        if 1:  #use_async_copy:
-            hcu.passes.ttgpuir.add_update_async_wait_count(pm, options.arch)
+        hcu.passes.ttgpuir.add_update_async_wait_count(pm, options.arch)
+        if fp8_layouts:
+            hcu.passes.ttgpuir.add_optimize_fp8_staging(pm, options.arch, mode, options.num_stages)
         pm.run(mod, 'make_ttgir')
         diagnostics = mod.get_operation().get_str_attr("hcug.async_load_diagnostics")
         if diagnostics:

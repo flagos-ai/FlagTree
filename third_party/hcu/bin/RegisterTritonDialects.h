@@ -149,6 +149,7 @@ inline void registerTritonDialects(mlir::DialectRegistry &registry) {
   mlir::registerTritonHCUGPUInThreadTranspose();
   mlir::registerTritonHCUGPUCoalesceAsyncCopy();
   mlir::registerTritonHCUGPUUpdateAsyncWaitCount();
+  mlir::registerTritonHCUGPUOptimizeFP8Staging();
   mlir::triton::registerTritonHCUGPUInsertInstructionSchedHints();
   mlir::triton::registerTritonHCUGPULowerInstructionSchedHints();
   mlir::registerTritonHCUFoldTrueCmpI();
