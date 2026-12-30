@@ -1,6 +1,8 @@
 # Sourced by the D2D launchers. Only MUSA treats FLAGCX_PATH as a module alias.
 flagcx_lib_dir="${FLAGCX_PATH:+$FLAGCX_PATH/lib}"
 if [ "${FLAGTREE_BACKEND:-}" = "mthreads" ]; then
+    # MUSA requires runtime handles for a constexpr DistributedRtContext.
+    export FLAGTREE_LITE_DIST="${FLAGTREE_LITE_DIST:-1}"
     flagcx_lib_dir="${FLAGCX_MODULE_PATH:-${FLAGCX_PATH:-}}"
     if [ -n "${FLAGCX_LIB_PATH:-}" ]; then
         flagcx_lib_dir="$FLAGCX_LIB_PATH"

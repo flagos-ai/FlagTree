@@ -14,7 +14,7 @@ N = 8
 
 
 @triton.jit()
-def _barrier_d2d_kernel(out_ptr, device_dptr: tl.constexpr, mesh: tl.constexpr):
+def _barrier_d2d_kernel(out_ptr, device_dptr, mesh: tl.constexpr):
     pid = tl.program_id(0)
     local_rank = tle.shard_id(mesh, 'device', device_dptr=device_dptr)
     n_rank = mesh.shape[0]
@@ -104,7 +104,7 @@ class TestD2DBarrier:
         with torch.get_device_module(DEVICE).use_mem_pool(mem_pool):
             x = (torch.arange(N, dtype=torch.float32, device=DEVICE) + rank * 1000).clone()
 
-        device_dptr = tle.create_dist_tensor(x)
+        device_dptr = tle.create_dist_tensor(x).device_handles()
         output = torch.zeros(N, dtype=torch.float32, device=DEVICE)
 
         _ir_verify(output, device_dptr, grid)

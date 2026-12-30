@@ -1491,9 +1491,14 @@ class MUSABackend(BaseBackend):
             print(ir_text)
 
         capability = _capability_from_arch(arch)
-        # FlagCX-linked kernels: bundled llc crashes in MachineDominatorTree / ISel
-        # at -O1/-O2; -O0 is a known-good workaround until the bitcode/llc gap closes.
-        llc_opt_level = "-O0" if metadata.get("uses_flagcx") else _llc_opt_level(opt)
+        llc_opt_level = _llc_opt_level(opt)
+        if metadata.get("uses_flagcx"):
+            # Keep the -O0 workaround for FlagCX kernels that crash optimized
+            # instruction selection. System acquire loads in the barrier need
+            # -O1 so llc can resolve the address space before selecting i64 atomics.
+            system_acquire = re.search(r'\bload atomic (?:volatile )?i64, .*syncscope\("musa_system"\) acquire',
+                                       ir_text)
+            llc_opt_level = "-O1" if system_acquire else "-O0"
         llc_opts = [
             "-march=mtgpu",
             f"-mcpu=mp_{capability}",
