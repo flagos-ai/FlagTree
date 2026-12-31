@@ -4348,7 +4348,8 @@ struct XPUTLELocalAllocOpConversion
     }
 
     auto lmPtrTy = LLVM::LLVMPointerType::get(ctx, 0);
-    auto lmBuf = allocate(lmPtrTy, llvmElemTy, i32_val(allocNumElems));
+    auto lmBuf = allocate(lmPtrTy, llvmElemTy, i32_val(allocNumElems),
+                          /*alignment=*/64);
 
     // For TLE, we store the base pointer as the lowered result.
     // The memdesc type will be converted to a struct containing the base ptr.
@@ -4653,7 +4654,7 @@ planTileSegmentsFromLayout(ConversionPatternRewriter &rewriter, Location loc,
                            triton::xpu::ClusterLayoutAttr layout,
                            ArrayRef<int64_t> bufShape, Value tileOriginElem64,
                            ArrayRef<Value> descStrides, ValueRange offsets,
-                           ValueRange realShapes, Value coreId) {
+                           ValueRange realShapes, Value coreId, bool isRead) {
   unsigned rank = bufShape.size();
   bool hasRealShape = (!realShapes.empty() && realShapes.size() == rank);
   auto sizePerCore = layout.getSizePerCore();
@@ -4708,10 +4709,23 @@ planTileSegmentsFromLayout(ConversionPatternRewriter &rewriter, Location loc,
       delinearizeRT(rewriter, loc, groupId, groupsPerCluster, order);
   SmallVector<Value> coordRT(rank);
   Value threadBase64 = i64_val(0);
+  Value ownsTile;
   for (unsigned d = 0; d < rank; ++d) {
     coordRT[d] =
         add(mul(groupCoord[d], i32_val(sizePerCore[d] * coresPerGroup[d])),
             mul(coreCoordInGroup[d], i32_val(sizePerCore[d])));
+    if (sizePerCore[d] * coresPerGroup[d] * groupsPerCluster[d] >
+        static_cast<unsigned>(bufShape[d])) {
+      // A register layout repeats logical coordinates on replica cores.
+      // Replicas load the same values; only the canonical owner may store.
+      Value extent = i32_val(bufShape[d]);
+      if (isRead)
+        coordRT[d] = urem(coordRT[d], extent);
+      else {
+        Value owner = icmp_ult(coordRT[d], extent);
+        ownsTile = ownsTile ? and_(ownsTile, owner) : owner;
+      }
+    }
     Value stride = (d < descStrides.size()) ? descStrides[d] : i64_val(1);
     threadBase64 = add(threadBase64, mul(sext(i64_ty, coordRT[d]), stride));
   }
@@ -4721,9 +4735,13 @@ planTileSegmentsFromLayout(ConversionPatternRewriter &rewriter, Location loc,
       enumerateSlotCoords(layout, bufShape);
   if (coords.empty())
     return {};
-  return coalesceRuns(rewriter, loc, coords, rank, tileOriginElem64,
-                      threadBase64, coordRT, descStrides, offsets, realShapes,
-                      hasRealShape);
+  auto segments =
+      coalesceRuns(rewriter, loc, coords, rank, tileOriginElem64, threadBase64,
+                   coordRT, descStrides, offsets, realShapes, hasRealShape);
+  if (ownsTile)
+    for (auto &seg : segments)
+      seg.validCount = select(ownsTile, seg.validCount, i32_val(0));
+  return segments;
 }
 
 // ---- Legacy flat row-major cut (used when NO xpu.tile_layout is stamped).
@@ -4946,7 +4964,7 @@ struct XPUTLECopyG2LOpConversion
         tileLayout
             ? planTileSegmentsFromLayout(rewriter, loc, tileLayout, bufShape,
                                          tileOriginElem64, descStrides, offsets,
-                                         shapesG2L, coreId)
+                                         shapesG2L, coreId, /*isRead=*/true)
             : planTileSegmentsLegacy(rewriter, loc, bufShape, offsets,
                                      shapesG2L, coreCoord, coreBase,
                                      gmElemOffset, elemsPerCore, tileElems);
@@ -5114,7 +5132,7 @@ struct XPUTLECopyL2GOpConversion
         tileLayout
             ? planTileSegmentsFromLayout(rewriter, loc, tileLayout, bufShape,
                                          tileOriginElem64, descStrides, offsets,
-                                         shapesL2G, coreId)
+                                         shapesL2G, coreId, /*isRead=*/false)
             : planTileSegmentsLegacy(rewriter, loc, bufShape, offsets,
                                      shapesL2G, coreCoord, coreBase,
                                      gmElemOffset, elemsPerCore, tileElems);

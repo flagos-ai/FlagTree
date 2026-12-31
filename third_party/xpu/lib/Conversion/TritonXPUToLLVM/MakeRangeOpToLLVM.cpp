@@ -455,6 +455,26 @@ struct XPUTLETritonMakeRangeOpConversion
   inline SmallVector<SmallVector<Value>>
   emitIndices(Location loc, RewriterBase &rewriter, Attribute layout,
               RankedTensorType type) const {
+    if (auto slice = dyn_cast<triton::gpu::SliceEncodingAttr>(layout)) {
+      auto parent = dyn_cast<triton::xpu::ClusterLayoutAttr>(slice.getParent());
+      if (!parent || parent.getOrder().size() != 2 || type.getRank() != 1)
+        return {};
+      unsigned axis = 1 - slice.getDim();
+      unsigned extent = type.getShape()[0];
+      unsigned block =
+          std::min<unsigned>(parent.getSizePerCore()[axis], extent);
+      unsigned tile = block * parent.getCoresPerGroup()[axis] *
+                      parent.getGroupsPerCluster()[axis];
+      unsigned count = triton::gpu::getTotalElemsPerThread(type);
+      Value base = mlir::LLVM::XPU::getClusterLayoutAxisBase(
+          rewriter, loc, parent, axis, block);
+      SmallVector<SmallVector<Value>> indices;
+      for (unsigned n = 0; n < count; ++n) {
+        Value index = add(base, i32_val((n / block) * tile + n % block));
+        indices.push_back({urem(index, i32_val(extent))});
+      }
+      return indices;
+    }
     auto clusterLayout = mlir::cast<triton::xpu::ClusterLayoutAttr>(layout);
     auto shape = type.getShape();
     unsigned rank = shape.size();
@@ -530,6 +550,8 @@ struct XPUTLETritonMakeRangeOpConversion
     Value start = createIndexAttrConstant(rewriter, loc, elemTy, _start);
 
     auto idxs = emitIndices(loc, rewriter, layout, ty);
+    if (idxs.empty())
+      return rewriter.notifyMatchFailure(op, "unsupported index layout");
 
     unsigned elems = idxs.size();
     SmallVector<Value> retVals(elems);
