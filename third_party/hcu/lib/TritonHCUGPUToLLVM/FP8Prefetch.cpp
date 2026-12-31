@@ -1,6 +1,7 @@
 // LLVM-level FP8 prefetch transforms. The first hook protects eligible
 // loops through O3. The second recognizes the optimized operand dataflow
 // and emits schedules only when the LDS handoff is proven.
+#include "TritonHCUGPUToLLVM/FP8Consumer.h"
 #include "TritonHCUGPUToLLVM/Passes.h"
 #include "mlir/Dialect/AMDGPU/IR/AMDGPUDialect.h"
 #include "llvm/ADT/DenseMap.h"
@@ -19,7 +20,7 @@ namespace {
 // This metadata belongs only to our pre-O3 guard. Never consume an
 // unrelated loop's unroll policy, even when the same kernel contains both.
 constexpr llvm::StringLiteral prefetchGuard = "hcug.prefetch.protected";
-constexpr llvm::StringLiteral fp8Mmac = "llvm.hcu.mmac.f32.16x16x32.fp8.fp8";
+using namespace mlir::triton::HCU::fp8;
 
 // Before SROA the private operand is carried as a struct of FP8 bytes.
 // Reject unrelated loops in a kernel with multiple contractions.
@@ -117,37 +118,11 @@ static void carryDword(const PackedFragment &fragment) {
   }
   phi->eraseFromParent();
 }
-// One LDS read may feed several consecutive K steps and several output
-// accumulators. Keep its consumers in the same issue group. A new read on
-// the accumulator chain starts the next group, independent of the tile BK.
-struct IssueGroup {
-  unsigned reads = 0;
-  unsigned mmacs = 0;
-};
-
-static llvm::LoadInst *getLDSFragment(llvm::Value *value) {
-  if (auto *slice = llvm::dyn_cast<llvm::ShuffleVectorInst>(value)) {
-    auto mask = slice->getShuffleMask();
-    if (mask.size() != 2 || (mask[0] != 0 && mask[0] != 2) ||
-        mask[1] != mask[0] + 1)
-      return nullptr;
-    value = slice->getOperand(0);
-  }
-  auto *load = llvm::dyn_cast<llvm::LoadInst>(value);
-  return load && load->getPointerAddressSpace() == 3 ? load : nullptr;
-}
-
-static SmallVector<IssueGroup, 4> planIssueGroups(llvm::BasicBlock &block,
-                                                  unsigned reads,
-                                                  bool singleSlot,
-                                                  llvm::CallInst *&release) {
-  struct Step {
-    llvm::LoadInst *source;
-    unsigned group;
-  };
-  llvm::DenseMap<llvm::Value *, Step> steps;
-  llvm::DenseMap<llvm::LoadInst *, unsigned> assigned;
-  SmallVector<IssueGroup, 4> groups;
+// Separate the ordinary prefetch handoff proof from the shared SSA analysis.
+static SmallVector<IssueGroup, 4> planPrefetchGroups(llvm::BasicBlock &block,
+                                                     unsigned reads,
+                                                     bool singleSlot,
+                                                     llvm::CallInst *&release) {
   bool started = false, ready = false;
   for (auto &inst : block) {
     if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
@@ -183,29 +158,14 @@ static SmallVector<IssueGroup, 4> planIssueGroups(llvm::BasicBlock &block,
         (name.contains("buffer.load") || name == fp8Mmac))
       return {};
     started |= name.contains("buffer.load");
-    if (name != fp8Mmac)
-      continue;
-    auto *a = getLDSFragment(call->getArgOperand(0));
-    auto *b = getLDSFragment(call->getArgOperand(1));
-    if (!!a == !!b)
-      return {};
-    auto *source = a ? a : b;
-    if (source->getParent() != &block)
-      return {};
-    unsigned index = 0;
-    auto prev = steps.find(call->getArgOperand(2));
-    if (prev != steps.end())
-      index = prev->second.group + (prev->second.source != source);
-    auto [it, added] = assigned.try_emplace(source, index);
-    if (it->second != index)
-      return {};
-    if (index == groups.size())
-      groups.emplace_back();
-    groups[index].reads += added;
-    ++groups[index].mmacs;
-    steps.try_emplace(call, Step{source, index});
   }
-  if (assigned.size() != reads || (singleSlot && !release))
+  if (singleSlot && !release)
+    return {};
+  auto groups = planIssueGroups(block);
+  size_t count = 0;
+  for (const auto &group : groups)
+    count += group.fragments.size();
+  if (count != reads)
     return {};
   return groups;
 }
@@ -443,7 +403,7 @@ mlir::triton::HCU::scheduleFP8Prefetch(llvm::Function &fn, unsigned unroll,
       continue;
     // Validate the entire schedule before rewriting PHIs or loop policy.
     llvm::CallInst *release = nullptr;
-    auto groups = planIssueGroups(block, reads, singleSlot, release);
+    auto groups = planPrefetchGroups(block, reads, singleSlot, release);
     if (groups.empty())
       continue;
 
@@ -473,9 +433,9 @@ mlir::triton::HCU::scheduleFP8Prefetch(llvm::Function &fn, unsigned unroll,
       // panel live in VGPRs. Only the last group overlaps the next refill.
       b.SetInsertPoint(release);
       for (const IssueGroup &issue : groups) {
-        group(Mask::ds_read, issue.reads);
+        group(Mask::ds_read, issue.fragments.size());
         if (&issue != &groups.back())
-          group(Mask::mfma_wmma, issue.mmacs);
+          group(Mask::mfma_wmma, issue.mmacs.size());
       }
       // Group hints alone can sink DS reads past the hardware barrier.
       // Pin memory operations on both sides, allowing independent MMACs.
@@ -487,13 +447,13 @@ mlir::triton::HCU::scheduleFP8Prefetch(llvm::Function &fn, unsigned unroll,
       b.CreateCall(fence, {allowMmac});
       b.SetInsertPoint(branch);
       group(Mask::vmem_read, direct + shared);
-      group(Mask::mfma_wmma, groups.back().mmacs);
+      group(Mask::mfma_wmma, groups.back().mmacs.size());
     } else {
       for (const IssueGroup &issue : groups) {
-        group(Mask::ds_read, issue.reads);
+        group(Mask::ds_read, issue.fragments.size());
         if (&issue == &groups.back())
           group(Mask::vmem_read, direct + shared);
-        group(Mask::mfma_wmma, issue.mmacs);
+        group(Mask::mfma_wmma, issue.mmacs.size());
       }
     }
     ++scheduled;

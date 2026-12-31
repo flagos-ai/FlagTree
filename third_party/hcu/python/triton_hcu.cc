@@ -1,4 +1,5 @@
 #include "Dialect/TritonHCUGPU/IR/Dialect.h"
+#include "TritonHCUGPUToLLVM/FP8Consumer.h"
 #include "TritonHCUGPUToLLVM/FP8StoreAddress.h"
 #include "TritonHCUGPUToLLVM/Passes.h"
 #include "TritonHCUGPUToLLVM/TargetUtils.h"
@@ -631,6 +632,9 @@ void init_triton_hcu(py::module &&m) {
         &mlir::triton::HCU::protectFP8Prefetch);
   m.def("add_schedule_fp8_prefetch_llvm_pass",
         &mlir::triton::HCU::scheduleFP8Prefetch);
+
+  m.def("add_schedule_fp8_consumer_llvm_pass",
+        &mlir::triton::HCU::scheduleFP8Consumers);
 
   m.def("sink_fp8_store_addresses", &mlir::triton::HCU::sinkFP8StoreAddresses);
 

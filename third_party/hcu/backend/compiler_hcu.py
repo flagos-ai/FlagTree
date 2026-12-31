@@ -1006,6 +1006,12 @@ class HIPBackend(BaseBackend):
             metadata["fp8_scheduled_loops"] = scheduled
             metadata["fp8_paired_loops"] = unrolled
 
+        # The consumer window has its own LDS wait. It does not require
+        # a private operand PHI or a refill in the same basic block.
+        if options.arch == "gfx938" and options.warp_size == 64 and (
+                options.schedule_hint == "local-prefetch" or src.get_int_attr("ttg.hcu.explicit-ws") is not None):
+            metadata["fp8_consumer_loops"] = hcu.add_schedule_fp8_consumer_llvm_pass(fns[0])
+
         # Keep masked BF16 offsets close to their stores after O3 has
         # exposed the single-use address chains. Preserve the TTGIR layout.
         if (options.fp8_warp_epilogue and options.arch == "gfx938" and options.warp_size == 64 and options.num_ctas == 1
