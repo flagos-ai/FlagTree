@@ -1,4 +1,4 @@
-from triton.backends.compiler import BaseBackend, DotCap, DotSupport, GPUTarget, Language
+from triton.backends.compiler import BaseBackend, DotCap, DotSupport, GPUTarget, Language, ReplaceLowering  # flagtree pipeline enhance
 from triton.backends.mthreads._musa_arch import musa_capability_from_arch, normalize_musa_arch
 from triton._C.libtriton import ir, passes, mthreads
 try:
@@ -11,7 +11,7 @@ from triton import knobs
 from triton.runtime._distributed import DistributedRtContext
 from triton.runtime.errors import OutOfResources, PTXASError
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as dataclass_replace
 from pathlib import Path
 import ast
 import functools
@@ -21,6 +21,7 @@ import os
 import re
 import shutil
 import shlex
+import struct
 import subprocess
 import tempfile
 
@@ -839,6 +840,126 @@ def _llc_extra_options(metadata: Dict[str, object], options: "MUSAOptions", capa
     return opts
 
 
+def _decode_msgpack_value(buf: bytes, pos: int) -> Tuple[Any, int]:
+    """Minimal dependency-free MsgPack decoder for MTGPU ELF `.note` metadata."""
+    b = buf[pos]
+    pos += 1
+    if b <= 0x7F:
+        return b, pos
+    if b >= 0xE0:
+        return b - 256, pos
+    if 0x80 <= b <= 0x8F:
+        n = b & 0x0F
+        d = {}
+        for _ in range(n):
+            k, pos = _decode_msgpack_value(buf, pos)
+            v, pos = _decode_msgpack_value(buf, pos)
+            d[k] = v
+        return d, pos
+    if 0x90 <= b <= 0x9F:
+        n = b & 0x0F
+        arr = []
+        for _ in range(n):
+            v, pos = _decode_msgpack_value(buf, pos)
+            arr.append(v)
+        return arr, pos
+    if 0xA0 <= b <= 0xBF:
+        n = b & 0x1F
+        return buf[pos:pos + n].decode("utf-8", "replace"), pos + n
+    if b == 0xC0:
+        return None, pos
+    if b == 0xC2:
+        return False, pos
+    if b == 0xC3:
+        return True, pos
+    if b in (0xC4, 0xC5, 0xC6):
+        fmt = {0xC4: ">B", 0xC5: ">H", 0xC6: ">I"}[b]
+        sz = struct.calcsize(fmt)
+        n = struct.unpack_from(fmt, buf, pos)[0]
+        pos += sz
+        return buf[pos:pos + n], pos + n
+    if b == 0xCA:
+        return struct.unpack_from(">f", buf, pos)[0], pos + 4
+    if b == 0xCB:
+        return struct.unpack_from(">d", buf, pos)[0], pos + 8
+    if b in (0xCC, 0xCD, 0xCE, 0xCF, 0xD0, 0xD1, 0xD2, 0xD3):
+        fmt = {
+            0xCC: ">B",
+            0xCD: ">H",
+            0xCE: ">I",
+            0xCF: ">Q",
+            0xD0: ">b",
+            0xD1: ">h",
+            0xD2: ">i",
+            0xD3: ">q",
+        }[b]
+        return struct.unpack_from(fmt, buf, pos)[0], pos + struct.calcsize(fmt)
+    if b in (0xD9, 0xDA, 0xDB):
+        fmt = {0xD9: ">B", 0xDA: ">H", 0xDB: ">I"}[b]
+        sz = struct.calcsize(fmt)
+        n = struct.unpack_from(fmt, buf, pos)[0]
+        pos += sz
+        return buf[pos:pos + n].decode("utf-8", "replace"), pos + n
+    if b in (0xDC, 0xDD):
+        fmt = ">H" if b == 0xDC else ">I"
+        n = struct.unpack_from(fmt, buf, pos)[0]
+        pos += struct.calcsize(fmt)
+        arr = []
+        for _ in range(n):
+            v, pos = _decode_msgpack_value(buf, pos)
+            arr.append(v)
+        return arr, pos
+    if b in (0xDE, 0xDF):
+        fmt = ">H" if b == 0xDE else ">I"
+        n = struct.unpack_from(fmt, buf, pos)[0]
+        pos += struct.calcsize(fmt)
+        d = {}
+        for _ in range(n):
+            k, pos = _decode_msgpack_value(buf, pos)
+            v, pos = _decode_msgpack_value(buf, pos)
+            d[k] = v
+        return d, pos
+    raise ValueError(f"Unsupported MsgPack marker: 0x{b:02x}")
+
+
+def _mubin_private_memory_bytes(mubin_bytes: bytes) -> int:
+    """Return total per-thread `.private_memory_size` bytes from an ELF64 MTGPU `.note`."""
+    try:
+        if len(mubin_bytes) < 64 or mubin_bytes[:4] != b"\x7fELF":
+            return 0
+        if mubin_bytes[4] != 2 or mubin_bytes[5] != 1:  # ELF64 little-endian
+            return 0
+        e_shoff = struct.unpack_from("<Q", mubin_bytes, 40)[0]
+        e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", mubin_bytes, 58)
+        if e_shoff == 0 or e_shnum == 0 or e_shstrndx >= e_shnum:
+            return 0
+        shstr_off = struct.unpack_from("<Q", mubin_bytes, e_shoff + e_shstrndx * e_shentsize + 24)[0]
+        for i in range(e_shnum):
+            off = e_shoff + i * e_shentsize
+            sh_name, _, _, _, sh_offset, sh_size = struct.unpack_from("<IIQQQQ", mubin_bytes, off)
+            end = mubin_bytes.index(b"\x00", shstr_off + sh_name)
+            if mubin_bytes[shstr_off + sh_name:end] != b".note":
+                continue
+            note = mubin_bytes[sh_offset:sh_offset + sh_size]
+            cursor = 0
+            while cursor + 12 <= len(note):
+                namesz, descsz, _ = struct.unpack_from("<III", note, cursor)
+                name_start = cursor + 12
+                name_bytes = note[name_start:name_start + namesz].rstrip(b"\x00")
+                desc_start = name_start + ((namesz + 3) & ~3)
+                desc_end = desc_start + descsz
+                cursor = desc_start + ((descsz + 3) & ~3)
+                if name_bytes != b"MTGPU" or desc_end > len(note):
+                    continue
+                obj, _ = _decode_msgpack_value(note[desc_start:desc_end], 0)
+                if isinstance(obj, dict):
+                    kernels = obj.get("mtgpu.kernels") or []
+                    return sum(int(k.get(".private_memory_size", 0) or 0) for k in kernels if isinstance(k, dict))
+    except Exception:
+        return 0
+    return 0
+
+
 def _codegen_opt_level(options: "MUSAOptions", metadata: Dict[str, object], capability: int,
                        llc_major: Optional[int]) -> str:
     # MP31 llc 14 fails to select a system-scope atomic i64 load at -O0.
@@ -914,8 +1035,26 @@ class MUSAOptions:
     arch: Optional[str] = None
     instrumentation_mode: str = ""
     inplace_alias_pairs: str = ""
+    # flagtree pipeline enhance: per-kernel switches of the MUSA pipelining
+    # fixes (all gated at runtime by FLAGTREE_PIPELINE_ENHANCE).
+    pipeline_enhance: bool = True
+    pipeline_hoist_copy: bool = True
+    pipeline_index_prefetch: bool = True
+    pipeline_merge_loads: str = "all"
+    pipeline_wgmma_carry: bool = True
 
     def __post_init__(self):
+        if type(self.pipeline_enhance) is not bool:
+            raise ValueError(f"pipeline_enhance must be a bool, got {self.pipeline_enhance!r}")
+        if type(self.pipeline_hoist_copy) is not bool:
+            raise ValueError(f"pipeline_hoist_copy must be a bool, got {self.pipeline_hoist_copy!r}")
+        if type(self.pipeline_index_prefetch) is not bool:
+            raise ValueError(f"pipeline_index_prefetch must be a bool, got {self.pipeline_index_prefetch!r}")
+        if type(self.pipeline_wgmma_carry) is not bool:
+            raise ValueError(f"pipeline_wgmma_carry must be a bool, got {self.pipeline_wgmma_carry!r}")
+        if self.pipeline_merge_loads not in ("off", "all", "any"):
+            raise ValueError("pipeline_merge_loads must be 'off', 'all' or 'any', "
+                             f"got {self.pipeline_merge_loads!r}")
         default_libdir = Path(__file__).parent / "lib"
         extern_libs = {} if self.extern_libs is None else dict(self.extern_libs)
         if not extern_libs.get("libdevice", None):
@@ -941,6 +1080,7 @@ class MUSAOptions:
         hash_dict["lld_tool_signature"] = _tool_version_signature(lld_path)
         hash_dict["llc_asm_tool_signature"] = _tool_version_signature(llc_asm_path or "")
         hash_dict["musa_k128_sqmma_opt_in_live"] = os.getenv("TRITON_MUSA_ENABLE_K128_SQMMA", "") == "1"
+        hash_dict["musa_pipeline_enhance_live"] = bool(self.pipeline_enhance)
         if hash_dict["extern_libs"]:
             if extern_libs_hash is not None:
                 hash_dict["extern_libs"] = extern_libs_hash(hash_dict["extern_libs"])
@@ -1071,6 +1211,20 @@ class MUSABackend(BaseBackend):
         self.binary_ext = "mubin"
         self._device_descriptor_use_cache = {}
 
+    def set_env_option_defaults(self, options: dict) -> None:
+        enabled = bool(knobs.musa.pipeline_enhance)
+        options["pipeline_enhance"] = enabled
+        if not enabled:
+            options["pipeline_hoist_copy"] = False
+            options["pipeline_index_prefetch"] = True
+            options["pipeline_merge_loads"] = "off"
+            options["pipeline_wgmma_carry"] = True
+        else:
+            options.setdefault("pipeline_hoist_copy", True)
+            options.setdefault("pipeline_index_prefetch", True)
+            options.setdefault("pipeline_merge_loads", "all")
+            options.setdefault("pipeline_wgmma_carry", True)
+
     def parse_options(self, opts) -> Any:
         opts = dict(opts)
         if "k128_sqmma_opt_in" in opts:
@@ -1110,11 +1264,17 @@ class MUSABackend(BaseBackend):
             raise ValueError("fp8_downcast_burst4 currently requires MP31")
         if type(opts.get("lower_dead_tied_register_fences", False)) is not bool:
             raise ValueError("lower_dead_tied_register_fences must be a bool")
-        for name in ("mp31_vector_arithmetic", "canonicalize_lane_shuffles"):
-            if type(opts.get(name, False)) is not bool:
+        for name in ("mp31_vector_arithmetic", "canonicalize_lane_shuffles", "pipeline_hoist_copy",
+                     "pipeline_index_prefetch", "pipeline_wgmma_carry"):
+            if name in opts and opts[name] is not None and type(opts[name]) is not bool:
                 raise ValueError(f"{name} must be a bool")
+        for name in ("mp31_vector_arithmetic", "canonicalize_lane_shuffles"):
             if opts.get(name) and capability != 31:
                 raise ValueError(f"{name} requires MP31")
+        if "pipeline_merge_loads" in opts and opts["pipeline_merge_loads"] is not None:
+            if opts["pipeline_merge_loads"] not in ("off", "all", "any"):
+                raise ValueError("pipeline_merge_loads must be 'off', 'all' or 'any', "
+                                 f"got {opts['pipeline_merge_loads']!r}")
         # The bundled MTGPU llc currently only provides processors through
         # mp_32. Reject future numeric capabilities here rather than letting
         # instruction selection terminate the compiler process.
@@ -1165,6 +1325,19 @@ class MUSABackend(BaseBackend):
             args["enable_fp8_burst2"] = knobs.musa.enable_fp8_burst2
         if "enable_llvm_compat" not in opts:
             args["enable_llvm_compat"] = knobs.musa.enable_llvm_compat
+        is_snapshot = "backend_name" in opts and isinstance(opts.get("pipeline_enhance"), bool)
+        raw_pe = opts.get("pipeline_enhance", None)
+        if raw_pe is not None and not isinstance(raw_pe, bool):
+            raise ValueError(f"pipeline_enhance must be a bool, got {raw_pe!r}")
+        if is_snapshot:
+            args["pipeline_enhance"] = raw_pe
+        elif not knobs.musa.pipeline_enhance:
+            # FLAGTREE_PIPELINE_ENHANCE=0 is a global rollback whatever a kernel passes.
+            args["pipeline_enhance"] = False
+        elif raw_pe is None:
+            args["pipeline_enhance"] = True
+        else:
+            args["pipeline_enhance"] = raw_pe
         maxnreg = opts.get("maxnreg", None)
         if maxnreg is not None and (not isinstance(maxnreg, int) or maxnreg <= 0):
             raise ValueError(f"maxnreg must be a positive integer, got {maxnreg!r}")
@@ -1174,7 +1347,7 @@ class MUSABackend(BaseBackend):
         args.update({
             k: opts[k]
             for k in MUSAOptions.__dataclass_fields__.keys()
-            if k != "arch" and k in opts and opts[k] is not None
+            if k not in ("arch", "pipeline_enhance") and k in opts and opts[k] is not None
         })
         if "warp_size" not in args:
             args["warp_size"] = _warp_size_from_capability(capability)
@@ -1241,6 +1414,33 @@ class MUSABackend(BaseBackend):
         return mod
 
     @staticmethod
+    def _add_assign_latencies(pm, opt):
+        """Run assign_latencies and optional duplicate-load merging."""
+        if opt.pipeline_enhance and hasattr(passes.ttgpuir, "add_merge_duplicate_loads"):
+            passes.ttgpuir.add_assign_latencies(pm, opt.num_stages, opt.pipeline_index_prefetch)
+            if opt.pipeline_merge_loads != "off":
+                passes.ttgpuir.add_merge_duplicate_loads(pm, opt.pipeline_merge_loads)
+        else:
+            passes.ttgpuir.add_assign_latencies(pm, opt.num_stages)
+
+    @staticmethod
+    def _add_pipeline(pm, opt, dump_enabled):
+        """Run MUSA loop lowering, expansion, SQMMA scheduling, and copy hoisting."""
+        if opt.pipeline_enhance and hasattr(passes.ttgpuir, "add_merge_duplicate_loads"):
+            mthreads.passes.ttgpuir.add_pipeline(
+                pm,
+                opt.num_stages,
+                dump_enabled,
+                opt.pipeline_index_prefetch,
+                opt.pipeline_merge_loads,
+                opt.pipeline_hoist_copy,
+                opt.pipeline_wgmma_carry,
+                True,
+            )
+        else:
+            mthreads.passes.ttgpuir.add_pipeline(pm, opt.num_stages, dump_enabled)
+
+    @staticmethod
     def make_ttgir(mod, metadata, opt, arch, capability):
         if opt.maxnreg is not None:
             mod.set_attr("ttg.maxnreg", ir.builder(mod.context).get_int32_attr(opt.maxnreg))
@@ -1303,9 +1503,9 @@ class MUSABackend(BaseBackend):
             passes.common.add_canonicalizer(pm)
             mthreads.passes.ttgpuir.add_optimize_accumulator_init(pm)
             passes.ttgpuir.add_combine_tensor_select_and_if(pm)
-            passes.ttgpuir.add_assign_latencies(pm, opt.num_stages)
+            MUSABackend._add_assign_latencies(pm, opt)
             passes.ttgpuir.add_schedule_loops(pm)
-            mthreads.passes.ttgpuir.add_pipeline(pm, opt.num_stages, dump_enabled)
+            MUSABackend._add_pipeline(pm, opt, dump_enabled)
         else:
             passes.ttgpuir.add_fuse_nested_loops(pm)
             passes.common.add_canonicalizer(pm)
@@ -1344,6 +1544,8 @@ class MUSABackend(BaseBackend):
         if hasattr(mthreads.passes.ttgpuir, "add_tle_finalize_explicit_layouts"):
             mthreads.passes.ttgpuir.add_tle_finalize_explicit_layouts(pm)
         pm.run(mod, "make_ttgir")
+        metadata["pipeline_wgmma_carry_applied"] = bool(
+            mod.get_operation().get_bool_attr("flagtree.pipeline_wgmma_carry"))
         metadata["uses_sqmma"] = _module_uses_sqmma(mod)
         metadata["tle_remote_buffer_bindings"] = mod.get_operation().get_str_attr("tle.remote_buffer_bindings") or ""
         # launch_cooperative_grid may be toggled during frontend mesh/barrier
@@ -1579,11 +1781,107 @@ class MUSABackend(BaseBackend):
 
             metadata["name"] = kernel_name
             result = mubin_file.read_bytes()
+            metadata["mubin_private_memory_bytes"] = _mubin_private_memory_bytes(result)
             keep_artifacts = False
             return result
         finally:
             if not keep_artifacts:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    # begin flagtree pipeline enhance
+    def _make_mubin_with_carry_guard(self, src, metadata, options, arch, capability, source_ir):
+        """Assemble, and revert SQMMA carry when it causes MTGPU RA failure or extra spills.
+
+        Keeping the SQMMA accumulator in flight across loop iterations can raise
+        register pressure on large tiles, either triggering a recoverable MTGPU
+        RA failure (`PTXASError`) or spilling per-thread registers to local stack
+        (`.private_memory_size` in the MTGPU ELF `.note`). When carry was
+        applied (`pipeline_wgmma_carry_applied`), retry lowering once with
+        `pipeline_wgmma_carry=False` and replace the lowering via
+        `ReplaceLowering` if the retry recovers from RA failure or spills less.
+        """
+        can_retry = (bool(options.pipeline_enhance) and bool(metadata.get("pipeline_wgmma_carry_applied"))
+                     and "ttir" in source_ir and not metadata.get("ir_override") and not knobs.compilation.override
+                     and not knobs.compilation.use_ir_loc and knobs.runtime.add_stages_inspection_hook is None
+                     and not knobs.musa.replace_llir and not knobs.musa.replace_mubin)
+
+        def _probe_without_carry():
+            probe_options = dataclass_replace(options, pipeline_wgmma_carry=False)
+            probe_metadata = dict(metadata)
+            context = ir.context()
+            ir.load_dialects(context)
+            self.load_dialects(context)
+            try:
+                from flagtree import _flagprism
+
+                _flagprism.load_dialects(context)
+            except Exception:
+                pass
+
+            def parse_module(text, suffix):
+                with tempfile.NamedTemporaryFile(mode="w", suffix=suffix, delete=False) as f:
+                    f.write(text)
+                    path = f.name
+                try:
+                    mod = ir.parse_mlir_module(path, context)
+                    mod.context = context
+                    return mod
+                finally:
+                    os.remove(path)
+
+            mod = self.make_ttgir(
+                parse_module(source_ir["ttir"], ".ttir"),
+                probe_metadata,
+                probe_options,
+                arch,
+                capability,
+            )
+            ttgir = str(mod)
+            llir = self.make_llir(mod, probe_metadata, probe_options, arch)
+            probe_mubin = self.make_mubin(llir, probe_metadata, probe_options, arch)
+            # Only update the changed carry option; preserve lowering-derived
+            # metadata (such as ttg.total-num-warps -> metadata["num_warps"]).
+            probe_metadata["pipeline_wgmma_carry"] = False
+            products = {
+                "ttgir": parse_module(ttgir, ".ttgir"),
+                "llir": llir,
+                "mubin": probe_mubin,
+            }
+            return products, probe_metadata
+
+        try:
+            mubin = self.make_mubin(src, metadata, options, arch)
+        except PTXASError as orig_err:
+            if not can_retry:
+                raise
+            try:
+                products, probe_metadata = _probe_without_carry()
+            except Exception:
+                raise orig_err
+            raise ReplaceLowering(
+                products,
+                probe_metadata,
+                "wgmma carry failed MTGPU register allocation; recovered without carry",
+            )
+
+        spills = int(metadata.get("mubin_private_memory_bytes", 0) or 0)
+        if not can_retry or spills == 0:
+            return mubin
+
+        try:
+            products, probe_metadata = _probe_without_carry()
+        except Exception:
+            return mubin
+        probe_spills = int(probe_metadata.get("mubin_private_memory_bytes", 0) or 0)
+        if probe_spills < spills:
+            raise ReplaceLowering(
+                products,
+                probe_metadata,
+                f"wgmma carry spills {spills} private bytes, {probe_spills} without it",
+            )
+        return mubin
+
+    # end flagtree pipeline enhance
 
     def add_stages(self, stages, options, language):
         arch = options.arch
@@ -1595,6 +1893,22 @@ class MUSABackend(BaseBackend):
             raise RuntimeError("MUSA backend does not support GLUON yet")
         stages["llir"] = lambda src, metadata: self.make_llir(src, metadata, options, arch)
         stages["mubin"] = lambda src, metadata: self.make_mubin(src, metadata, options, arch)
+        # begin flagtree pipeline enhance: retain TTIR so the carry guard can
+        # lower the kernel once more with pipeline_wgmma_carry=False on spill
+        # or recoverable MTGPU register-allocation failure.
+        source_ir = {}
+        if language == Language.TRITON:
+            make_ttgir = stages["ttgir"]
+
+            def make_ttgir_keeping_ttir(src, metadata):
+                if options.pipeline_enhance and options.pipeline_wgmma_carry:
+                    source_ir["ttir"] = str(src)
+                return make_ttgir(src, metadata)
+
+            stages["ttgir"] = make_ttgir_keeping_ttir
+        stages["mubin"] = lambda src, metadata: self._make_mubin_with_carry_guard(src, metadata, options, arch,
+                                                                                  capability, source_ir)
+        # end flagtree pipeline enhance
         if knobs.runtime.add_stages_inspection_hook is not None:
             knobs.runtime.add_stages_inspection_hook(self, stages, options, language, arch)
 

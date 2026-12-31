@@ -1,3 +1,9 @@
+set(_MTHREADS_TRITON_GPU_PIPELINE_ENHANCE_SOURCES "")
+if(FLAGTREE_PIPELINE_ENHANCE)
+  list(APPEND _MTHREADS_TRITON_GPU_PIPELINE_ENHANCE_SOURCES
+    Pipeliner/MergeDuplicateLoads.cpp)
+endif()
+
 add_triton_library(TritonGPUTransforms
   AccelerateMatmul.cpp
   Coalesce.cpp
@@ -12,6 +18,7 @@ add_triton_library(TritonGPUTransforms
   OptimizeThreadLocality.cpp
   Pipeliner/AssignLatencies.cpp
   Pipeliner/LowerLoops.cpp
+  ${_MTHREADS_TRITON_GPU_PIPELINE_ENHANCE_SOURCES}
   Pipeliner/MMAv5PipelineUtility.cpp
   Pipeliner/ScheduleLoops.cpp
   Pipeliner/WGMMAPipeline.cpp

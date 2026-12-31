@@ -45,6 +45,24 @@ class Language(Enum):
     GLUON = 1
 
 
+# flagtree pipeline enhance
+class ReplaceLowering(Exception):
+    """Raised by a backend stage to replace the lowering with one made with adjusted options.
+
+    `products` maps stage extensions (ttgir, llir, ...) to the outputs of that
+    lowering and `metadata` is its metadata; the compiler records them in place
+    of the outputs of the stages it ran. The cache key keeps the options the
+    user asked for. Backends use it to revert the wgmma/sqmma carry
+    (pipeline_wgmma_carry) when assembling fails RA or spills more registers.
+    """
+
+    def __init__(self, products, metadata, reason=""):
+        super().__init__(reason)
+        self.products = products
+        self.metadata = metadata
+        self.reason = reason
+
+
 class BaseBackend(metaclass=ABCMeta):
     supports_native_tensor_specialization = True
 
@@ -89,6 +107,13 @@ class BaseBackend(metaclass=ABCMeta):
         This function may contain target-specific heuristics and check the legality of the provided options
         """
         raise NotImplementedError
+
+    def set_env_option_defaults(self, options: dict) -> None:
+        """
+        Populate `options` with environment-derived defaults before computing
+        the in-memory JIT cache key.
+        """
+        pass
 
     @abstractmethod
     def add_stages(self, stages: dict, options: object) -> None:

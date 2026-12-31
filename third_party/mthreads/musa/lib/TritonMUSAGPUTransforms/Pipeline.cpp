@@ -547,8 +547,15 @@ static void scheduleMusaSqmmaRemainingToLastStage(
     schedule.insert(op, numStages - 1, cluster);
 }
 
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+static FailureOr<tt::CoarseSchedule>
+synthesizeMusaSqmmaSchedule(scf::ForOp forOp, int defaultNumStages,
+                            bool prefetchIndexLoads = true,
+                            StringRef mergeDuplicateLoads = "off") {
+#else
 static FailureOr<tt::CoarseSchedule>
 synthesizeMusaSqmmaSchedule(scf::ForOp forOp, int defaultNumStages) {
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
   if (!triton::gpu::isSafeToPipeline(forOp))
     return failure();
   if (!hasMusaSqmmaRoot(forOp))
@@ -562,6 +569,59 @@ synthesizeMusaSqmmaSchedule(scf::ForOp forOp, int defaultNumStages) {
       forOp, forOp->hasAttr(tt::kNumStagesAttrName), numStages);
   if (loadOpToIndLevel.empty())
     return failure();
+
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+  if (!prefetchIndexLoads) {
+    // Keep indirect index loads synchronous so data loads receive the full
+    // numStages - 1 prefetch depth.
+    for (auto iter = loadOpToIndLevel.begin();
+         iter != loadOpToIndLevel.end();) {
+      if (iter->second.first > 0)
+        iter = loadOpToIndLevel.erase(iter);
+      else
+        ++iter;
+    }
+    if (loadOpToIndLevel.empty())
+      return failure();
+  }
+
+  if (mergeDuplicateLoads == "all" || mergeDuplicateLoads == "any") {
+    bool mergeAny = (mergeDuplicateLoads == "any");
+    // Merge layout-duplicate non-dot loads after indirection levels are already
+    // resolved so merging a dist=0 and dist=1 copy never triggers diamond
+    // dependency exclusion.
+    ttg::mergeDuplicateLoadsInLoop(
+        forOp, mergeAny,
+        [&](tt::LoadOp load) {
+          return loadOpToIndLevel.count(load.getOperation()) > 0;
+        },
+        [&](tt::LoadOp load) {
+          auto groups = triton::musa::collectSqmmaOperandLandingGroups(load);
+          return failed(groups) || !groups->empty();
+        },
+        [&](tt::LoadOp kept, ArrayRef<tt::LoadOp> group) {
+          auto bestInfo = loadOpToIndLevel[kept.getOperation()];
+          for (tt::LoadOp load : group) {
+            auto it = loadOpToIndLevel.find(load.getOperation());
+            if (it != loadOpToIndLevel.end() &&
+                it->second.first > bestInfo.first)
+              bestInfo = it->second;
+          }
+          for (tt::LoadOp load : group) {
+            if (load != kept)
+              loadOpToIndLevel.erase(load.getOperation());
+          }
+          // Rebind any entry whose finalUser pointed to a merged-away load.
+          for (auto &[opKey, info] : loadOpToIndLevel) {
+            for (tt::LoadOp load : group) {
+              if (load != kept && info.second == load.getOperation())
+                info.second = kept.getOperation();
+            }
+          }
+          loadOpToIndLevel[kept.getOperation()] = bestInfo;
+        });
+  }
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
 
   tt::CoarseSchedule schedule(numStages);
   DenseSet<Operation *> rootUsers;
@@ -669,6 +729,9 @@ struct AsyncLanding {
 
 struct AsyncLoad {
   int stageDiff;
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+  int ringSlack = 0;
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
   int contiguity = 1;
   SmallVector<AsyncLanding> landings;
 };
@@ -700,6 +763,9 @@ static void eraseDeadSqmmaTensorViewOps(tt::LoadOp loadOp) {
 static void createAsyncCopy(scf::ForOp forOp, tt::LoadOp loadOp,
                             ArrayRef<AsyncLanding> landings, Value insertIdx,
                             Value extractIdx, int contiguity,
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+                            int ringSlack,
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
                             tt::CoarseSchedule &schedule) {
   tt::OpBuilderForStage builder(loadOp.getLoc(), forOp, schedule);
   Operation *firstUse = getFirstUseOfPipelinedOp({loadOp}, forOp, schedule);
@@ -715,6 +781,11 @@ static void createAsyncCopy(scf::ForOp forOp, tt::LoadOp loadOp,
   copyTokens.reserve(landings.size());
   for (const AsyncLanding &landing : landings) {
     Value view = createMusaSingleBufferView(builder, landing.alloc, insertIdx);
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+    if (auto *viewOp = view.getDefiningOp())
+      viewOp->setAttr(tt::kFlagTreeRingInsertAttr,
+                      builder.getI32IntegerAttr(ringSlack));
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
     if (!landing.sqmmaPlans.empty()) {
       triton::musa::SqmmaLandingGroup group{
           loadOp, landing.landingMemDescTy,
@@ -745,6 +816,11 @@ static void createAsyncCopy(scf::ForOp forOp, tt::LoadOp loadOp,
     for (const triton::musa::SqmmaOperandPlan &plan : landing.sqmmaPlans) {
       Value planSource =
           createMusaSingleBufferView(builder, landing.alloc, extractIdx);
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+      if (auto *planSrcOp = planSource.getDefiningOp())
+        planSrcOp->setAttr(tt::kFlagTreeRingExtractAttr,
+                           builder.getI32IntegerAttr(ringSlack));
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
       IRRewriter rewriter(loadOp.getContext(), &builder);
       rewriter.setInsertionPoint(builder.getInsertionBlock(),
                                  builder.getInsertionPoint());
@@ -761,11 +837,21 @@ static void createAsyncCopy(scf::ForOp forOp, tt::LoadOp loadOp,
   } else if (!loadOp.getOther() || isZeroConst(loadOp.getOther())) {
     auto viewLoad =
         createMusaSingleBufferView(builder, landings.front().alloc, extractIdx);
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+    if (auto *viewLoadOp = viewLoad.getDefiningOp())
+      viewLoadOp->setAttr(tt::kFlagTreeRingExtractAttr,
+                          builder.getI32IntegerAttr(ringSlack));
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
     replaceUsesWithLocalLoad(builder, loadOp->getResult(0), viewLoad,
                              wait.getResult());
   } else if (loadOp->use_begin() != loadOp->use_end()) {
     auto viewLoad =
         createMusaSingleBufferView(builder, landings.front().alloc, extractIdx);
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+    if (auto *viewLoadOp = viewLoad.getDefiningOp())
+      viewLoadOp->setAttr(tt::kFlagTreeRingExtractAttr,
+                          builder.getI32IntegerAttr(ringSlack));
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
     auto sharedLoad = ttg::LocalLoadOp::create(builder, loadOp.getType(),
                                                viewLoad, wait.getResult());
     auto select =
@@ -1230,6 +1316,9 @@ lowerLoads(scf::ForOp forOp, tt::CoarseSchedule &schedule,
     }
 
     if (canUseAsyncCp || tt::isTMALoad(&op)) {
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+      int origStageDiff = stageDiff;
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
       bool requiresAdditionalBuffer = loadRequiresAdditionalBuffer(&op);
       if (requiresAdditionalBuffer)
         stageDiff += 1;
@@ -1253,6 +1342,9 @@ lowerLoads(scf::ForOp forOp, tt::CoarseSchedule &schedule,
       }
       auto &asyncLoad = asyncLoads[&op];
       asyncLoad.stageDiff = stageDiff;
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+      asyncLoad.ringSlack = stageDiff - origStageDiff;
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
       asyncLoad.contiguity = contiguity;
       if (!sqmmaLandingGroups.empty()) {
         for (auto &group : sqmmaLandingGroups) {
@@ -1375,7 +1467,11 @@ lowerLoads(scf::ForOp forOp, tt::CoarseSchedule &schedule,
     Value extractIdx = loadGroup.extractIdx;
     if (auto loadOp = dyn_cast<tt::LoadOp>(op)) {
       createAsyncCopy(forOp, loadOp, asyncLoad.landings, insertIdx, extractIdx,
-                      asyncLoad.contiguity, schedule);
+                      asyncLoad.contiguity,
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+                      asyncLoad.ringSlack,
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
+                      schedule);
       hasAsyncLoads = true;
     } else if (auto loadOp = dyn_cast<tt::DescriptorLoadOp>(op)) {
       AsyncLanding &landing = asyncLoad.landings.front();
@@ -1386,8 +1482,13 @@ lowerLoads(scf::ForOp forOp, tt::CoarseSchedule &schedule,
           createMusaSingleBufferView(copyBuilder, landing.alloc, insertIdx);
       if (auto allocOp = landing.alloc.getDefiningOp())
         triton::musa::copyCanonicalLandingSqmmaAttrs(loadOp, allocOp);
-      if (auto viewOp = view.getDefiningOp())
+      if (auto viewOp = view.getDefiningOp()) {
         triton::musa::copyCanonicalLandingSqmmaAttrs(loadOp, viewOp);
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+        viewOp->setAttr(tt::kFlagTreeRingInsertAttr,
+                        copyBuilder.getI32IntegerAttr(asyncLoad.ringSlack));
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
+      }
       Value pred =
           arith::ConstantIntOp::create(copyBuilder, loadOp.getLoc(), 1, 1);
       auto blockTy = loadOp.getDesc().getType().getSignlessBlockType();
@@ -1413,8 +1514,13 @@ lowerLoads(scf::ForOp forOp, tt::CoarseSchedule &schedule,
           schedule[getFirstUseOfPipelinedOp({loadOp}, forOp, schedule)]);
       auto viewLoad =
           createMusaSingleBufferView(copyBuilder, landing.alloc, extractIdx);
-      if (auto viewLoadOp = viewLoad.getDefiningOp())
+      if (auto viewLoadOp = viewLoad.getDefiningOp()) {
         triton::musa::copyCanonicalLandingSqmmaAttrs(loadOp, viewLoadOp);
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+        viewLoadOp->setAttr(tt::kFlagTreeRingExtractAttr,
+                            copyBuilder.getI32IntegerAttr(asyncLoad.ringSlack));
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
+      }
       IRRewriter rewriter(loadOp.getContext(), &copyBuilder);
       rewriter.setInsertionPoint(copyBuilder.getInsertionBlock(),
                                  copyBuilder.getInsertionPoint());
@@ -1454,7 +1560,13 @@ lowerLoads(scf::ForOp forOp, tt::CoarseSchedule &schedule,
   return forOp;
 }
 
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+static LogicalResult musaLowerLoops(ModuleOp moduleOp, int defaultNumStages,
+                                    bool prefetchIndexLoads = true,
+                                    StringRef mergeDuplicateLoads = "off") {
+#else
 static LogicalResult musaLowerLoops(ModuleOp moduleOp, int defaultNumStages) {
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
   triton::ModuleAxisInfoAnalysis axisInfoAnalysis(moduleOp);
   SmallVector<scf::ForOp> loops;
   moduleOp.walk([&](scf::ForOp forOp) { loops.push_back(forOp); });
@@ -1479,7 +1591,12 @@ static LogicalResult musaLowerLoops(ModuleOp moduleOp, int defaultNumStages) {
     }
 
     {
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+      auto synthesized = synthesizeMusaSqmmaSchedule(
+          forOp, defaultNumStages, prefetchIndexLoads, mergeDuplicateLoads);
+#else
       auto synthesized = synthesizeMusaSqmmaSchedule(forOp, defaultNumStages);
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
       if (failed(synthesized))
         continue;
       if (failed(lowerLoopWithSchedule(forOp, *synthesized)))
@@ -1546,8 +1663,14 @@ struct TritonMUSAGPUPipelinePass
   void runOnOperation() override {
     ModuleOp moduleOp = getOperation();
 
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+    if (failed(musaLowerLoops(moduleOp, numStages, prefetchIndexLoads,
+                              mergeDuplicateLoads)))
+      return signalPassFailure();
+#else
     if (failed(musaLowerLoops(moduleOp, numStages)))
       return signalPassFailure();
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
     if (dumpIntermediateSteps) {
       llvm::dbgs()
           << "// -----// TritonMUSAGPUPipeline internal IR Dump After: "
@@ -1564,7 +1687,23 @@ struct TritonMUSAGPUPipelinePass
     }
 
     tt::removePipeliningAttributes(moduleOp);
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+    bool carryApplied = false;
+    triton::musa::pipeline::pipelineSqmma(moduleOp, numStages, wgmmaCarry,
+                                          &carryApplied);
+    if (hoistCopy)
+      triton::musa::pipeline::hoistAsyncCopiesBeforeSqmmaWait(moduleOp);
+    moduleOp.walk([](ttg::MemDescIndexOp indexOp) {
+      indexOp->removeAttr(tt::kFlagTreeRingInsertAttr);
+      indexOp->removeAttr(tt::kFlagTreeRingExtractAttr);
+    });
+    if (pipelineEnhance && carryApplied) {
+      moduleOp->setAttr("flagtree.pipeline_wgmma_carry",
+                        BoolAttr::get(moduleOp.getContext(), true));
+    }
+#else
     triton::musa::pipeline::pipelineSqmma(moduleOp, numStages);
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
     tt::updateWaits(moduleOp);
 
     auto *arithDialect =

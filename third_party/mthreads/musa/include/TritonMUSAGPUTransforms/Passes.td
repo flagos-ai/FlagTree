@@ -25,7 +25,24 @@ def TritonMUSAGPUPipeline
            "number of pipeline stages">,
     Option<"dumpIntermediateSteps", "dump-intermediate-steps",
            "bool", /*default*/"false",
-           "dump intermediate pipeline steps">
+           "dump intermediate pipeline steps">,
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+    Option<"prefetchIndexLoads", "prefetch-index-loads",
+           "bool", /*default*/"true",
+           "prefetch indirect index loads together with data loads">,
+    Option<"mergeDuplicateLoads", "merge-duplicate-loads",
+           "std::string", /*default*/"\"off\"",
+           "merge layout-duplicate loads before lowering: off, all, or any">,
+    Option<"hoistCopy", "hoist-copy",
+           "bool", /*default*/"false",
+           "hoist independent next-iteration copies before in-loop SQMMA waits">,
+    Option<"wgmmaCarry", "wgmma-carry",
+           "bool", /*default*/"true",
+           "keep loop-carried SQMMA accumulators in flight across iterations">,
+    Option<"pipelineEnhance", "pipeline-enhance",
+           "bool", /*default*/"false",
+           "enable MUSA FlagTree pipeline enhance metadata (SQMMA carry attribute)">
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
   ];
 }
 
