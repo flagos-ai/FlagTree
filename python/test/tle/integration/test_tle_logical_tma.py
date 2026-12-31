@@ -102,3 +102,46 @@ def test_logical_alloc_initializer(stages, per_stage):
     _logical_initialized_gemm_kernel[(1, )](c, stages, per_stage, num_warps=4)
     expected = 256 * (stages if per_stage else 2)
     torch.testing.assert_close(c, torch.full_like(c, expected), atol=0, rtol=0)
+
+
+@triton.jit
+def _logical_tma_offsets_kernel(src, OFFSETS: tl.constexpr):
+    desc = tl.make_tensor_descriptor(src, [80, 256], [256, 1], [80, 256])
+    buf = tle.gpu.alloc([80, 256], tl.float16)
+    tle.gpu.copy(desc, buf, [80, 256], offsets=OFFSETS)
+
+
+@pytest.mark.skip_if_tle_unsupported("gpu.alloc", "gpu.copy")
+@pytest.mark.parametrize("offsets, message", [
+    (None, "TMA copy requires offsets"),
+    (0, "Offsets must be tuple or list"),
+    ((0, ), "Offsets and descriptor shape must have the same rank"),
+])
+def test_logical_tma_rejects_invalid_offsets(offsets, message):
+    with pytest.raises(triton.CompilationError, match=message):
+        _logical_tma_offsets_kernel.warmup(torch.float16, offsets, grid=(1, ))
+
+
+@triton.jit
+def _masked_full_copy_kernel(src, ROWS: tl.constexpr, STAGES: tl.constexpr):
+    if STAGES:
+        buffers = tle.gpu.alloc([STAGES, ROWS, 256], tl.float16)
+        buf = buffers.slot(STAGES - 1)
+    else:
+        buf = tle.gpu.alloc([ROWS, 256], tl.float16)
+    rows = tl.arange(0, 128)
+    ptrs = src + rows[:, None] * 256 + tl.arange(0, 256)[None, :]
+    tle.gpu.copy(ptrs, buf, [128, 256], mask=rows[:, None] < 80, other=1.0)
+
+
+@pytest.mark.skip_if_tle_unsupported("gpu.alloc", "gpu.copy", "gpu.buffered_tensor.slot")
+@pytest.mark.parametrize("stages", [0, 2])
+def test_logical_pointer_copy_rejects_padded_shape(stages, capfd):
+    with pytest.raises(RuntimeError, match="PassManager::run failed"):
+        _masked_full_copy_kernel.warmup(torch.float16, 80, stages, grid=(1, ))
+    assert "logical pointer copy shape must match the logical stage shape" in capfd.readouterr().err
+
+
+@pytest.mark.skip_if_tle_unsupported("gpu.alloc", "gpu.copy")
+def test_masked_full_copy_to_dense_buffer():
+    _masked_full_copy_kernel.warmup(torch.float16, 128, 0, grid=(1, ))

@@ -374,9 +374,13 @@ void init_triton_tle_ir(py::module &&m) {
            [](TritonOpBuilder &self, Value value,
               std::vector<int64_t> logicalShape, int32_t nonPowerAxis) {
              Operation *op = value.getDefiningOp();
-             if (!op || !isa<ttg::LocalAllocOp>(op))
+             bool isAlloc = op && isa<ttg::LocalAllocOp>(op);
+#ifdef __FLAGTREE_COMMON_IR__
+             isAlloc |= op && isa<tile::AllocOp>(op);
+#endif
+             if (!isAlloc)
                throw py::value_error(
-                   "logical alloc candidate must be a ttg.local_alloc");
+                   "logical alloc candidate must be a shared allocation");
              auto &builder = self.getBuilder();
              op->setAttr("tle.logical_alloc_shape",
                          builder.getDenseI64ArrayAttr(logicalShape));
