@@ -1018,19 +1018,22 @@ void init_triton_ir(py::module &&m) {
            [](TritonOpBuilder &self, Type resultTy, Value comm) -> Value {
              return self.create<triton::xpu::GetNumPesOp>(resultTy, comm);
            })
-      .def("create_distributed_barrier",
-           [](TritonOpBuilder &self, Value comm, std::string kind,
-              int32_t coopKind, int32_t barrierIndex, int32_t order,
-              int32_t peerDistance) {
-             auto &builder = self.getBuilder();
-             self.create<triton::xpu::DistributedBarrierOp>(
-                 comm, builder.getStringAttr(kind),
-                 builder.getI32IntegerAttr(coopKind),
-                 builder.getI32IntegerAttr(barrierIndex),
-                 builder.getI32IntegerAttr(order),
-                 builder.getI32IntegerAttr(peerDistance));
-           }, py::arg("comm"), py::arg("kind"), py::arg("coopKind"),
-           py::arg("barrierIndex"), py::arg("order"), py::arg("peerDistance") = 0)
+      .def(
+          "create_distributed_barrier",
+          [](TritonOpBuilder &self, Value comm, std::string kind,
+             int32_t coopKind, int32_t barrierIndex, int32_t order,
+             int32_t peerDistance) {
+            auto &builder = self.getBuilder();
+            self.create<triton::xpu::DistributedBarrierOp>(
+                comm, builder.getStringAttr(kind),
+                builder.getI32IntegerAttr(coopKind),
+                builder.getI32IntegerAttr(barrierIndex),
+                builder.getI32IntegerAttr(order),
+                builder.getI32IntegerAttr(peerDistance));
+          },
+          py::arg("comm"), py::arg("kind"), py::arg("coopKind"),
+          py::arg("barrierIndex"), py::arg("order"),
+          py::arg("peerDistance") = 0)
       .def("create_device_init",
            [](TritonOpBuilder &self, Value comm) {
              self.create<triton::xpu::DeviceInitOp>(comm);

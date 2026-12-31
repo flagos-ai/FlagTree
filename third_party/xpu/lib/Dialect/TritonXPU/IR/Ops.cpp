@@ -332,7 +332,8 @@ LogicalResult DistributedBarrierOp::verify() {
   if (directed && (distance <= 0 || getOrderAttr().getInt() != 3))
     return emitOpError("peer exchange requires positive distance and acq_rel");
   if (!directed && distance != 0)
-    return emitOpError("peerDistance is valid only for peer_ready and peer_done");
+    return emitOpError(
+        "peerDistance is valid only for peer_ready and peer_done");
   auto coopKind = getCoopKindAttr().getInt();
   if (coopKind < 0 || coopKind > 2)
     return emitOpError("coopKind must be thread (0), warp (1), or block (2)");

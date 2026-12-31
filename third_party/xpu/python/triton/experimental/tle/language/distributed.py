@@ -296,8 +296,7 @@ def distributed_barrier(mesh=None, device_dptr=None, *, space=None, barrier_kind
     elif peer_distance != 0:
         raise ValueError("peer_distance requires peer_ready or peer_done")
     builder = gluon_builder(_semantic, _generator, "create_distributed_barrier")
-    builder.create_distributed_barrier(_parse_src_arg(builder, device_dptr, 1, "comm"),
-                                       kind,
+    builder.create_distributed_barrier(_parse_src_arg(builder, device_dptr, 1, "comm"), kind,
                                        _enum_value(_COOP_KINDS, group_kind, "group_kind"),
                                        _unwrap_if_constexpr(barrier_index), _enum_value(_MEMORY_ORDERS, order, "order"),
                                        peer_distance)

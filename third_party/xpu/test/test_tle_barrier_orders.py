@@ -17,19 +17,17 @@ from triton.backends.xpu import distributed
 def _orders(ctx, mesh: tl.constexpr, KIND: tl.constexpr, ORDER: tl.constexpr):
     for channel in tl.static_range(2):
         if tl.program_id(0) == channel:
-            tle.distributed_barrier(mesh, device_dptr=ctx, space="device",
-                                    barrier_kind=KIND, barrier_index=channel, order=ORDER)
+            tle.distributed_barrier(mesh, device_dptr=ctx, space="device", barrier_kind=KIND, barrier_index=channel,
+                                    order=ORDER)
             if KIND == "arrive" or KIND == "rendezvous_arrive":
-                tle.distributed_barrier(mesh, device_dptr=ctx, space="device",
-                                        barrier_kind="wait", barrier_index=channel, order="acquire")
+                tle.distributed_barrier(mesh, device_dptr=ctx, space="device", barrier_kind="wait",
+                                        barrier_index=channel, order="acquire")
 
 
 @triton.jit
 def _exchange(ctx, mesh: tl.constexpr, DISTANCE: tl.constexpr):
-    tle.distributed_barrier(mesh, device_dptr=ctx, space="device",
-                            barrier_kind="peer_ready", peer_distance=DISTANCE)
-    tle.distributed_barrier(mesh, device_dptr=ctx, space="device",
-                            barrier_kind="peer_done", peer_distance=DISTANCE)
+    tle.distributed_barrier(mesh, device_dptr=ctx, space="device", barrier_kind="peer_ready", peer_distance=DISTANCE)
+    tle.distributed_barrier(mesh, device_dptr=ctx, space="device", barrier_kind="peer_done", peer_distance=DISTANCE)
 
 
 def run(pool):
@@ -37,12 +35,12 @@ def run(pool):
         buf = torch.empty(131072, device="cuda", dtype=torch.float16)
     ctx = tle.create_dist_tensor(buf)
     mesh = tle.device_mesh(tle.MeshConfig(device=dist.get_world_size()))
-    names = {"sync": "BarrierSync", "sync_remote": "BarrierRemoteSync",
-             "rendezvous": "Rendezvous", "arrive": "BarrierArrive",
-             "rendezvous_arrive": "RendezvousArrive"}
+    names = {
+        "sync": "BarrierSync", "sync_remote": "BarrierRemoteSync", "rendezvous": "Rendezvous", "arrive":
+        "BarrierArrive", "rendezvous_arrive": "RendezvousArrive"
+    }
     orders = {"relaxed": 1, "acquire": 2, "release": 3, "acq_rel": 4}
-    cases = [(kind, order) for kind in names for order in orders
-             if not kind.endswith("arrive") or order == "release"]
+    cases = [(kind, order) for kind in names for order in orders if not kind.endswith("arrive") or order == "release"]
     # Check the actual device ABI before linking and inlining the calls.
     link = distributed.link_flagcx_device_ir
     seen = set()
@@ -60,14 +58,14 @@ def run(pool):
             for distance in range(1, dist.get_world_size()):
                 if i == 0:
                     exchanges.clear()
-                _exchange[(1,)](ctx, mesh, distance, num_warps=4)
+                _exchange[(1, )](ctx, mesh, distance, num_warps=4)
                 if i == 0:
                     torch.cuda.synchronize()
                     assert exchanges == {(distance, 0), (distance, 1)}, exchanges
             for kind, order in cases:
                 if i == 0:
                     seen.clear()
-                _orders[(2,)](ctx, mesh, kind, order, num_warps=4)
+                _orders[(2, )](ctx, mesh, kind, order, num_warps=4)
                 if i == 0:
                     torch.cuda.synchronize()
                     expected = {(names[kind], orders[order])}
@@ -76,7 +74,8 @@ def run(pool):
                     assert seen == expected, (kind, order, seen, expected)
     torch.cuda.synchronize()
     if dist.get_rank() == 0:
-        print(f"PASS {len(cases)} order checks, {dist.get_world_size() - 1} distances, two channels, 101 repeats", flush=True)
+        print(f"PASS {len(cases)} order checks, {dist.get_world_size() - 1} distances, two channels, 101 repeats",
+              flush=True)
 
 
 if __name__ == "__main__":
