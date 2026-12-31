@@ -50,3 +50,31 @@ You can then test your installation by running the tests:
 
       # Or, to run tests without a GPU
       make test-nogpu
+
++++++++++++++++++++++++
+LLVM download settings
++++++++++++++++++++++++
+
+For the automatic, revision-pinned LLVM archive download, set
+``FLAGTREE_LLVM_MIRROR`` to a trusted HTTP(S) directory serving the same
+archive filenames as the default LLVM distribution server:
+
+.. code-block:: bash
+
+      export FLAGTREE_LLVM_MIRROR=https://mirror.example.org/llvm-builds
+      pip install -e .
+
+Leave the variable unset to use the default server. It does not change the
+pinned LLVM revision, the cache identity, or custom LLVM/offline build options.
+Only use a mirror you trust to serve the original archive.
+
+The downloader reports bytes received, transfer speed, and (when the size
+is known) percentage and estimated remaining time. Interrupted downloads
+are kept under ``$TRITON_HOME/.triton/llvm-downloads`` (or under
+``~/.triton/llvm-downloads`` by default). On the next build, the downloader
+resumes only when the server provides a matching strong ETag and byte
+range; otherwise it downloads the archive again. The partial archive is
+not extracted. Completed archives are removed after extraction. Allow disk
+space for both the downloaded archive and its extracted contents. As with
+other build caches, use separate ``TRITON_HOME`` directories for concurrent
+independent builds.

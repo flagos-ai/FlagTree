@@ -14,6 +14,7 @@ include CMakeLists.txt
 include LICENSE
 include Makefile
 include python/build_helpers.py
+include python/setup_tools/llvm_download.py
 include python/requirements.txt
 include python/test-requirements.txt
 prune python/triton/backends/*
