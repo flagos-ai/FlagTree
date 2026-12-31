@@ -1,6 +1,7 @@
 #pragma once
 #include "third_party/hcu/include/Analysis/AxisInfoExt.h"
 #include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
+#include "triton/Tools/LayoutUtils.h"
 #include "llvm/Support/JSON.h"
 #include <cstdlib>
 
@@ -71,7 +72,7 @@ inline StringRef exchange(const LinearLayout &src, const LinearLayout &dst,
   return covered(false) ? "cross_lane" : "cross_wave";
 }
 
-inline bool canRebuildAddress(Value v, unsigned depth = 0) {
+inline bool canRebuildAddress(Value v, bool guardedRows, unsigned depth = 0) {
   if (!isa<RankedTensorType>(v.getType()))
     return true;
   Operation *op = v.getDefiningOp();
@@ -81,12 +82,15 @@ inline bool canRebuildAddress(Value v, unsigned depth = 0) {
     auto value = dyn_cast<DenseElementsAttr>(c.getValue());
     return value && value.isSplat();
   }
+  // A guarded row index may select row zero before forming a pointer.
+  // Visit both arms; never look through a tensor load or an unknown op.
   if (!isa<AddPtrOp, SplatOp, MakeRangeOp, ExpandDimsOp, BroadcastOp,
            gpuir::ConvertLayoutOp, arith::AddIOp, arith::MulIOp, arith::ExtSIOp,
-           arith::ExtUIOp>(op))
+           arith::ExtUIOp>(op) &&
+      !(guardedRows && isa<arith::SelectOp, arith::CmpIOp, arith::AndIOp>(op)))
     return false;
   return llvm::all_of(op->getOperands(), [&](Value operand) {
-    return canRebuildAddress(operand, depth + 1);
+    return canRebuildAddress(operand, guardedRows, depth + 1);
   });
 }
 
@@ -113,7 +117,6 @@ inline OperandPlan analyzeOperand(Value value, unsigned side, unsigned reuse,
                                   HCU::ModuleAxisInfoAnalysis &axis) {
   OperandPlan p(side == 0 ? OperandRole::A : OperandRole::B);
   p.crossWaveReuse = reuse;
-  auto cvt = value.getDefiningOp<gpuir::ConvertLayoutOp>();
   auto ty = dyn_cast<RankedTensorType>(value.getType());
   if (!ty || ty.getRank() != 2 || !isa<Float8E4M3FNType>(ty.getElementType()))
     return p;
@@ -121,6 +124,14 @@ inline OperandPlan analyzeOperand(Value value, unsigned side, unsigned reuse,
   if (!enc || enc.getOpIdx() != side)
     return p;
   p.mmaLayout = gpuir::toLinearLayout(ty);
+  // In B @ A.T the private load is still in [M,K] coordinates. The
+  // transpose is a register view, so plan the load in its source layout.
+  auto trans = value.getDefiningOp<TransOp>();
+  if (trans && (reuse != 1 || !trans->hasOneUse() ||
+                trans.getOrder() != ArrayRef<int32_t>{1, 0}))
+    return p;
+  auto cvt =
+      (trans ? trans.getSrc() : value).getDefiningOp<gpuir::ConvertLayoutOp>();
   if (!cvt)
     return p;
   auto ld = cvt.getSrc().getDefiningOp<LoadOp>();
@@ -136,10 +147,21 @@ inline OperandPlan analyzeOperand(Value value, unsigned side, unsigned reuse,
   p.conversion = cvt;
   p.load = ld;
   p.loadLayout = gpuir::toLinearLayout(srcTy);
-  p.existingExchange = exchange(*p.loadLayout, *p.mmaLayout, ctx);
+  auto target = *p.mmaLayout;
+  if (trans) {
+    target = transposeLinearLayout(target, trans.getOrder());
+    if (gpuir::toLinearLayout(cast<RankedTensorType>(cvt.getType())) != target)
+      return p;
+  }
+  p.existingExchange = exchange(*p.loadLayout, target, ctx);
   p.requiresLaneShuffle = p.existingExchange == "cross_lane";
-  p.requiresLayoutConversion = *p.loadLayout != *p.mmaLayout;
-  unsigned k = 1 - side;
+  p.requiresLayoutConversion = *p.loadLayout != target;
+  // Preserve wave-local transposes. They need no shared scratch space.
+  if (trans && p.existingExchange != "cross_wave") {
+    p.reason = "no_cross_wave_transpose";
+    return p;
+  }
+  unsigned k = trans ? side : 1 - side;
   p.contiguity = info->getContiguity(k);
   p.alignment = info->getDivisibility(k);
   auto reg = StringAttr::get(ctx, "register");
@@ -147,7 +169,7 @@ inline OperandPlan analyzeOperand(Value value, unsigned side, unsigned reuse,
   unsigned width = enc.getKWidth();
   unsigned limit = std::min({16u, p.contiguity, p.alignment});
   if (!ld->hasOneUse() || !cvt->hasOneUse() || ld.getMask() || ld.getOther() ||
-      ld.getIsVolatile() || !canRebuildAddress(ld.getPtr())) {
+      ld.getIsVolatile() || !canRebuildAddress(ld.getPtr(), bool(trans))) {
     p.reason = "unproven_address_or_use";
     return p;
   }
@@ -158,21 +180,21 @@ inline OperandPlan analyzeOperand(Value value, unsigned side, unsigned reuse,
     p.reason = "cross_wave_reuse";
     return p;
   }
-  if ((width != 8 && width != 16) || limit < width || ty.getDimSize(k) % 32 ||
-      p.mmaLayout->getInDimSize(reg) < width) {
+  if ((width != 8 && width != 16) || limit < width ||
+      srcTy.getDimSize(k) % 32 || p.mmaLayout->getInDimSize(reg) < width) {
     p.reason = "unsupported_vector";
     return p;
   }
   // A vector must already be contiguous in the consuming lane. With
   // kWidth=8 the next K bit can belong to the lane, not the register.
   for (unsigned i = 0; (1u << i) < width; ++i) {
-    auto xy = p.mmaLayout->getBasis(reg, i);
-    if (xy[k] != (1 << i) || xy[side] != 0) {
+    auto xy = target.getBasis(reg, i);
+    if (xy[k] != (1 << i) || xy[1 - k] != 0) {
       p.reason = "fragment_not_contiguous";
       return p;
     }
   }
-  p.loadLayout = p.mmaLayout;
+  p.loadLayout = std::move(target);
   p.ldsBytes = 0;
   p.vectorBytes = width;
   p.path = TransferPath::Private;

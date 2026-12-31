@@ -95,6 +95,42 @@ def test_private_fp8(gfx938, m, n, wm, pack):
     assert "hcug.buffer_load_to_local" in f.asm["ttgir"]
 
 
+@triton.jit
+def _transposed_private(A, B, C, rows, K: tl.constexpr, STRIDE: tl.constexpr, GUARDED: tl.constexpr):
+    i = tl.arange(0, 128)
+    j = tl.arange(0, 128)
+    row = tl.where(i < rows, i, 0) if GUARDED else i
+    acc = tl.full((128, 128), 0., tl.float32)
+    for tile in range(K // 128):
+        k = tile * 128 + tl.arange(0, 128)
+        a = tl.load(A + row[:, None] * (K * STRIDE) + k[None, :] * STRIDE)
+        b = tl.load(B + j[:, None] * K + k[None, :])
+        acc = tl.dot(b, tl.trans(a), acc)
+    tl.store(C + j[:, None] * 128 + i[None, :], acc)
+
+
+@pytest.mark.parametrize("rows,stride", [(128, 1), (105, 1), (105, 2)])
+def test_transposed_private(gfx938, rows, stride):
+    k = 512
+    a = torch.randn((rows, k * stride), device="cuda").to(torch.float8_e4m3fn)
+    b = torch.randn((128, k), device="cuda").to(torch.float8_e4m3fn)
+    c = torch.empty((128, 128), device="cuda", dtype=torch.float32)
+    f = _transposed_private[(1, )](a, b, c, rows, k, stride, rows != 128, num_warps=4, num_stages=1, kpack=2,
+                                  fp8_warps_m=1, fold_load_to_dot_operand=True)
+    ref = b.cpu().float() @ a.cpu().float()[:, ::stride].T
+    torch.testing.assert_close(c.cpu()[:, :rows], ref, atol=.01, rtol=.01)
+    if rows < 128:
+        torch.testing.assert_close(c.cpu()[:, rows:], ref[:, :1].expand(-1, 128 - rows), atol=.01, rtol=.01)
+
+    # A is consumed as the RHS of B @ A.T. Only the contiguous case can
+    # bypass the original cross-wave conversion.
+    ir = f.asm["ttgir"]
+    load = re.search(r"(%[\w]+) = hcug.buffer_load %A\[", ir)
+    assert load
+    direct = re.search(rf"tt.trans {re.escape(load[1])} ", ir)
+    assert bool(direct) == (stride == 1)
+
+
 @pytest.mark.parametrize("m,bk,pack,suffix", [(16, 64, 1, ""), (32, 64, 2, "x2"), (32, 256, 1, "x2"),
                                               (32, 128, 2, "x4")])
 def test_direct_width(gfx938, m, bk, pack, suffix):
