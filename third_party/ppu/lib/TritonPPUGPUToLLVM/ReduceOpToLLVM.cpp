@@ -24,22 +24,23 @@
 #include "BarrierUtility.h"
 #include "PatternTritonGPUOpToLLVM.h"
 #include "TargetInfo.h"
-#include "lib/Conversion/TritonGPUToLLVM/ReduceOpToLLVMBase.h"
+#include "lib/Conversion/TritonGPUToLLVM/ReduceScanCommon.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/IR/BuiltinOps.h"
 #include "mlir/Interfaces/ControlFlowInterfaces.h"
 #include "mlir/Interfaces/FunctionInterfaces.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Support/LLVM.h"
 #include "triton/Analysis/Allocation.h"
-#include "triton/Analysis/Membar.h"
 #include "triton/Analysis/Utility.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/Support/MathExtras.h"
 #include <algorithm>
@@ -285,13 +286,15 @@ getDisjointReduceSubgroupSig(triton::ReduceOp op, ReduceOpHelper &helper,
   return sig;
 }
 
-struct PPUReduceOpConversion : public ReduceOpConversionBase {
+struct PPUReduceOpConversion
+    : public ConvertTritonGPUReduceScanToLLVMPattern<triton::ReduceOp> {
 public:
   PPUReduceOpConversion(LLVMTypeConverter &typeConverter,
                         const ppu::TargetInfo &targetInfo,
                         PatternBenefit benefit)
-      : ReduceOpConversionBase(typeConverter, targetInfo, benefit),
-        ppuTargetInfo(targetInfo) {}
+      : ConvertTritonGPUReduceScanToLLVMPattern<triton::ReduceOp>(typeConverter,
+                                                                  benefit),
+        targetInfo(targetInfo) {}
 
   LogicalResult
   matchAndRewrite(triton::ReduceOp op, OpAdaptor adaptor,
@@ -313,8 +316,8 @@ public:
     reduceWithinWarps(helper, accs, rewriter);
 
     SmallVector<unsigned> opBaseAligns;
-    SmallVector<Value> smemBases = getSmemBases(
-        op, product<unsigned>(smemShape), rewriter, targetInfo, &opBaseAligns);
+    SmallVector<Value> smemBases = getPPUSmemBasesAndAligns(
+        op, product<unsigned>(smemShape), rewriter, opBaseAligns);
     storeWarpReduceToSharedMemory(helper, accs, indices, smemBases, rewriter);
     syncInterWarp(rewriter, loc, op);
     directGatherAndPackResult(helper, smemShape, smemBases, opBaseAligns,
@@ -323,7 +326,205 @@ public:
   }
 
 private:
-  const ppu::TargetInfo &ppuTargetInfo;
+  const ppu::TargetInfo &targetInfo;
+
+  void accumulate(Location loc, ConversionPatternRewriter &rewriter,
+                  Region &combineOp, SmallVector<Value> &acc, ValueRange cur,
+                  Value pred = {}) const {
+    auto results = applyCombineOp(loc, rewriter, combineOp, acc, cur, pred);
+    if (acc.size() < results.size())
+      acc.resize(results.size());
+    for (unsigned i = 0; i < acc.size(); ++i)
+      acc[i] = results[i];
+  }
+
+  SmallVector<SmallVector<Value>>
+  unpackInputs(Location loc, triton::ReduceOp op, OpAdaptor adaptor,
+               ConversionPatternRewriter &rewriter) const {
+    auto types = op.getInputTypes();
+    auto operands = adaptor.getOperands();
+    unsigned srcElems = getTotalElemsPerThread(types[0]);
+    SmallVector<SmallVector<Value>> srcValues(srcElems);
+    for (unsigned i = 0; i < op.getNumOperands(); ++i) {
+      auto values = unpackLLElements(loc, operands[i], rewriter);
+      assert(values.size() == srcValues.size());
+      for (unsigned j = 0; j < srcValues.size(); ++j)
+        srcValues[j].push_back(values[j]);
+    }
+    return srcValues;
+  }
+
+  void reduceWithinThreads(
+      ReduceOpHelper &helper, SmallVector<SmallVector<Value>> &srcValues,
+      std::map<SmallVector<unsigned>, SmallVector<Value>> &accs,
+      std::map<SmallVector<unsigned>, SmallVector<Value>> &indices,
+      ConversionPatternRewriter &rewriter) const {
+    triton::ReduceOp op = helper.getOperation();
+    RankedTensorType operandType = op.getInputTypes()[0];
+    SmallVector<SmallVector<unsigned>> offsets =
+        emitOffsetForLayout(helper.getSrcLayout(), operandType);
+
+    llvm::MapVector<ArrayRef<unsigned>, int> uniqueOffsets;
+    for (int i = 0; i < static_cast<int>(offsets.size()); ++i)
+      uniqueOffsets.insert({offsets[i], i});
+
+    auto *combineOp = &op.getCombineOp();
+    auto srcIndices = emitIndices(op.getLoc(), rewriter, targetInfo,
+                                  helper.getSrcLayout(), operandType, true);
+    for (const auto &[_, i] : uniqueOffsets) {
+      SmallVector<unsigned> key = offsets[i];
+      key[op.getAxis()] = 0;
+      bool isFirst = accs.find(key) == accs.end();
+      accumulate(op.getLoc(), rewriter, *combineOp, accs[key], srcValues[i]);
+      if (isFirst)
+        indices[key] = srcIndices[i];
+    }
+  }
+
+  void warpReduce(ConversionPatternRewriter &rewriter, Location loc,
+                  SmallVector<Value> &acc, triton::ReduceOp op,
+                  unsigned numLaneToReduce, unsigned interleave,
+                  Value pred = {}) const {
+    if (targetInfo.warpReduce(rewriter, loc, acc, op, numLaneToReduce,
+                              interleave))
+      return;
+
+    for (unsigned N = numLaneToReduce / 2; N > 0; N >>= 1) {
+      SmallVector<Value> shfl(acc.size());
+      for (unsigned i = 0; i < acc.size(); ++i)
+        shfl[i] = targetInfo.shuffleXor(rewriter, loc, acc[i], N * interleave);
+      accumulate(op.getLoc(), rewriter, op.getCombineOp(), acc, shfl, pred);
+    }
+  }
+
+  void
+  reduceWithinWarps(ReduceOpHelper &helper,
+                    std::map<SmallVector<unsigned>, SmallVector<Value>> &accs,
+                    ConversionPatternRewriter &rewriter) const {
+    triton::ReduceOp op = helper.getOperation();
+    unsigned sizeIntraWarps = helper.getIntraWarpSizeWithUniqueData();
+    unsigned threadOffsetOnReductionAxis =
+        helper.getThreadOffsetOnReductionAxis();
+    for (auto &it : accs)
+      warpReduce(rewriter, op.getLoc(), it.second, op, sizeIntraWarps,
+                 threadOffsetOnReductionAxis);
+  }
+
+  // Compute PPU scratch base pointers and provable byte alignments in a single
+  // deterministic layout pass (bitwidth descending, operand index ascending)
+  // shared by both the inter-warp store and direct vector gather loads.
+  SmallVector<Value>
+  getPPUSmemBasesAndAligns(triton::ReduceOp op, unsigned elems,
+                           ConversionPatternRewriter &rewriter,
+                           SmallVectorImpl<unsigned> &opBaseAligns) const {
+    unsigned numOps = op.getNumOperands();
+    if (numOps == 0) {
+      opBaseAligns.clear();
+      return {};
+    }
+
+    auto loc = op.getLoc();
+    auto b = TritonLLVMOpBuilder(loc, rewriter);
+    SmallVector<unsigned> indices(numOps);
+    std::iota(indices.begin(), indices.end(), 0);
+    auto elemTypes = op.getElementTypes();
+    std::sort(indices.begin(), indices.end(), [&](unsigned i, unsigned j) {
+      unsigned bwI = elemTypes[i].getIntOrFloatBitWidth();
+      unsigned bwJ = elemTypes[j].getIntOrFloatBitWidth();
+      if (bwI != bwJ)
+        return bwI > bwJ;
+      return i < j;
+    });
+
+    auto basePtr =
+        LLVM::getSharedMemoryBase(loc, rewriter, targetInfo, op.getOperation());
+
+    // Starting alignment comes from `global_smem` (created with 16-byte
+    // alignment in TritonGPUToLLVM.cpp::initSharedMemory) intersected with
+    // this op's `allocation.offset` (128-byte aligned in Allocation.cpp,
+    // including device-function call-site frames).
+    unsigned curAlign = 1;
+    if (auto mod = op->getParentOfType<ModuleOp>()) {
+      if (auto globalBase = mod.lookupSymbol<LLVM::GlobalOp>("global_smem")) {
+        if (auto align = globalBase.getAlignment())
+          curAlign = static_cast<unsigned>(*align);
+      }
+    }
+    if (auto func = op->getParentOfType<FunctionOpInterface>();
+        func && !triton::isKernel(func)) {
+      curAlign = std::gcd(curAlign, 128u);
+    }
+    if (auto offsetAttr = op->getAttrOfType<IntegerAttr>("allocation.offset")) {
+      uint64_t offset = offsetAttr.getValue().getZExtValue();
+      if (offset != 0)
+        curAlign = static_cast<unsigned>(std::gcd<uint64_t>(curAlign, offset));
+    }
+
+    opBaseAligns.assign(numOps, 1);
+    SmallVector<Value> smemBases(numOps);
+    for (unsigned i = 0; i < numOps; ++i) {
+      unsigned idx = indices[i];
+      if (i == 0) {
+        smemBases[idx] = basePtr;
+      } else {
+        unsigned prevIdx = indices[i - 1];
+        smemBases[idx] = b.gep(basePtr.getType(), getElementType(op, prevIdx),
+                               smemBases[prevIdx], b.i32_val(elems));
+      }
+      opBaseAligns[idx] = curAlign;
+      unsigned elemBytes =
+          (getElementType(op, idx).getIntOrFloatBitWidth() + 7) / 8;
+      curAlign = std::gcd(curAlign, elems * elemBytes);
+    }
+    return smemBases;
+  }
+
+  void storeWarpReduceToSharedMemory(
+      ReduceOpHelper &helper,
+      std::map<SmallVector<unsigned>, SmallVector<Value>> &accs,
+      std::map<SmallVector<unsigned>, SmallVector<Value>> &indices,
+      SmallVector<Value> &smemBases,
+      ConversionPatternRewriter &rewriter) const {
+    triton::ReduceOp op = helper.getOperation();
+    Location loc = op.getLoc();
+    auto b = TritonLLVMOpBuilder(loc, rewriter);
+    auto srcLayout = mlir::cast<triton::gpu::DistributedEncodingTrait>(
+        helper.getSrcLayout());
+    auto [laneId, warpId] = getLaneAndWarpId(rewriter, loc);
+    unsigned axis = op.getAxis();
+    auto smemShape = helper.getScratchRepShape();
+
+    auto srcShape = helper.getSrcShape();
+    auto kLane = rewriter.getStringAttr("lane");
+    auto [multiDimLaneId, isRepresentativeLane] =
+        delinearize(rewriter, loc, srcLayout, srcShape, kLane, laneId);
+    auto kWarp = rewriter.getStringAttr("warp");
+    auto [multiDimWarpId, isRepresentativeWarp] =
+        delinearize(rewriter, loc, srcLayout, srcShape, kWarp, warpId);
+
+    Value laneIdAxis = multiDimLaneId[axis];
+    Value laneZero = b.icmp_eq(laneIdAxis, b.i32_val(0));
+    Value write =
+        b.and_(b.and_(isRepresentativeLane, isRepresentativeWarp), laneZero);
+
+    Value warpIdAxis = multiDimWarpId[axis];
+    auto smemOrder = helper.getOrderWithAxisAtBeginning();
+    for (auto &it : accs) {
+      const SmallVector<unsigned> &key = it.first;
+      SmallVector<Value> &acc = it.second;
+
+      SmallVector<Value> writeIdx = indices[key];
+      writeIdx[axis] = warpIdAxis;
+      Value writeOffset =
+          linearize(rewriter, loc, writeIdx, smemShape, smemOrder);
+      for (unsigned i = 0; i < op.getNumOperands(); ++i) {
+        auto elemTy = getElementType(op, i);
+        Value writePtr =
+            b.gep(smemBases[i].getType(), elemTy, smemBases[i], writeOffset);
+        targetInfo.storeShared(rewriter, loc, writePtr, acc[i], write);
+      }
+    }
+  }
 
   // Only emit a subgroup barrier when planSubgroupReduceBarriers has proven
   // whole-function CFG & SMEM safety and tagged this ReduceOp.
@@ -336,8 +537,8 @@ private:
         auto b = TritonLLVMOpBuilder(loc, rewriter);
         auto [laneId, warpId] = getLaneAndWarpId(rewriter, loc);
         Value subgroupId = b.lshr(warpId, b.i32_val(vals[0]));
-        if (ppuTargetInfo.subgroupBarrier(loc, rewriter, subgroupId,
-                                          static_cast<unsigned>(vals[1])))
+        if (targetInfo.subgroupBarrier(loc, rewriter, subgroupId,
+                                       static_cast<unsigned>(vals[1])))
           return;
       }
     }
@@ -586,6 +787,21 @@ void addBlameToAllCta(VerifyState &state, Operation *downgradedOp) {
     blame.insert(downgradedOp);
 }
 
+// Matches shared MemDescType and address-space-3 Triton pointers (scalar,
+// tensor pointer, or tensor of pointers) for conservative SMEM tracking when
+// an op's explicit memory effect lacks a local Allocation buffer ID.
+bool isSharedMemoryValue(Value value) {
+  Type type = value.getType();
+  if (auto memDesc = dyn_cast<triton::gpu::MemDescType>(type))
+    return isa_and_nonnull<triton::gpu::SharedMemorySpaceAttr>(
+        memDesc.getMemorySpace());
+  if (auto tensor = dyn_cast<RankedTensorType>(type))
+    type = tensor.getElementType();
+  if (auto pointer = dyn_cast<triton::PointerType>(type))
+    return pointer.getAddressSpace() == 3;
+  return false;
+}
+
 void collectExplicitMemEffects(Operation *op, Allocation *alloc,
                                SmallVectorImpl<SmemInterval> &reads,
                                SmallVectorImpl<SmemInterval> &writes) {
@@ -617,7 +833,7 @@ void collectExplicitMemEffects(Operation *op, Allocation *alloc,
         addedForVal = true;
         sawAnyExplicitEffect = true;
       }
-      if (!addedForVal && (mlir::isSharedMemoryValue(val) ||
+      if (!addedForVal && (isSharedMemoryValue(val) ||
                            isa<triton::gpu::SharedMemory>(eff.getResource()))) {
         (isWrite ? writes : reads).push_back(allSharedInterval());
         sawAnyExplicitEffect = true;
@@ -643,7 +859,7 @@ void collectExplicitMemEffects(Operation *op, Allocation *alloc,
   // (e.g. async AIU copies).
   if (!sawAnyExplicitEffect) {
     auto addSharedValue = [&](Value v) {
-      if (!mlir::isSharedMemoryValue(v))
+      if (!isSharedMemoryValue(v))
         return;
       auto bufferIds = alloc->getBufferIds(v);
       bool added = false;
