@@ -4,18 +4,19 @@ from triton.clike_backends.qualcomm.hexagon_cdsp import language as tlec
 from triton.experimental.clike import clike
 
 
-@clike(vendor="qualcomm", target="hexagon_cdsp", codegen="cpp")
+@clike(vendor="qualcomm", target="hexagon_cdsp")
 def rms_norm_apply(source_ptr, stats_ptr, weight_ptr, bias_ptr, result_ptr,
-                   M, N, epsilon, TILE: tl.constexpr):
+                   M, N, epsilon):
+    TILE = tlec.num_elements(tlec.vector, tl.float32)
     workers = tlec.threads()
     vec = workers[0:4]
 
     with tlec.scope(vec) as tid:
-        for m in tl.range(M * tid // 4, M * (tid + 1) // 4):
-            zero = tlec.call("Q6_V_vzero", dtype=tlec.vector)
+        for m in tl.range(tid, M, 4):
+            zero = tlec.call("Q6_V_vzero")
             square_sum = tl.load(stats_ptr + m)
-            inverse = 1.0 / tlec.call("sqrtf", square_sum / N + epsilon, dtype=tl.float32)
-            inv = tlec.call("Q6_V_vsplat_R", tlec.bitcast(inverse, tl.int32), dtype=tlec.vector)
+            inverse = 1.0 / tlec.call("sqrtf", square_sum / N + epsilon)
+            inv = tlec.call("Q6_V_vsplat_R", tlec.bitcast(inverse, tl.int32))
 
             for start in tl.range(0, N, 4 * TILE):
                 x = tlec.array(tlec.vector, 4)
@@ -29,11 +30,11 @@ def rms_norm_apply(source_ptr, stats_ptr, weight_ptr, bias_ptr, result_ptr,
                     b[j] = tlec.to_vector(tl.load(bias_ptr + offs))
 
                 for j in tl.static_range(4):
-                    n_qf = tlec.call("Q6_Vqf32_vmpy_VsfVsf", x[j], inv, dtype=tlec.vector)
-                    w_qf = tlec.call("Q6_Vqf32_vadd_VsfVsf", w[j], zero, dtype=tlec.vector)
-                    s_qf = tlec.call("Q6_Vqf32_vmpy_Vqf32Vqf32", n_qf, w_qf, dtype=tlec.vector)
-                    r_qf = tlec.call("Q6_Vqf32_vadd_Vqf32Vsf", s_qf, b[j], dtype=tlec.vector)
-                    x[j] = tlec.call("Q6_Vsf_equals_Vqf32", r_qf, dtype=tlec.vector)
+                    n_qf = tlec.call("Q6_Vqf32_vmpy_VsfVsf", x[j], inv)
+                    w_qf = tlec.call("Q6_Vqf32_vadd_VsfVsf", w[j], zero)
+                    s_qf = tlec.call("Q6_Vqf32_vmpy_Vqf32Vqf32", n_qf, w_qf)
+                    r_qf = tlec.call("Q6_Vqf32_vadd_Vqf32Vsf", s_qf, b[j])
+                    x[j] = tlec.call("Q6_Vsf_equals_Vqf32", r_qf)
 
                 for j in tl.static_range(4):
                     offs = start + j * TILE + tl.arange(0, TILE)

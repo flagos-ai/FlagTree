@@ -27,7 +27,7 @@ from ..ir.types import (
     is_pointer,
     opaque,
 )
-from ..language.core import Threads, to_ir_type
+from ..language import Primitive, Threads, to_ir_type
 
 
 class ParseError(Exception):
@@ -92,7 +92,7 @@ class ASTParser:
         self.env: dict[str, Any] = dict(constexprs)
 
         names = [a.arg for a in tree.args.args if a.arg in signature]
-        module = Module({"vendor": self.backend.vendor, "target": self.backend.target, "codegen": self.backend.codegen_name})
+        module = Module({"vendor": self.backend.vendor, "target": self.backend.target})
         func = ops.make_func(fn.__name__, [signature[n] for n in names], arg_names=names)
         module.body.append(func)
         for name, arg in zip(names, ops.func_arguments(func)):
@@ -268,8 +268,23 @@ class ASTParser:
         return isinstance(value, Value) and isinstance(value.type, RefType)
 
     @classmethod
+    def _is_array_ref(cls, value: Any) -> bool:
+        return cls._is_ref(value) and isinstance(value.type.value, ArrayType)
+
+    @classmethod
     def _carriable(cls, value: Any) -> bool:
         return not cls._is_ref(value) and not isinstance(value, Threads)
+
+    def pointer(self, v: Any) -> Value:
+        """A pointer value. A 1-D array reference decays like a C array."""
+        if self._is_ref(v) and isinstance(v.type.value, ArrayType):
+            if len(v.type.value.shape) != 1:
+                raise ParseError("only a 1-D array can be used as a pointer")
+            return ops.addr(self.b, v)
+        value = self.value(v)
+        if not is_pointer(value.type) and not isinstance(value.type, PtrType):
+            raise ParseError(f"expected a pointer, got {value.type}")
+        return value
 
     def value(self, v: Any, ty: Optional[Type] = None) -> Value:
         if isinstance(v, Value):
@@ -301,14 +316,14 @@ class ASTParser:
     def binary(self, node: ast.AST, op: str, lhs: Any, rhs: Any) -> Any:
         if _is_const(lhs) and _is_const(rhs):
             return _FOLD[op](lhs, rhs)
-        if isinstance(lhs, Value) and is_pointer(lhs.type):
+        if self._is_array_ref(lhs) or (isinstance(lhs, Value) and is_pointer(lhs.type)):
             if op == "sub":
                 rhs = self.negate(rhs)
             elif op != "add":
                 self.error(node, f"unsupported pointer operation {op}")
-            return ops.addptr(self.b, lhs, self.value(rhs))
-        if isinstance(rhs, Value) and is_pointer(rhs.type) and op == "add":
-            return ops.addptr(self.b, rhs, self.value(lhs))
+            return ops.addptr(self.b, self.pointer(lhs), self.value(rhs))
+        if op == "add" and (self._is_array_ref(rhs) or (isinstance(rhs, Value) and is_pointer(rhs.type))):
+            return ops.addptr(self.b, self.pointer(rhs), self.value(lhs))
         a, c = self.promote(lhs, rhs, float_result=op == "div")
         return ops.binary(self.b, op, a, c)
 
@@ -463,7 +478,7 @@ class ASTParser:
         return args[i] if i < len(args) else kwargs.get(key)
 
     def call_tl_load(self, node, args, kwargs, **_):
-        ptr = self.value(self.expr(self._arg(args, kwargs, 0, "pointer")))
+        ptr = self.pointer(self.expr(self._arg(args, kwargs, 0, "pointer")))
         mask = self._arg(args, kwargs, 1, "mask")
         other = self._arg(args, kwargs, 2, "other")
         mask_v = self.value(self.expr(mask)) if mask is not None else None
@@ -473,7 +488,7 @@ class ASTParser:
         return ops.load(self.b, ptr, mask_v, other_v)
 
     def call_tl_store(self, node, args, kwargs, **_):
-        ptr = self.value(self.expr(self._arg(args, kwargs, 0, "pointer")))
+        ptr = self.pointer(self.expr(self._arg(args, kwargs, 0, "pointer")))
         raw = self.expr(self._arg(args, kwargs, 1, "value"))
         value = self.value(raw, None if isinstance(raw, Value) else element_type(ptr.type).pointee)
         mask = self._arg(args, kwargs, 2, "mask")
@@ -502,25 +517,77 @@ class ASTParser:
         v = self.expr(args[0])
         return float(v) if _is_const(v) else ops.cast(self.b, v, f32)
 
-    def call_tlec_call(self, node, args, kwargs, statement=False, **_):
+    def call_tlec_call(self, node, args, kwargs, **_):
+        if not args:
+            self.error(node, "tlec.call needs a callee")
+        unknown = set(kwargs) - {"dtype", "pure"}
+        if unknown:
+            self.error(node, f"unsupported tlec.call argument {sorted(unknown)[0]}")
         callee = self.constant(args[0])
-        operands = [self.value(self.expr(a)) for a in args[1:]]
+        if not isinstance(callee, str) or not callee:
+            self.error(node, "tlec.call callee must be a string")
+        signature = self.backend.calls.get(callee)
+        if not isinstance(signature, Primitive):
+            self.error(node, f"unregistered call {callee!r}")
+        if len(args) - 1 != len(signature.args):
+            self.error(node, f"{callee} expects {len(signature.args)} arguments, got {len(args) - 1}")
+        operands = [self.match_arg(node, self.expr(arg), expected)
+                    for arg, expected in zip(args[1:], signature.args)]
+        result = signature.result
         if "dtype" in kwargs:
             dtype_node = kwargs["dtype"]
-            result = None if isinstance(dtype_node, ast.Constant) and dtype_node.value is None \
+            given = None if isinstance(dtype_node, ast.Constant) and dtype_node.value is None \
                 else self.dtype(dtype_node)
-        else:
-            result = None if statement else opaque
+            if given != result:
+                self.error(node, f"{callee} returns {result}, not {given}")
         pure = self.constant(kwargs["pure"]) if "pure" in kwargs else False
         op = ops.call(self.b, callee, operands, result, pure)
         return op.result if result is not None else None
 
+    def match_arg(self, node, raw: Any, expected: Type) -> Value:
+        if _is_const(raw) and not isinstance(raw, str):
+            return self.value(raw, expected)
+        value = self.value(raw)
+        if value.type == expected:
+            return value
+        if isinstance(value.type, ScalarType) and isinstance(expected, ScalarType):
+            return ops.cast(self.b, value, expected)
+        self.error(node, f"expected {expected}, got {value.type}")
+
     def call_tlec_array(self, node, args, kwargs, name="", **_):
+        if not args:
+            self.error(node, "tlec.array needs an element type")
+        unknown = set(kwargs) - {"align", "static"}
+        if unknown:
+            self.error(node, f"unsupported tlec.array argument {sorted(unknown)[0]}")
         element = self.dtype(args[0])
-        shape = tuple(self.constant(a) for a in args[1:])
+        if len(args) < 2:
+            self.error(node, "tlec.array needs at least one dimension")
+        shape: list[Optional[int]] = []
+        extents = []
+        for arg in args[1:]:
+            raw = self.expr(arg)
+            if _is_const(raw):
+                if not isinstance(raw, int) or isinstance(raw, bool) or raw <= 0:
+                    self.error(node, f"array extent must be a positive integer, got {raw!r}")
+                shape.append(raw)
+                continue
+            extent = self.value(raw)
+            if not isinstance(extent.type, ScalarType) or not extent.type.is_int:
+                self.error(node, f"array extent must be a scalar integer, got {extent.type}")
+            shape.append(None)
+            extents.append(extent)
+        if extents and len(shape) != 1:
+            self.error(node, "a dynamic array must be 1-D")
         align = self.constant(kwargs["align"]) if "align" in kwargs else 0
         static = self.constant(kwargs["static"]) if "static" in kwargs else False
-        return ops.var(self.b, name or "buf", ArrayType(element, shape), align=align, static=static)
+        if extents and static:
+            self.error(node, "a dynamic array cannot be static")
+        try:
+            return ops.var(self.b, name or "buf", ArrayType(element, tuple(shape)),
+                           align=align, static=static, extents=extents)
+        except (TypeError, ValueError) as exc:
+            self.error(node, str(exc))
 
     def call_tlec_bitcast(self, node, args, kwargs, **_):
         return ops.bitcast(self.b, self.value(self.expr(args[0])), self.dtype(args[1]))
@@ -541,6 +608,19 @@ class ASTParser:
         element = self.dtype(args[1])
         shape = tuple(self.constant(a) for a in args[2:])
         return ops.from_native(self.b, self.value(self.expr(args[0])), TensorType(shape, element))
+
+    def call_tlec_num_elements(self, node, args, kwargs, **_):
+        if len(args) != 2 or kwargs:
+            self.error(node, "tlec.num_elements takes a vector type and an element dtype")
+        vector = self.expr(args[0])
+        expected = getattr(self.backend.language, "vector", None)
+        if expected is None or vector != expected:
+            self.error(node, "tlec.num_elements expects the backend vector type")
+        element = self.dtype(args[1])
+        width = self.backend.vector_bytes
+        if not width or not isinstance(element, ScalarType) or not element.bits or (width * 8) % element.bits:
+            self.error(node, f"{element} does not fit in a {width}-byte vector")
+        return (width * 8) // element.bits
 
     def call_tlec_threads(self, node, args, kwargs, **_):
         if len(args) > 1 or kwargs:

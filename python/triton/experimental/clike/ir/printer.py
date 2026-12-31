@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .core import Block, Module, Operation, Value
+from .ir import Block, Module, Operation, Value
 from .types import StructType, Type, structs_in
 
 

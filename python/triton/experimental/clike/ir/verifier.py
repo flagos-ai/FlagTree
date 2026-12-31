@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Callable, Optional
 
-from .core import BlockArgument, Module, Operation, OpResult, Value
+from .ir import BlockArgument, Module, Operation, OpResult, Value
 
 
 class VerificationError(Exception):

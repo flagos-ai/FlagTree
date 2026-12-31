@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Any, Optional, Sequence
 
 from .builder import Builder
-from .core import Block, Operation, Value
+from .ir import Block, Operation, Value
 from .types import (
     ArrayType,
     OpaqueType,
@@ -468,24 +468,52 @@ def _storage_attrs(name: str, align: int, init: Any, attrs: dict[str, Any]) -> d
 
 
 def var(b: Builder, name: str, type: Type, align: int = 0, init: Any = None, static: bool = False,
-        **attrs: Any) -> Value:
+        extents: Sequence[Value] = (), **attrs: Any) -> Value:
     """Declare a local variable and return a reference to it.
 
     ``init`` is a compile-time initializer: a literal, a list for arrays,
     or a dict of fields for structs. An empty list or dict zero-initializes.
+    ``extents`` supplies one scalar integer per runtime array dimension.
     """
+    extents = list(extents)
+    _check_extents(type, extents, static=static, init=init)
     storage = _storage_attrs(name, align, init, attrs)
     if static:
         storage["static"] = True
-    ref = b.create(VAR, result_types=[RefType(type)], attrs=storage).result
+    ref = b.create(VAR, extents, [RefType(type)], attrs=storage).result
     ref.name_hint = name
     return ref
 
 
 def make_global(name: str, type: Type, align: int = 0, init: Any = None, **attrs: Any) -> Operation:
     """A module-level variable; append it to ``Module.body``."""
+    if isinstance(type, ArrayType) and type.dynamic:
+        raise TypeError("a global array needs compile-time extents")
     RefType(type)
     return Operation(GLOBAL, attrs={**_storage_attrs(name, align, init, attrs), "type": type})
+
+
+def _check_extents(type: Type, extents: Sequence[Value], static: bool = False, init: Any = None) -> None:
+    rank = type.dynamic_rank if isinstance(type, ArrayType) else 0
+    if len(extents) != rank:
+        raise TypeError(f"{type} needs {rank} runtime extents, got {len(extents)}")
+    if rank and (static or init is not None):
+        raise TypeError("a dynamic array cannot be static or initialized")
+    for extent in extents:
+        if not isinstance(extent.type, ScalarType) or not extent.type.is_int:
+            raise TypeError(f"array extent must be a scalar integer, got {extent.type}")
+
+
+@register_verifier(VAR)
+def _verify_var(op: Operation) -> Optional[str]:
+    if not op.results or not isinstance(op.result.type, RefType):
+        return "var must return a reference"
+    try:
+        _check_extents(op.result.type.value, op.operands, static=bool(op.attrs.get("static")),
+                       init=op.attrs.get("init"))
+    except TypeError as exc:
+        return str(exc)
+    return None
 
 
 def global_ref(b: Builder, glob: Operation) -> Value:
@@ -543,7 +571,13 @@ def set_(b: Builder, ref: Value, value: Value) -> Operation:
 
 
 def addr(b: Builder, ref: Value, memory_space: str = "global") -> Value:
-    return b.create(ADDR, [ref], [PtrType(_ref(ref, "addr"), memory_space)]).result
+    """Pointer to a stored value. A 1-D array decays to a pointer to its element."""
+    stored = _ref(ref, "addr")
+    if isinstance(stored, ArrayType):
+        if len(stored.shape) != 1:
+            raise TypeError("only a 1-D array decays to a pointer")
+        stored = stored.element
+    return b.create(ADDR, [ref], [PtrType(stored, memory_space)]).result
 
 
 @register_verifier(SET)

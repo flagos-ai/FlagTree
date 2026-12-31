@@ -2,9 +2,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Optional
 
-from ..ir.types import OpaqueType, ScalarType, Type
+from .ir.types import OpaqueType, ScalarType, Type
 
 _TRITON_DTYPES = {
     "int1": "i1", "int8": "i8", "int16": "i16", "int32": "i32", "int64": "i64",
@@ -26,6 +26,18 @@ def to_ir_type(dtype: Any) -> Type:
 def native(name: str) -> OpaqueType:
     """A backend type named as in C++."""
     return OpaqueType(name)
+
+
+@dataclass(frozen=True)
+class Primitive:
+    """A registered ``tlec.call`` target. ``result`` is ``None`` for a void call."""
+
+    result: Optional[Type]
+    args: tuple[Type, ...] = ()
+
+
+def primitive(result: Optional[Type], *args: Type) -> Primitive:
+    return Primitive(result, args)
 
 
 @dataclass(frozen=True)
@@ -67,3 +79,9 @@ join = _marker("join")
 to_vector = _marker("to_vector")
 from_vector = _marker("from_vector")
 scope = _marker("scope")
+num_elements = _marker("num_elements")
+
+__all__ = [
+    "array", "bitcast", "call", "cast", "from_vector", "native", "num_elements", "primitive", "Primitive",
+    "Threads", "threads", "join", "ptrcast", "scope", "to_ir_type", "to_vector",
+]

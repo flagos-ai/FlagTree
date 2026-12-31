@@ -136,19 +136,37 @@ class OpaqueType(Type):
 # ---------------------------------------------------------------------------
 # Aggregates
 # ---------------------------------------------------------------------------
+def _array_dim(extent: Any) -> Optional[int]:
+    """A positive compile-time extent, or ``None`` for a runtime length."""
+    if extent is None:
+        return None
+    if isinstance(extent, int) and extent > 0:
+        return extent
+    raise ValueError(f"invalid array extent {extent}")
+
+
 @dataclass(frozen=True)
 class ArrayType(Type):
-    """A fixed-size C array, possibly multidimensional."""
+    """A C array. ``None`` in ``shape`` is a runtime length."""
 
     element: Type
-    shape: tuple[int, ...]
+    shape: tuple[Optional[int], ...]
 
     def __post_init__(self) -> None:
-        shape = (self.shape,) if isinstance(self.shape, int) else tuple(self.shape)
+        raw = (self.shape,) if isinstance(self.shape, int) or self.shape is None else tuple(self.shape)
+        shape = tuple(_array_dim(d) for d in raw)
         object.__setattr__(self, "shape", shape)
-        if not shape or any(d <= 0 for d in shape):
+        if not shape:
             raise ValueError(f"invalid array shape {shape}")
         _check_storable(self.element)
+
+    @property
+    def dynamic(self) -> bool:
+        return any(d is None for d in self.shape)
+
+    @property
+    def dynamic_rank(self) -> int:
+        return sum(d is None for d in self.shape)
 
     def indexed(self, count: int) -> Type:
         """Type of the element reached with ``count`` indices."""
@@ -158,7 +176,8 @@ class ArrayType(Type):
         return ArrayType(self.element, rest) if rest else self.element
 
     def __str__(self) -> str:
-        return f"!clike.array<{'x'.join(map(str, self.shape))}x{self.element}>"
+        dims = "x".join("?" if d is None else str(d) for d in self.shape)
+        return f"!clike.array<{dims}x{self.element}>"
 
 
 @dataclass(frozen=True)

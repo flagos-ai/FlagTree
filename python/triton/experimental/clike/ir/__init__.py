@@ -1,7 +1,7 @@
 """Shared Python IR for C-like backends."""
 from . import ops
 from .builder import Builder
-from .core import Block, BlockArgument, Module, Operation, OpResult, Region, Use, Value
+from .ir import Block, BlockArgument, Module, Operation, OpResult, Region, Use, Value
 from .printer import Printer, to_string
 from .types import (
     ArrayType,

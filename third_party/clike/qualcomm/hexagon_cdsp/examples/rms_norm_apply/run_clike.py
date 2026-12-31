@@ -15,7 +15,7 @@ standalone.install()
 
 from kernel import rms_norm_apply  # noqa: E402
 
-ROWS, COLS, EPSILON, TILE = 16, 1024, 1e-6, 32
+ROWS, COLS, EPSILON = 16, 1024, 1e-6
 
 
 def main():
@@ -27,9 +27,11 @@ def main():
     out = np.zeros_like(x)
 
     args = (x, stats, w, b, out, ROWS, COLS, EPSILON)
-    compiled = rms_norm_apply.compile(*args, TILE=TILE)
-    result = rms_norm_apply(*args, TILE=TILE)
-    print(f"generated {compiled.workdir / 'kernel.cpp'}")
+    compiled = rms_norm_apply.compile(*args)
+    source = compiled.source
+
+    compiled.build(source)
+    result = compiled.launch(*args)
 
     ref = x / np.sqrt(stats[:, None] / COLS + EPSILON) * w + b
     max_err = float(np.abs(out - ref).max())

@@ -4,7 +4,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from typing import Any, Iterator, Optional, Sequence
 
-from .core import Block, Operation, Value
+from .ir import Block, Operation, Value
 from .types import Type
 
 

@@ -23,7 +23,7 @@ from triton.experimental.clike.ir import ops  # noqa: E402
 from triton.experimental.clike.ir.verifier import VerificationError  # noqa: E402
 
 
-@clike(vendor="qualcomm", target="hexagon_cdsp", codegen="cpp")
+@clike(vendor="qualcomm", target="hexagon_cdsp")
 def nested(x):
     workers = tlec.threads()
     with tlec.scope(workers[1]) as i:
@@ -33,21 +33,21 @@ def nested(x):
     tlec.join(workers[1])
 
 
-@clike(vendor="qualcomm", target="hexagon_cdsp", codegen="cpp")
+@clike(vendor="qualcomm", target="hexagon_cdsp")
 def unjoined(x):
     workers = tlec.threads()
     with tlec.scope(workers[1]) as i:
         tl.store(x + i, 1.0)
 
 
-@clike(vendor="qualcomm", target="hexagon_cdsp", codegen="cpp")
+@clike(vendor="qualcomm", target="hexagon_cdsp")
 def too_many(x):
     workers = tlec.threads()
     with tlec.scope(workers[0:8]):
         tl.store(x, 1.0)
 
 
-@clike(vendor="qualcomm", target="hexagon_cdsp", codegen="cpp")
+@clike(vendor="qualcomm", target="hexagon_cdsp")
 def overlap(x):
     workers = tlec.threads()
     vec = workers[0:4]
@@ -60,13 +60,13 @@ def overlap(x):
     tlec.join(vec)
 
 
-@clike(vendor="qualcomm", target="hexagon_cdsp", codegen="cpp")
+@clike(vendor="qualcomm", target="hexagon_cdsp")
 def implicit(x):
     v = tlec.array(tlec.vector, 1)
     v[0] = tl.load(x + tl.arange(0, 32))
 
 
-@clike(vendor="qualcomm", target="hexagon_cdsp", codegen="cpp")
+@clike(vendor="qualcomm", target="hexagon_cdsp")
 def short(x):
     tlec.to_vector(tl.load(x + tl.arange(0, 16)))
 
@@ -79,7 +79,7 @@ class RmsNormApplyTest(unittest.TestCase):
         cls.x = np.zeros((16, 1024), np.float32)
         row = np.zeros(1024, np.float32)
         stats = np.zeros(16, np.float32)
-        cls.kernel = rms_norm_apply.compile(cls.x, stats, row, row, cls.x.copy(), 16, 1024, 1e-6, TILE=32)
+        cls.kernel = rms_norm_apply.compile(cls.x, stats, row, row, cls.x.copy(), 16, 1024, 1e-6)
 
     @classmethod
     def tearDownClass(cls):
@@ -108,11 +108,9 @@ class RmsNormApplyTest(unittest.TestCase):
         self.assertIn("hexagon_forward_buffers", source)
         self.assertIn("if (count != 6) return 1;", source)
 
-    def test_unknown_codegen(self):
+    def test_unknown_target(self):
         with self.assertRaises(KeyError):
-            clike(vendor="qualcomm", target="hexagon_cdsp", codegen="opencl")
-        with self.assertRaises(KeyError):
-            clike(vendor="unknown", target="hexagon_cdsp", codegen="cpp")
+            clike(vendor="unknown", target="hexagon_cdsp")
 
     def test_overlap(self):
         source = overlap.compile(self.x).source

@@ -5,7 +5,7 @@ import math
 from dataclasses import dataclass
 
 from triton.experimental.clike.ir import ops
-from triton.experimental.clike.ir.core import Block, Module, Operation, Value
+from triton.experimental.clike.ir.ir import Block, Module, Operation, Value
 from triton.experimental.clike.ir.types import (
     ArrayType,
     OpaqueType,
@@ -60,6 +60,8 @@ def ctype(ty: Type) -> str:
 
 def declare(ty: Type, name: str) -> str:
     if isinstance(ty, ArrayType):
+        if ty.dynamic:
+            raise CodegenError(f"dynamic array {ty} is declared through allocation")
         dims = "".join(f"[{d}]" for d in ty.shape)
         return declare(ty.element, f"{name}{dims}")
     text = ctype(ty)
@@ -115,6 +117,7 @@ class Emitter:
         self.taken: set[str] = set()
         self.counter = 0
         self.yields: dict[int, list[str]] = {}
+        self.frees: list[list[str]] = []
 
     def line(self, text: str) -> None:
         self.lines.append("    " * self.depth + text)
@@ -163,6 +166,7 @@ class Emitter:
         self.line('#include "HAP_perf.h"')
         self.line('#include "qurt.h"')
         self.line('#include "clike_threads.h"')
+        self.line('#include "clike_mem.h"')
         self.line("")
         self.line("template <class T, class F> static inline T clike_bitcast(F from) {")
         self.line("    T to; memcpy(&to, &from, sizeof(T)); return to;")
@@ -232,11 +236,24 @@ class Emitter:
         self.line("")
 
     def block(self, block: Block) -> None:
-        for op in block.ops:
-            handler = getattr(self, "op_" + op.name.replace(".", "_"), None)
-            if handler is None:
-                raise CodegenError(f"unsupported operation {op.name}")
-            handler(op)
+        self.frees.append([])
+        try:
+            for op in block.ops:
+                if op.name == ops.RETURN:
+                    self._free_owned()
+                handler = getattr(self, "op_" + op.name.replace(".", "_"), None)
+                if handler is None:
+                    raise CodegenError(f"unsupported operation {op.name}")
+                handler(op)
+            if not block.ops or block.ops[-1].name != ops.RETURN:
+                self._free_owned()
+        finally:
+            self.frees.pop()
+
+    def _free_owned(self) -> None:
+        for name in reversed(self.frees[-1]):
+            self.line(f"clike_free({name});")
+        self.frees[-1].clear()
 
     def nested(self, block: Block) -> None:
         self.depth += 1
@@ -368,7 +385,19 @@ class Emitter:
     # ------------------------------------------------------------------
     def op_clike_var(self, op):
         name = self.fresh(op.attrs["name"])
-        self.line(self.storage(op, op.result.type.value, name))
+        ty = op.result.type.value
+        if isinstance(ty, ArrayType) and ty.dynamic:
+            if len(ty.shape) != 1 or len(op.operands) != 1:
+                raise CodegenError(f"dynamic array {ty} must be 1-D")
+            if op.attrs.get("static") or "init" in op.attrs:
+                raise CodegenError("a dynamic array cannot be static or initialized")
+            element = ctype(ty.element)
+            extent = self.scalar(op.operand(0))
+            self.line(f"{element} *{name} = static_cast<{element} *>("
+                      f"clike_alloc((size_t)({extent}) * sizeof({element})));")
+            self.frees[-1].append(name)
+        else:
+            self.line(self.storage(op, ty, name))
         self.bind(op.result, name)
 
     def op_clike_global_ref(self, op):
@@ -393,7 +422,10 @@ class Emitter:
         self.line(f"{self.scalar(op.operand(0))} = {self.scalar(op.operand(1))};")
 
     def op_clike_addr(self, op):
-        self.bind(op.result, f"(&{self.scalar(op.operand(0))})")
+        base = op.operand(0)
+        name = self.scalar(base)
+        stored = base.type.value if isinstance(base.type, RefType) else None
+        self.bind(op.result, name if isinstance(stored, ArrayType) else f"(&{name})")
 
     # ------------------------------------------------------------------
     def _set_yields(self, op, targets):

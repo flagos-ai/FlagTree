@@ -8,9 +8,9 @@ from pathlib import Path
 from typing import Any, Callable
 
 
-def cache_key(vendor: str, target: str, codegen: str, fn: Callable[..., Any], signature: dict, constexprs: dict) -> str:
+def cache_key(vendor: str, target: str, fn: Callable[..., Any], signature: dict, constexprs: dict) -> str:
     digest = hashlib.sha256()
-    for part in (vendor, target, codegen, fn.__name__, inspect.getsource(fn),
+    for part in (vendor, target, fn.__name__, inspect.getsource(fn),
                  repr([(k, str(v)) for k, v in signature.items()]), repr(sorted(constexprs.items()))):
         digest.update(part.encode())
         digest.update(b"\0")

@@ -18,17 +18,12 @@ class Backend:
     target: str = ""
     ast_parser: type[ASTParser] = ASTParser
     language: Any = None
-    codegens: dict[str, Any] = {}
+    calls: dict[str, Any] = {}
+    codegen: Any = None
     runtime: Any = None
     passes: tuple = ()
     num_threads: int = 1
-
-    def __init__(self, codegen: str) -> None:
-        if codegen not in self.codegens:
-            raise KeyError(f"C-like target {self.vendor}/{self.target} has no codegen {codegen!r}; "
-                           f"available: {', '.join(self.codegens)}")
-        self.codegen_name = codegen
-        self.codegen = self.codegens[codegen]
+    vector_bytes: int = 0
 
     def parse(self, fn: Callable[..., Any], signature: dict, constexprs: dict) -> Module:
         return self.ast_parser(self).parse(fn, signature, constexprs)
@@ -41,15 +36,15 @@ def register_backend(backend: type[Backend]) -> type[Backend]:
     if not backend.vendor or not backend.target:
         raise ValueError("C-like backend needs a vendor and a target")
     key = (backend.vendor, backend.target)
-    if not backend.codegens:
-        raise ValueError(f"C-like backend {backend.vendor}/{backend.target} needs at least one codegen")
+    if backend.codegen is None:
+        raise ValueError(f"C-like backend {backend.vendor}/{backend.target} needs a codegen")
     if key in registry:
         raise ValueError(f"C-like backend {backend.vendor}/{backend.target} is already registered")
     registry[key] = backend
     return backend
 
 
-def get_backend(vendor: str, target: str, codegen: str) -> Backend:
+def get_backend(vendor: str, target: str) -> Backend:
     key = (vendor, target)
     if key not in registry:
         package = f"triton.clike_backends.{vendor}"
@@ -61,7 +56,7 @@ def get_backend(vendor: str, target: str, codegen: str) -> Backend:
                 raise
     if key not in registry:
         raise KeyError(f"unknown C-like target {vendor}/{target}")
-    return registry[key](codegen)
+    return registry[key]()
 
 
 _NUMPY = {
@@ -89,11 +84,10 @@ def infer_type(arg: Any) -> Type:
 
 
 class ClikeFunction:
-    def __init__(self, fn: Callable[..., Any], vendor: str, target: str, codegen: str) -> None:
+    def __init__(self, fn: Callable[..., Any], vendor: str, target: str) -> None:
         self.fn = fn
         self.vendor = vendor
         self.target = target
-        self.codegen = codegen
         self.__name__ = fn.__name__
         self.__doc__ = fn.__doc__
         self.params = inspect.signature(fn)
@@ -115,9 +109,9 @@ class ClikeFunction:
 
     def _compiled(self, signature, constexprs):
         from .compiler import compile_kernel
-        key = cache_key(self.vendor, self.target, self.codegen, self.fn, signature, constexprs)
+        key = cache_key(self.vendor, self.target, self.fn, signature, constexprs)
         if key not in self._cache:
-            self._cache[key] = compile_kernel(self.vendor, self.target, self.codegen, self.fn, signature, constexprs)
+            self._cache[key] = compile_kernel(self.vendor, self.target, self.fn, signature, constexprs)
         return self._cache[key]
 
     def compile(self, *args, **kwargs):
@@ -131,10 +125,10 @@ class ClikeFunction:
         return launch(self._compiled(signature, constexprs), values)
 
 
-def clike(vendor: str, target: str, codegen: str):
-    get_backend(vendor, target, codegen)
+def clike(vendor: str, target: str):
+    get_backend(vendor, target)
 
     def decorate(fn: Callable[..., Any]) -> ClikeFunction:
-        return ClikeFunction(fn, vendor, target, codegen)
+        return ClikeFunction(fn, vendor, target)
 
     return decorate
