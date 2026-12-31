@@ -1,4 +1,4 @@
-"""Launch cpp/op.cpp on the NPU through FastRPC and check the result against NumPy."""
+"""Launch reference_cpp/op.cpp on the NPU through FastRPC and check the result against NumPy."""
 import ctypes as C
 import os
 import sys

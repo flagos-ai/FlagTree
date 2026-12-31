@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build cpp/op.cpp and run it on the QCS8550 board. Uses the toolchain, FTT headers and FastRPC files in ~/armfm.
+# Build reference_cpp/op.cpp and run it on the QCS8550 board. Uses the toolchain, FTT headers and FastRPC files in ~/armfm.
 set -e
 cd "$(dirname "$0")"
 HERE=$(pwd)
@@ -17,7 +17,7 @@ mkdir -p build
   -I"$HEXAGON_SDK_ROOT/rtos/qurt/computev73/include/qurt" \
   -fno-exceptions -fno-rtti -std=c++20 -O3 -fPIC -shared \
   -DFTT_ARCH_HEXAGON -I"$FTT" \
-  "$HERE/cpp/op.cpp" -o "$HERE/build/librms_norm_apply.so" \
+  "$HERE/reference_cpp/op.cpp" -o "$HERE/build/librms_norm_apply.so" \
   -nostdlib "$PIC/libgcc.a" -Wl,--no-as-needed "$PIC/libc.so"
 
 clike_hexagon_run "$HERE/run.py"

@@ -29,6 +29,9 @@ def main():
     args = (x, stats, w, b, out, ROWS, COLS, EPSILON)
     compiled = rms_norm_apply.compile(*args)
     source = compiled.source
+    codegen_path = Path(__file__).resolve().parent / "codegen" / "rms_norm_apply.cpp"
+    codegen_path.parent.mkdir(parents=True, exist_ok=True)
+    codegen_path.write_text(source)
 
     compiled.build(source)
     result = compiled.launch(*args)
