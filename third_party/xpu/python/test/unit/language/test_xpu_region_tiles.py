@@ -71,3 +71,21 @@ def test_guarded_whole_buffer_transfer(dtype, block):
     cpu = out.cpu()
     assert torch.equal(cpu[:43].view(torch.bool), expected)
     assert torch.all(cpu[43:] == 165)
+
+
+@triton.jit
+def _exclusive_prefix(src, dst, WIDTH: tl.constexpr):
+    i = tl.arange(0, WIDTH)
+    x = tl.load(src + i, i < WIDTH, other=0)
+    tl.store(dst + i, tl.cumsum(x, axis=0) - x, i < WIDTH)
+
+
+@pytest.mark.parametrize("width", [1, 2])
+def test_exclusive_prefix_ownership(width):
+    # The upper level of a hierarchical scan can contain just one tile.
+    src = torch.tensor([99, 7], dtype=torch.int64, device="cuda")
+    out = torch.full((64, ), -1, dtype=torch.int64, device="cuda")
+    _exclusive_prefix[(1, )](src, out, width)
+    expected = torch.full((64, ), -1, dtype=torch.int64)
+    expected[:width] = torch.tensor([0, 99])[:width]
+    assert torch.equal(out.cpu(), expected)

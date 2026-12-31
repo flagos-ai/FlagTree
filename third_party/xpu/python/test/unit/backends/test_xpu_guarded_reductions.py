@@ -57,10 +57,10 @@ def _singleton(src, dst, WIDTH: tl.constexpr, MIDDLE: tl.constexpr):
     tl.store(dst + offset, x * scale[:, :, None], mask)
 
 
-def _compile(fn, dtype, kwargs, tmp_path, monkeypatch):
+def _compile(fn, dtype, kwargs, tmp_path, monkeypatch, dst_dtype="fp32"):
     monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "cache"))
     monkeypatch.setenv("TRITON_REPRODUCER_PATH", str(tmp_path / "passes"))
-    src = ASTSource(fn, {"src": "*" + dtype, "dst": "*fp32"}, constexprs=kwargs)
+    src = ASTSource(fn, {"src": "*" + dtype, "dst": "*" + dst_dtype}, constexprs=kwargs)
     k = triton.compile(src, target=GPUTarget("cuda", 3, 1), options={"is_sdnn": False, "buffer_size_limit": 512})
     assert k.asm["xpubin"] and not k.metadata.is_sdnn
     return (tmp_path / "passes.make_llir.repro.mlir").read_text()
@@ -79,3 +79,17 @@ def test_masked_updates(dtype, reverse, holes, tmp_path, monkeypatch):
 def test_singleton_layout(dtype, middle, width, tmp_path, monkeypatch):
     output = _compile(_singleton, dtype, {"MIDDLE": middle, "WIDTH": width}, tmp_path, monkeypatch)
     assert not re.search(r"tensor<\d+x\d+x\d+x", output)
+
+
+@triton.jit
+def _scan_tile_sums(src, dst):
+    idx = tl.arange(0, 1)
+    total = tl.load(src + idx, idx < 1, other=0)
+    tl.store(dst + idx, tl.cumsum(total, axis=0) - total, idx < 1)
+
+
+def test_singleton_scan_preserves_core_index(tmp_path, monkeypatch):
+    # Folding the range to zero turns the store mask into an all-core write.
+    output = _compile(_scan_tile_sums, "i64", {}, tmp_path, monkeypatch, dst_dtype="i64")
+    assert "triton_xpu.make_range" in output
+    assert "arith.cmpi slt" in output
