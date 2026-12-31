@@ -204,6 +204,97 @@ def apply_compile_options(options: dict[str, Any]) -> None:
     _call_registered("apply_compile_options", options)
 
 
+class RecordingHook:
+    """Base class for compiler hooks and buffer allocators provided by FlagPrism."""
+
+
+def is_recording_hook(value):
+    # Other profilers can install hooks here. Check the class without reading attributes from the instance.
+    return issubclass(type(value), RecordingHook)
+
+
+def _gcu_debug_value(stage, value, metadata, options):
+    # The debugger component uses these stage names to support multiple FlagTree versions.
+    for callback in _registered_callbacks("transform_backend_artifact"):
+        transformed = callback("gcu", stage, value, metadata, options)
+        if not isinstance(transformed, type(value)):
+            raise TypeError(f"FlagPrism must return the same Python type it received for GCU {stage}")
+        value = transformed
+    return value
+
+
+def gcu_options_for_probes(options, metadata):
+    return _gcu_debug_value("lowering_options", options, metadata, options)
+
+
+def add_gcu_clock_libraries(libraries, metadata, options):
+    return _gcu_debug_value("extern_libs", libraries, metadata, options)
+
+
+def gcu_needs_source_locations(metadata, options):
+    return _gcu_debug_value("print_debug_info", False, metadata, options)
+
+
+def instrument_gcu_ir(gcu_ir, metadata, options):
+    return _gcu_debug_value("gcuir", gcu_ir, metadata, options)
+
+
+def gcu_debug_passes(passes, metadata, options):
+    return _gcu_debug_value("lowering_passes", passes, metadata, options)
+
+
+def preserve_gcu_source_locations(llvm_ir, metadata, options):
+    return _gcu_debug_value("codegen_input", llvm_ir, metadata, options)
+
+
+def bind_gcu_probes_to_binary(binary, metadata, options):
+    return _gcu_debug_value("codegen_binary", binary, metadata, options)
+
+
+def allocate_recording_scratch(allocator_slot, metadata, function, grid, stream):
+    """Look up the active allocator once so the same profiler checks the launch and provides its buffer."""
+    allocator = allocator_slot.get()
+    if not is_recording_hook(allocator):
+        raise RuntimeError("Start FlagPrism in the mode used to compile this kernel before launching it")
+    allocate = getattr(allocator, "allocate_for_launch", None)
+    if allocate is None:
+        raise ComponentCompatibilityError("Update FlagPrism so it can allocate a recording buffer for this launch")
+    return allocate(metadata, function, grid, stream)
+
+
+def wrap_gcu_debug_launch(launch, metadata, user_arg_count):
+
+    def debug_launch(*args, **kwargs):
+        # Distributed launchers can insert pointers before the user's arguments.
+        user_args = args[-user_arg_count:] if user_arg_count else ()
+        with debugger_launch_context("gcu", metadata, args[:3], args[3], args[6], user_args) as hidden:
+            return launch(*args, *hidden, **kwargs)
+
+    return debug_launch
+
+
+def with_profile_scratch(launch):
+    """Pass this launch's recording buffer as the last argument to the native launcher."""
+
+    def launch_with_scratch(*args, _flagprism_profile_scratch):
+        return launch(*args, _flagprism_profile_scratch)
+
+    return launch_with_scratch
+
+
+def transform_optimized_llvm(instrumentation, text: str, metadata: dict[str, Any]) -> str:
+    """Let FlagPrism add profiling instructions while the optimized LLVM IR still has source locations."""
+    if not is_recording_hook(instrumentation):
+        return text
+    result = instrumentation.transform_optimized_llvm(text, metadata)
+    if not isinstance(result, str) or not result.strip():
+        raise RuntimeError("FlagPrism must return the optimized LLVM IR as nonempty text")
+    if metadata.get("profile_scratch_size", 0) > 0 and "flagprism_recorded" not in metadata:
+        raise ComponentCompatibilityError(
+            "FlagPrism requested a recording buffer but did not set flagprism_recorded in the kernel metadata")
+    return result
+
+
 def _metadata_backend(metadata: dict[str, Any]) -> str:
     target = metadata.get("target")
     if isinstance(target, dict):

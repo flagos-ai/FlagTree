@@ -452,7 +452,19 @@ def _make_tensordesc_cache_key(arg, rank: int, metadata, dtype=None):
 
 
 def make_launcher(constants, signature, ids, warp_size):
-    params = [i for i, ty in signature.items() if ty != "constexpr" and i not in constants]
+    return _make_launcher_source(constants, signature, warp_size)
+
+
+def _make_launcher_source(constants, signature, warp_size, *, profile_scratch=False):
+    kernel_params = [i for i, ty in signature.items() if ty != "constexpr" and i not in constants]
+    params = kernel_params
+    scratch_value = "0"
+    if profile_scratch:
+        # FlagPrism: the host accepts one extra pointer for the kernel's existing scratch slot.
+        scratch_index = len(signature)
+        signature = {**signature, scratch_index: "u64"}
+        params = [*kernel_params, scratch_index]
+        scratch_value = f"arg{scratch_index}"
     arg_decls = ', '.join(f"{ty_to_cpp_param(signature[i])} arg{i}" for i in params)
 
     def _parse_type(ty):
@@ -586,8 +598,8 @@ static void set_global_scratch(MUdeviceptr ptr) {{ _global_scratch_ptr = ptr; }}
 static void _launch(int gridX, int gridY, int gridZ, int num_warps, int num_ctas, int shared_memory, MUstream stream, MUfunction function{', ' + arg_decls if len(arg_decls) > 0 else ''}) {{
   MUdeviceptr global_scratch_ptr = _global_scratch_ptr;
   _global_scratch_ptr = 0;
-  MUdeviceptr profile_scratch_ptr = 0;
-  void *params[] = {{ {', '.join([*(f"&arg{i}" for i in params), "&global_scratch_ptr", "&profile_scratch_ptr"]) } }};
+  MUdeviceptr profile_scratch_ptr = {scratch_value};
+  void *params[] = {{ {', '.join([*(f"&arg{i}" for i in kernel_params), "&global_scratch_ptr", "&profile_scratch_ptr"]) } }};
   if (gridX*gridY*gridZ > 0) {{
     if (num_ctas == 1) {{
       MUSA_CHECK(muLaunchKernel(function, gridX, gridY, gridZ, {warp_size}*num_warps, 1, 1, shared_memory, stream, params, 0));
@@ -808,6 +820,7 @@ PyMODINIT_FUNC PyInit___triton_launcher(void) {{
 
 
 class MusaLauncher(object):
+    flagprism_profile_scratch_abi = 2  # FlagPrism: the launcher accepts a separate buffer for each call.
 
     def __init__(self, src, metadata):
         ids = {"ids_of_const_exprs": src.fn.constexprs if hasattr(src, "fn") else tuple()}
@@ -881,7 +894,12 @@ class MusaLauncher(object):
         target = getattr(metadata, "target", None)
         target_warp_size = getattr(target, "warp_size", None)
         warp_size = int(target_warp_size) if target_warp_size else 32
-        src = make_launcher(expanded_constants, expanded_signature, expanded_ids, warp_size)
+        profile_scratch = bool(getattr(metadata, "flagprism_late_manifest", None))
+        if profile_scratch:
+            # FlagPrism: only a kernel compiled with probes needs a launcher that accepts a recording buffer.
+            src = _make_launcher_source(expanded_constants, expanded_signature, warp_size, profile_scratch=True)
+        else:
+            src = make_launcher(expanded_constants, expanded_signature, expanded_ids, warp_size)
         mod = compile_module_from_src(
             src=src,
             name="__triton_launcher",
@@ -890,6 +908,9 @@ class MusaLauncher(object):
             libraries=["musa"],
         )
         self.launch = mod.launch
+        # FlagPrism: forward this call's recording buffer after expanding the user arguments.
+        if profile_scratch:
+            self.launch = _flagprism.with_profile_scratch(self.launch)
         self._set_global_scratch = mod.set_global_scratch
         self.global_scratch_size = getattr(metadata, "global_scratch_size", 0)
         self.global_scratch_align = getattr(metadata, "global_scratch_align", 1)
