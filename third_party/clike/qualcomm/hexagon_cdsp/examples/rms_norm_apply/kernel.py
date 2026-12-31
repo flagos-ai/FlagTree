@@ -1,4 +1,4 @@
-"""C-like version of ftt::hexagon::norm_apply_row (see cpp/norm_hvx.h)."""
+"""C-like version of ftt::hexagon::norm_apply_row (see reference_cpp/norm_hvx.h)."""
 import triton.language as tl
 from triton.clike_backends.qualcomm.hexagon_cdsp import language as tlec
 from triton.experimental.clike import clike

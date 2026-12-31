@@ -20,4 +20,4 @@ mkdir -p build
   "$HERE/reference_cpp/op.cpp" -o "$HERE/build/librms_norm_apply.so" \
   -nostdlib "$PIC/libgcc.a" -Wl,--no-as-needed "$PIC/libc.so"
 
-clike_hexagon_run "$HERE/run.py"
+clike_hexagon_run "$HERE/run_reference_cpp.py"
