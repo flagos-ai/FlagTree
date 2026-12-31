@@ -6,22 +6,19 @@ import triton
 import triton.experimental.tle.language as tle
 import triton.language as tl
 
-_MATRIX = tl.constexpr(tle.gpu.BlockEncoding([1, 8], [2, 16], [4, 1], [1, 0]))
-_SLICE = tl.constexpr(tle.gpu.SlicedEncoding(0, _MATRIX.value))
-_FLAT = tl.constexpr(tle.gpu.BlockEncoding([1], [32], [4], [0]))
+
+def _warp_size():
+    return triton.runtime.driver.active.get_current_target().warp_size
 
 
 @triton.jit
-def _reduce_with_layout(source, output, N: tl.constexpr, SLICE: tl.constexpr):
+def _reduce_with_layout(source, output, N: tl.constexpr, INPUT_LAYOUT: tl.constexpr, OUTPUT_LAYOUT: tl.constexpr):
     offsets = tl.arange(0, 128)
     values = tl.load(source + offsets, offsets < N, other=0)
-    if SLICE:
-        values = tle.gpu.set_layout(values, _SLICE)
-    else:
-        values = tle.gpu.set_layout(values, _FLAT)
+    values = tle.gpu.set_layout(values, INPUT_LAYOUT)
     total = tl.sum(values, 0)
     # The scalar can feed a different tensor domain; it has no layout itself.
-    result = tle.gpu.set_layout(tl.full((128, ), total, tl.float32), _FLAT)
+    result = tle.gpu.set_layout(tl.full((128, ), total, tl.float32), OUTPUT_LAYOUT)
     tl.store(output + offsets, result)
 
 
@@ -32,5 +29,9 @@ def _reduce_with_layout(source, output, N: tl.constexpr, SLICE: tl.constexpr):
 def test_scalar_reduction_terminates_tensor_layout_propagation(use_slice, n):
     source = torch.arange(128, dtype=torch.float32, device="cuda")
     output = torch.empty_like(source)
-    _reduce_with_layout[(1, )](source, output, n, use_slice, num_warps=4)
+    warp_size = _warp_size()
+    flat = tle.gpu.BlockEncoding([1], [warp_size], [4], [0])
+    matrix = tle.gpu.BlockEncoding([1, 8], [2, warp_size // 2], [4, 1], [1, 0])
+    input_layout = tle.gpu.SlicedEncoding(0, matrix) if use_slice else flat
+    _reduce_with_layout[(1, )](source, output, n, input_layout, flat, num_warps=4)
     torch.testing.assert_close(output, torch.full_like(source, n * (n - 1) / 2), rtol=0, atol=0)
