@@ -116,8 +116,42 @@ i8 byte-buffer 重解释，并将 ``tt.load(tt.broadcast(tt.addptr(...)))`` 改�
 对于由 signed i32 直接扩展得到的 i64 索引，若除数是正的、可表示为 signed
 i32 的常量，则先在 i32 上执行截断除法，再将商扩展回 i64。商仍可表示为
 i32，这个变换对负数和 INT32_MIN/MAX 也保持精确，避开 SDK 对 i64 向量
-除法的不一致类型转换。实际 i64 输入、unsigned 扩展、动态除数、非正除数
-及超出 i32 范围的除数不使用此规则。
+除法的不一致类型转换。
+
+对于形如 ``splat(base_i64) + extsi(lane_i32)`` 的仿射 i64 网格偏移（如
+``pid.to(tl.int64) * BLOCK + arange(0, BLOCK)``），在证明无 i64 溢出且
+``base >= 0``、``0 <= lane <= INT32_MAX`` 时：
+
+* 与标量 i64 边界的有符号/相等比较在标量侧将 ``limit - base`` 钳制至
+  ``[L - 1, H + 1]``，再降为等价的 i32 向量比较（保持全 64 位语义并命中
+  fp32 有界比较快路径）；
+* 以标量 i32 范围除数（含运行时 ``n_cols`` 与负除数）作整除或取模（含展开
+  形式 ``x - (x / d) * d``）时，分解为标量 i64 商/余数 ``q0, r0`` 与无符号
+  32 位向量除法 ``(r0 + lane) /u |d|``（满足 ``r0 + lane < 2^32``、商增量在
+  ``[0, H]`` 且非负、余数在 ``[0, |d| - 1]``）；
+* 常量非负步长乘法、形状展开/广播（如 2D 线性化索引
+  ``rm[:, None] * N + rn[None, :]``）、仿射求和、``trunci`` 及
+  ``tts.gather``/``tts.scatter`` 保持该仿射结构，并在进入计算转换前将 64 位
+  标量基址偏移提升至 ``tt.addptr``（最终降为 ``memref.reinterpret_cast`` 的
+  64 位偏移），使 TE gather/scatter 的向量索引保持非负 i32 且无残留 i64 张量
+  算子；对运行时步长的线性仿射偏移（含 ``row * a_s0 + col * a_s1`` 与有界
+  减法项 ``row * s0 - arange * s1``），在标量侧检查全部运行时步长满足非负
+  残差条件后同样提升 64 位基址，既避免超过 ``2^31`` 时的 32 位截断溢出，
+  又不在负步长时引入负偏移。
+
+实际任意 i64 输入、unsigned 扩展、非 splat 张量除数、潜在溢出的未知基址
+及超出 i32 范围的除数不使用这些规则。张量 ``i64`` 访存（``*i64``）与
+``f64 <-> i64`` ``kernel.bitcast`` 在前端直接给出显式诊断，避免被 SDK
+``ev-rewrite-data-type`` 静默窄化为 4 字节步长或破坏位宽不变式。当剩余的
+宽位宽张量进入带 region 的 ``kernel.*`` 算子（``kernel.where``、
+``kernel.bitwise_*``、``kernel.shift_*``、``kernel.truncdiv``、
+``kernel.mod``、``kernel.range``）时，``PrepareSDKInput`` 在 SDK 边界以
+``unrealized_conversion_cast`` 桥接至 ``i8``/``i32``（并对 ``f64`` 等其它
+宽负载补齐 ``i1``→``i8`` 条件桥接），避免 SDK ``ev-rewrite-data-type``
+改写外层类型和块参数却跳过 ``kernel.*`` region 内部算子导致的校验错误；
+``LegalizeTritonOps`` 与 ``PrepareSDKInput`` 同时通过 ``FixupWhileOp`` 与
+``materializeWhileTensorArgs`` 支持 ``scf.while`` 内的标量归约累加，使
+``scf.condition`` 仅携带标量操作数。
 
 索引选择、比较及 min/max 也保留相同的 signed-word 证明。范围推导仅使用
 整数类型、常量、``make_range``、程序 ID、循环边界及支配使用点的分支条件；

@@ -1,6 +1,6 @@
+#include "triton/Conversion/TritonXPUToLLVM/AssertOpToLLVM.h"
 #include "mlir/Conversion/LLVMCommon/Pattern.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
-#include "triton/Conversion/TritonGPUToLLVM/PatternTritonGPUOpToLLVM.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 
 namespace {
@@ -10,9 +10,9 @@ using namespace mlir;
 struct AssertOpConversion : public ConvertOpToLLVMPattern<triton::AssertOp> {
   explicit AssertOpConversion(LLVMTypeConverter &typeConverter,
                               const TargetInfoBase &targetInfo,
-                              PatternBenefit benefit)
+                              PatternBenefit benefit, bool barrier)
       : ConvertOpToLLVMPattern<triton::AssertOp>(typeConverter, benefit),
-        targetInfo(targetInfo) {}
+        targetInfo(targetInfo), barrier(barrier) {}
 
   LogicalResult
   matchAndRewrite(triton::AssertOp op, OpAdaptor adaptor,
@@ -36,12 +36,13 @@ struct AssertOpConversion : public ConvertOpToLLVMPattern<triton::AssertOp> {
       }
     }
     llAssert(op, condition, adaptor.getMessage(), rewriter);
-    if (isa<RankedTensorType>(op.getCondition().getType())) {
+    if (barrier && isa<RankedTensorType>(op.getCondition().getType())) {
       // Add a barrier to avoid a race condition in case an assert is followed
       // by an op that may trap if the assert condition is true. Since the
       // tensor in those two operations may have different layout we need to
       // make sure all the threads are done executing the assert before going to
-      // the next op.
+      // the next op. XPU can omit it because each core asserts over its own
+      // lanes and takes the failure path independently.
       b.barrier();
     }
     rewriter.eraseOp(op);
@@ -100,6 +101,7 @@ struct AssertOpConversion : public ConvertOpToLLVMPattern<triton::AssertOp> {
 
 protected:
   const TargetInfoBase &targetInfo;
+  const bool barrier;
 };
 
 } // namespace
@@ -107,5 +109,12 @@ protected:
 void mlir::triton::populateAssertOpToLLVMPattern(
     LLVMTypeConverter &typeConverter, RewritePatternSet &patterns,
     const TargetInfoBase &targetInfo, PatternBenefit benefit) {
-  patterns.add<AssertOpConversion>(typeConverter, targetInfo, benefit);
+  mlir::triton::xpu::populateAssertOpToLLVMPattern(
+      typeConverter, patterns, targetInfo, benefit, /*barrier=*/true);
+}
+
+void mlir::triton::xpu::populateAssertOpToLLVMPattern(
+    LLVMTypeConverter &typeConverter, RewritePatternSet &patterns,
+    const TargetInfoBase &targetInfo, PatternBenefit benefit, bool barrier) {
+  patterns.add<AssertOpConversion>(typeConverter, targetInfo, benefit, barrier);
 }

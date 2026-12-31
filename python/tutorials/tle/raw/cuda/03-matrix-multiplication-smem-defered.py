@@ -63,7 +63,7 @@ def edsl_deferred(*args, **kwargs):
     ...
 
 
-@dialect(name="cuda", file=CU_FILE)
+@dialect(name="cuda", file=CU_FILE, extern_func_name="MatMul")
 def edsl_eager(*args, **kwargs):
     ...
 

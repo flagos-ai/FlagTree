@@ -51,6 +51,7 @@
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/IRMapping.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
@@ -727,6 +728,61 @@ static int64_t findNextVirtualBarrierId(ModuleOp module) {
   });
   return next;
 }
+
+#ifdef __FLAGTREE_COMMON_IR__
+static Operation *previousNonPureOp(Operation *op) {
+  Operation *prev = op->getPrevNode();
+  while (prev && !prev->getNumRegions() && isMemoryEffectFree(prev))
+    prev = prev->getPrevNode();
+  return prev;
+}
+
+// A copy may hand off its wait only when it fills the exact stage published by
+// this commit and no intervening operation can observe its pending writes.
+static void handOffCommonIRCopies(Pipe &pipe) {
+  for (Operation *op : pipe.ops) {
+    auto commit = dyn_cast<tle::PipeWriterCommitOp>(op);
+    if (!commit)
+      continue;
+    Operation *cursor = commit;
+    while (auto wait =
+               dyn_cast_or_null<ttg::AsyncWaitOp>(previousNonPureOp(cursor))) {
+      if (!wait->hasAttr(tle::kPPUCommonIRCopyWaitAttr) || wait.getNum() != 0 ||
+          !wait.getRetToken().use_empty() || wait.getAsyncToken().size() != 1)
+        break;
+      auto group =
+          wait.getAsyncToken().front().getDefiningOp<ttg::AsyncCommitGroupOp>();
+      if (!group || group != previousNonPureOp(wait) ||
+          !group.getAsyncToken().hasOneUse() || group.getInputTokens().empty())
+        break;
+      Operation *firstCopy = group;
+      bool matchesStage =
+          llvm::all_of(llvm::reverse(group.getInputTokens()), [&](Value token) {
+            auto copy = token.getDefiningOp<ttg::AsyncCopyGlobalToLocalOp>();
+            if (!copy || copy != previousNonPureOp(firstCopy) ||
+                !token.hasOneUse())
+              return false;
+            auto slot = copy.getResult().getDefiningOp<ttg::MemDescIndexOp>();
+            if (!slot || slot.getIndex() != commit.getStage() ||
+                !llvm::is_contained(commit.getFields(), slot.getSrc()))
+              return false;
+            firstCopy = copy;
+            return true;
+          });
+      if (!matchesStage)
+        break;
+      // The existing pipe lowering commits the copy group and completes it
+      // when the stage is published or its local reader consumes it.
+      commit->setAttr(tle::kTlePipeCommitCpAsyncAttr,
+                      UnitAttr::get(commit.getContext()));
+      pipe.hasCpAsyncCommit = true;
+      wait.erase();
+      group.erase();
+      cursor = firstCopy;
+    }
+  }
+}
+#endif
 
 // A pipe with a reader in its writer's warp group can complete its copies when
 // that reader reaches a slot, leaving the younger groups in flight. Keep the
@@ -1577,6 +1633,13 @@ public:
       signalPassFailure();
       return;
     }
+#ifdef __FLAGTREE_COMMON_IR__
+    for (auto &[key, pipe] : pipes)
+      handOffCommonIRCopies(pipe);
+    module.walk([](ttg::AsyncWaitOp wait) {
+      wait->removeAttr(tle::kPPUCommonIRCopyWaitAttr);
+    });
+#endif
     if (pipes.empty())
       return;
 

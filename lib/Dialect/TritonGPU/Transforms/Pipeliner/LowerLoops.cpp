@@ -182,9 +182,13 @@ void replaceAllUsesDominatedBy(Operation *domOp, Value newValue, Value oldValue,
 static Value createAlloc(scf::ForOp &forOp, Operation *loadOp,
                          ttg::SharedEncodingTrait sharedEnc,
                          unsigned distance) {
-  return triton::createAlloc(
+  Value alloc = triton::createAlloc(
       forOp, cast<RankedTensorType>(loadOp->getResultTypes().front()),
       loadOp->getLoc(), sharedEnc, distance);
+  // flagtree tle raw
+  alloc.getDefiningOp()->setAttr(tt::kPipelineLoadBufferAttrName,
+                                 UnitAttr::get(loadOp->getContext()));
+  return alloc;
 }
 
 void createAsyncCopy(scf::ForOp forOp, tt::LoadOp loadOp, Value alloc,
