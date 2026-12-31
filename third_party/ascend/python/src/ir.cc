@@ -967,6 +967,16 @@ void init_triton_ir(py::module &&m) {
              return self.create<arith::ConstantOp>(FloatAttr::get(
                  Float8E5M2Type::get(self.getBuilder().getContext()), v));
            })
+      .def("get_fp8e4b8",
+           [](TritonOpBuilder &self, double v) -> Value {
+             return self.create<arith::ConstantOp>(FloatAttr::get(
+                 Float8E4M3FNUZType::get(self.getBuilder().getContext()), v));
+           })
+      .def("get_fp8e5b16",
+           [](TritonOpBuilder &self, double v) -> Value {
+             return self.create<arith::ConstantOp>(FloatAttr::get(
+                 Float8E5M2FNUZType::get(self.getBuilder().getContext()), v));
+           })
       .def("get_null_value",
            [](TritonOpBuilder &self, Type type) -> Value {
              if (auto floatTy = dyn_cast<FloatType>(type))
@@ -1718,6 +1728,10 @@ void init_triton_ir(py::module &&m) {
                  c.getType(), lhs, rhs, c, lhs_scale.value_or(Value()),
                  rhs_scale.value_or(Value()), lhs_format, rhs_format, fast_math,
                  lhs_k_pack, rhs_k_pack);
+           })
+      .def("create_roundeven",
+           [](TritonOpBuilder &self, Value &val) -> Value {
+             return self.create<math::RoundEvenOp>(val);
            })
       .def("create_floor",
            [](TritonOpBuilder &self, Value &val) -> Value {

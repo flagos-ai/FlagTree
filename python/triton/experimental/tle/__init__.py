@@ -48,6 +48,9 @@ class TLEUnsupportedPrimitiveError(RuntimeError):
 def _callable_primitive_name(primitive: Callable[..., Any]) -> str:
     if primitive is scope:
         return "scope"
+    dsa = vars(language).get("dsa")
+    if dsa is not None and primitive is dsa.ascend.rint:
+        return "dsa.ascend.rint"
 
     module = getattr(primitive, "__module__", "")
     qualname = getattr(primitive, "__qualname__", "")

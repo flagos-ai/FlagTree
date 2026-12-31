@@ -18,7 +18,6 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 # THE SOFTWARE.
 import logging
-import os
 from triton.backends.ascend import utils
 
 
@@ -27,7 +26,7 @@ def test_get_logger():
     assert logger.level == logging.INFO
 
 
-def test_get_ascend_arch_from_env():
-    os.environ["TRITON_ASCEND_ARCH"] = "Ascend910_9599"
+def test_get_ascend_arch_from_env(monkeypatch):
+    monkeypatch.setenv("TRITON_ASCEND_ARCH", "Ascend910_9599")
     result = utils.get_ascend_arch_from_env()
     assert result == "Ascend910_9599"

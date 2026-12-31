@@ -30,6 +30,9 @@ TLE_PRIMITIVES = frozenset({
     "dsa.extract_element",
     "dsa.subview",
     "dsa.workspace",
+
+    # Ascend DSA
+    "dsa.ascend.rint",
 })
 
 __all__ = ["TLE_PRIMITIVES"]

@@ -6,6 +6,14 @@ import numbers
 T = core.TypeVar('T')
 
 
+def _is_fp8_math_unsupported(builder) -> bool:
+    if builder is None:
+        return False
+    from triton.backends.ascend.utils import is_ascend_910b_arch
+    from triton.runtime.interpreter import InterpreterBuilder
+    return is_ascend_910b_arch(builder.options.arch) or isinstance(builder, InterpreterBuilder)
+
+
 def _check_dtype(dtypes: List[str]) -> T:
     """
     We're following libdevice's convention to check accepted data types for math functions.
@@ -19,6 +27,12 @@ def _check_dtype(dtypes: List[str]) -> T:
 
         @wraps(fn)
         def check(*args, **kwargs):
+            semantic = kwargs.get("_semantic")
+            try:
+                builder = semantic.builder
+            except AttributeError:
+                builder = None
+            reject_fp8 = _is_fp8_math_unsupported(builder)
             # concatenate args and kwargs
             all_args = list(args) + list(kwargs.values())
             for arg in [a for a in all_args if isinstance(a, core.tensor)]:
@@ -26,6 +40,9 @@ def _check_dtype(dtypes: List[str]) -> T:
                 if hasattr(arg, 'was_bool_to_int8') and arg.was_bool_to_int8:
                     # In Triton, int1 maps to the boolean type
                     arg_type = 'int1'
+                if reject_fp8 and arg.type.scalar.is_fp8():
+                    raise ValueError(f"FP8 math.{fn.__name__} is not supported on Ascend 910B/910C or the "
+                                     "interpreter; cast to float16/bfloat16/float32 first")
                 if arg_type not in dtypes:
                     raise ValueError(f"Expected dtype {dtypes} but got {arg_type}")
             return fn(*args, **kwargs)
@@ -183,6 +200,16 @@ def rsqrt(x, _semantic=None):
 def abs(x, _semantic=None):
     x = _semantic.to_tensor(x)
     dtype = x.dtype
+    if dtype.is_fp8():
+        from triton.backends.ascend.utils import is_ascend_910b_arch
+        from triton.runtime.interpreter import InterpreterBuilder
+        if is_ascend_910b_arch(_semantic.builder.options.arch) or isinstance(_semantic.builder, InterpreterBuilder):
+            bits = _semantic.bitcast(x, core.uint8)
+            cleared = _semantic.and_(bits, 0x7F)
+            if dtype.is_fp8e4b8() or dtype.is_fp8e5b16():
+                # In FNUZ formats, 0x80 is NaN rather than -0.0 and must stay NaN.
+                cleared = _semantic.where(_semantic.equal(bits, 0x80), bits, cleared)
+            return _semantic.bitcast(cleared, dtype)
     if dtype.is_fp8e4b15():
         mask = core.full(x.shape, 0x7F, core.int8, _semantic=_semantic)
         return core.tensor(_semantic.builder.create_and(x.handle, mask.handle), x.type)
@@ -241,6 +268,9 @@ def ceil(x, _semantic=None):
     if x.type.scalar.is_int():
         return x
     elif x.type.scalar.is_floating():
+        if x.type.scalar.is_fp8() and _is_fp8_math_unsupported(_semantic.builder):
+            raise ValueError("FP8 math.ceil is not supported on Ascend 910B/910C or the interpreter; "
+                             "cast to float16/bfloat16/float32 first")
         return core.tensor(_semantic.builder.create_ceil(x.handle), x.type)
     raise ValueError("ceil does not support boolean type")
 
@@ -254,6 +284,9 @@ def fma(x, y, z, _semantic=None):
     x, y = core.binary_op_type_legalization(x, y, _semantic)
     z, x = core.binary_op_type_legalization(z, x, _semantic)
     z, y = core.binary_op_type_legalization(z, y, _semantic)
+    if x.type.scalar.is_fp8() and _is_fp8_math_unsupported(_semantic.builder):
+        raise ValueError("FP8 math.fma is not supported on Ascend 910B/910C or the interpreter; "
+                         "cast to float16/bfloat16/float32 first")
     return core.tensor(_semantic.builder.create_fma(x.handle, y.handle, z.handle), x.type)
 
 

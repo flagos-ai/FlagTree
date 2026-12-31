@@ -7,6 +7,7 @@ import pytest
 from triton.backends.ascend.utils import (
     get_cann_version_file_hash,
     get_machine_arch,
+    is_ascend_910b_arch,
 )
 
 
@@ -46,3 +47,46 @@ def test_get_cann_version_file_hash_file_not_find_case():
         mock_open_file.side_effect = FileNotFoundError
         with pytest.raises(FileNotFoundError):
             get_cann_version_file_hash()
+
+
+@pytest.mark.parametrize("arch,expected", [
+    ("Ascend910B4", False),
+    ("Ascend910_9391", False),
+    ("Ascend310B4", False),
+    ("Ascend910_9579", True),
+    ("Ascend950PR_9579", True),
+])
+def test_vec_ops_hw_saturate_uses_target_arch(arch, expected):
+    from types import SimpleNamespace
+    from triton.language.extra.cann.extension import vec_ops
+    from triton.runtime.interpreter import InterpreterBuilder
+
+    sem = SimpleNamespace(builder=SimpleNamespace(options=SimpleNamespace(arch=arch)))
+    assert vec_ops._use_910_95_hw_saturate(sem) is expected
+    interp_sem = SimpleNamespace(builder=InterpreterBuilder())
+    assert vec_ops._use_910_95_hw_saturate(interp_sem) is False
+
+
+def test_is_ascend_910b_arch_covers_910b_and_910c():
+    assert is_ascend_910b_arch("Ascend910B4") is True
+    assert is_ascend_910b_arch("Ascend910_9391") is True
+    assert is_ascend_910b_arch("Ascend910_9382") is True
+    assert is_ascend_910b_arch("Ascend910_9589") is False
+    assert is_ascend_910b_arch("Ascend310B4") is False
+    assert is_ascend_910b_arch("") is False
+    assert is_ascend_910b_arch(None) is False
+
+
+@pytest.mark.parametrize("host_950", [False, True])
+@pytest.mark.parametrize("arch,target_950", [("Ascend910B4", False), ("Ascend910_9391", False),
+                                             ("Ascend910_9579", True), ("Ascend950PR_9579", True)])
+def test_explicit_compile_target(monkeypatch, arch, target_950, host_950):
+    from triton.backends.ascend import compiler
+
+    monkeypatch.setattr(compiler, "is_compile_on_910_95", host_950)
+    options = compiler.NPUOptions(arch=arch)
+    assert options.compile_on_910_95 == target_950
+    assert options.num_stages == (1 if target_950 else 2)
+    assert options.multibuffer != target_950
+    override = compiler.NPUOptions(arch=arch, num_stages=4, multibuffer=target_950)
+    assert override.num_stages == 4 and override.multibuffer == target_950

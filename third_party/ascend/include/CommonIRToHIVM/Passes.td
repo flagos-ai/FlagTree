@@ -53,6 +53,21 @@ def CommonIRToHIVM : Pass<"commonir-to-hivm", "mlir::ModuleOp"> {
   ];
 }
 
+def LegalizeStridedDotStores : Pass<"ascend-legalize-strided-dot-stores", "mlir::ModuleOp"> {
+  let summary = "Legalize 910B/910C strided INT8 dot stores and FP8/FP64 software-storage memrefs";
+  let description = [{
+      On Ascend 910B/910C, rewrites software-storage FP8/FP64 memref bitcasts and
+      eligible kernel memref arguments to width-matched integer storage so BiShengIR
+      sub-block binding can split 2:1 without spilling UB, and legalizes 2D/3D
+      strided INT32 GM stores from INT8 matrix products via vector-core MTE3 scatter.
+  }];
+  let constructor = "triton::createLegalizeStridedDotStoresPass()";
+  let dependentDialects = ["mlir::affine::AffineDialect", "mlir::arith::ArithDialect",
+                           "mlir::memref::MemRefDialect", "mlir::scf::SCFDialect",
+                           "mlir::scope::ScopeDialect", "mlir::hivm::HIVMDialect",
+                           "mlir::tensor::TensorDialect"];
+}
+
 def ReduceSumStrength : Pass<"reduce-sum-strength", "mlir::ModuleOp"> {
   let summary = "Reduce sum strength for profitable tl.sum-style add reductions";
   let description = [{

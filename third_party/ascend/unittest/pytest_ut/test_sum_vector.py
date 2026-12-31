@@ -80,3 +80,32 @@ def test_reduce_sum(dtype, shape):
     torch_ref = torch_func(x0)
     triton_cal = triton_func(x0)
     validate_cmp(dtype, torch_ref, triton_cal)
+
+
+@triton.jit
+def _sum_int8_rows(X, Y, AXIS: tl.constexpr, KEEP: tl.constexpr, WIDE: tl.constexpr):
+    i = tl.arange(0, 16)
+    k = tl.arange(0, 128)
+    x = tl.load(X + i[:, None] * 128 + k[None, :])
+    if AXIS == 0:
+        x = tl.trans(x)
+    if WIDE:
+        result = tl.sum(x, axis=AXIS, dtype=tl.int32, keep_dims=KEEP)
+        tl.static_assert(result.dtype == tl.int32)
+    else:
+        result = tl.sum(x, axis=AXIS, keep_dims=KEEP)
+        tl.static_assert(result.dtype == tl.int8)
+    tl.store(Y + i, tl.reshape(result, (16, )))
+
+
+@pytest.mark.parametrize("axis,keep,wide", [(1, False, True), (0, True, True), (1, False, False)])
+def test_sum_int8_accumulator(axis, keep, wide):
+    x = torch.arange(-128, 128, dtype=torch.int32).to(torch.int8).repeat(8).reshape(16, 128)
+    x[2].fill_(127)
+    x[3].fill_(-128)
+    expected = x.sum(1, dtype=torch.int32)
+    if not wide:
+        expected = expected.to(torch.int8).int()
+    y = torch.empty(16, dtype=torch.int32, device="npu")
+    _sum_int8_rows[(1, )](x.npu(), y, axis, keep, wide)
+    assert torch.equal(y.cpu(), expected)

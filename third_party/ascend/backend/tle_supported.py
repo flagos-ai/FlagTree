@@ -30,4 +30,7 @@ TLE_SUPPORTED_PRIMITIVES = [
     "dsa.extract_element",
     "dsa.subview",
     "dsa.workspace",
+
+    # Ascend DSA
+    "dsa.ascend.rint",
 ]

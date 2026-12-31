@@ -24,6 +24,8 @@ from functools import lru_cache
 
 import torch
 
+from triton.backends.ascend.backend_register import unsigned_dtype_sizes
+
 
 @lru_cache()
 def _get_npu_params(active_driver, device, target):
@@ -86,7 +88,9 @@ byte_per_numel = {
     torch.complex128: 16,  # torch.complex128
 }
 
-# Some PyTorch versions expose extra fp8 dtypes. Register them when available.
+# Some PyTorch versions expose extra unsigned integer or fp8 dtypes. Register them when available.
+byte_per_numel.update(unsigned_dtype_sizes(torch))
+
 for fp8_dtype_name in (
         "float8_e4m3fn",
         "float8_e4m3fnuz",
