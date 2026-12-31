@@ -103,6 +103,11 @@ getIndirectLevel(triton::HCU::ModuleAxisInfoAnalysis &axisInfoAnalysis,
                                              axisInfoAnalysis, numStages,
                                              filterSmallVectors);
 
+  // Keep proven private MMAC operands in the consumer, out of LDS.
+  loadOpToIndLevel.remove_if([](const auto &entry) {
+    return entry.first->hasAttr("hcug.private_at_use");
+  });
+
   // Packed FP4 loads and their decode graphs need not satisfy the generic
   // async-copy heuristic: synchronous register/LDS prefetch is still useful.
   if (!forOp->hasAttr(triton::HCU::FP4DotLoop))

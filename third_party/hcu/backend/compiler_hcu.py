@@ -5,7 +5,7 @@ from triton import knobs
 from triton.runtime.errors import HSACOError
 from triton.runtime._distributed import DistributedRtContext
 from dataclasses import dataclass
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
 from types import ModuleType
 import hashlib
 import inspect
@@ -80,19 +80,20 @@ def _make_resolve_dot_scaled(arch: str):
     return resolve_dot_scaled
 
 
-def is_pingpong_schedule_enabled(arch, use_async_copy):
-    return (arch == "gfx942" or (arch == "gfx950" and use_async_copy is True)
-            ) if knobs.hcu.use_block_pingpong is None else knobs.hcu.use_block_pingpong
+def is_pingpong_schedule_enabled(arch, use_async_copy, option=None):
+    if option is not None:
+        return option
+    return arch == "gfx942" or (arch == "gfx950" and use_async_copy is True)
 
 
-def is_in_thread_transpose_enabled(arch, in_thread_transpose=False):
+def is_in_thread_transpose_enabled(arch, in_thread_transpose=False, override=None):
     # gfx938 reads a transposed dot operand out of LDS two bytes at a time
     # otherwise; transposing in registers first keeps both the local stores and
     # the local loads wide (1.17-1.35x on sparse MLA prefill). It is opt-in
     # there rather than on by default, because it also costs up to 9% on
     # kernels whose transposed operand is already read efficiently.
-    if knobs.hcu.use_in_thread_transpose is not None:
-        return knobs.hcu.use_in_thread_transpose
+    if override is not None:
+        return override
     return arch == "gfx942" or (arch == "gfx938" and in_thread_transpose)
 
 
@@ -147,10 +148,19 @@ class HIPOptions:
     optimize_epilogue: bool = True
     # See the option's description in Passes.td.
     fold_load_to_dot_operand: bool = False
+    # Let DTK select MUBUF immediate offsets for non-scratch buffers.
+    # Kernel-wide and opt-in: the resulting register allocation can change.
+    fold_buffer_offsets: bool = False
+    # Wave-local BF16 stores and direct channel scales for scaled FP8 GEMM.
+    fp8_warp_epilogue: bool = False
+    # gfx938 cache hint on unmasked, contiguous FP8 register loads.
+    fp8_a_cache_swizzle: bool = False
+    fp8_b_cache_swizzle: bool = False
     # Read a natural-order LDS tile back as a dot operand without a staging copy:
     # runs the generic dot-operand pass (which retags the buffer for the
     # transposed read) ahead of HCU's own, and lets the read go through
-    # ds_read_m32x16. Only a kernel that keeps the tile in LDS benefits; for the
+    # ds_read_m32x16 or, for an aligned gfx938 FP8 operand, ds_read_m32x32_b8.
+    # Only a kernel that keeps the tile in LDS benefits; for the
     # rest the generic pass is a no-op or a loss.
     lds_dot_operands: bool = False
     # Use the gfx938 scheduling model. Helps a peeled single-block attention
@@ -163,7 +173,19 @@ class HIPOptions:
     # 4: mmac interleave and transpose
     mmac_layout_force: int = -1
 
+    # Request BlockPingpong for this kernel. None keeps the architecture default.
+    use_block_pingpong: Optional[bool] = None
+    use_in_thread_transpose: Optional[bool] = None
+    use_async_copy: bool = False
+    env_options_resolved: bool = False
     async_copy_use_single_buffer: bool = True
+    # Unroll only after scheduling (tl.range unroll runs before it).
+    fp8_prefetch_unroll: int = 1
+    # Ordinary GEMM, independent of the MLS-specific option above.
+    # Only single requests contraction, subject to the slot reuse proof.
+    gemm_buffer_mode: str = "default"
+    # Number of compute waves along M. Zero keeps the automatic MMA layout.
+    fp8_warps_m: int = 0
 
     # The following option provides hints to the HCUGPU backend regarding instruction scheduling
     # for all `tt.dot` operations in a kernel. The "none" variant preserves the default
@@ -177,6 +199,8 @@ class HIPOptions:
     #                 Kernel library. Note, this variant requires the use of buffer load/store ops
     #                 and a special software pipelining style - i.e., 1x LDS and 1x register
     #                 prefetch buffers for each GEMM tile.
+    #                 On gfx938, two-stage FP8 staging with operand folding
+    #                 can prefetch a private K fragment independently of LDS depth.
     # attention: enables a bunch of optimizations for attention kernels, including:
     #            - iglp 2 and sched.barrier around it
     #            - sink-insts-to-avoid-spills flag to avoid register spills
@@ -206,6 +230,13 @@ class HIPOptions:
     wdra_num_mma_regs_tail: int = None
 
     def __post_init__(self):
+        for name in ("use_block_pingpong", "use_in_thread_transpose"):
+            value = getattr(self, name)
+            if value is not None and not isinstance(value, bool):
+                raise ValueError(f"{name} must be a bool or None")
+        for name in ("use_async_copy", "env_options_resolved"):
+            if not isinstance(getattr(self, name), bool):
+                raise ValueError(f"{name} must be a bool")
         gfx_major = int(self.arch[3:-2])  # Drop "gfx" prefix and minor/patch number
         warp_size = 32 if gfx_major >= 10 else 64
         object.__setattr__(self, 'warp_size', warp_size)
@@ -234,6 +265,15 @@ class HIPOptions:
 
     def hash(self):
         values = dict(self.__dict__)
+        # Resolution state does not affect codegen. Preserve the original
+        # hash for kernels using the default HCU pipeline settings.
+        del values["env_options_resolved"]
+        if self.use_block_pingpong is None:
+            del values["use_block_pingpong"]
+        if self.use_in_thread_transpose is None:
+            del values["use_in_thread_transpose"]
+        if not self.use_async_copy:
+            del values["use_async_copy"]
         values["extern_libs"] = extern_libs_hash(self.extern_libs)
         key = '_'.join([f'{name}-{val}' for name, val in values.items()])
         return hashlib.sha256(key.encode("utf-8")).hexdigest()
@@ -255,6 +295,20 @@ class HIPBackend(BaseBackend):
 
     def get_target_name(self, options) -> str:
         return f"hip:{options.arch}"
+
+    def set_env_option_defaults(self, options: dict) -> None:
+        # JIT keys are built before parse_options. Snapshot the overrides here
+        # so a cache miss, async compilation and preload all use the same values.
+        for name in ("use_block_pingpong", "use_in_thread_transpose", "use_async_copy"):
+            value = options.pop(name, None)
+            if value is not None and not isinstance(value, bool):
+                raise ValueError(f"{name} must be a bool or None")
+            if name == "use_async_copy" and value is not None:
+                options[name] = value
+            else:
+                override = getattr(knobs.hcu, name)
+                options[name] = value if override is None else override
+        options["env_options_resolved"] = True
 
     def parse_options(self, opts) -> Any:
         legacy_sched_variant = opts.pop("instruction_sched_variant", None)
@@ -298,6 +352,31 @@ class HIPBackend(BaseBackend):
 
         args.update({k: opts[k] for k in HIPOptions.__dataclass_fields__.keys() \
                      if k in opts and opts[k] is not None})
+
+        # Direct triton.compile calls do not go through the JIT hook.
+        if args.get("env_options_resolved", False) is False:
+            self.set_env_option_defaults(args)
+
+        mode = args.get("gemm_buffer_mode", "default")
+        if mode not in ("default", "sync", "double", "single"):
+            raise ValueError(f"Invalid gemm_buffer_mode: {mode}")
+        unroll = args.get("fp8_prefetch_unroll", 1)
+        if type(unroll) is not int or not 1 <= unroll <= 128:
+            raise ValueError("fp8_prefetch_unroll must be an integer in [1, 128]")
+        wm = args.get("fp8_warps_m", 0)
+        if wm and (wm < 1 or wm & (wm - 1) or args.get("num_warps", 4) % wm):
+            raise ValueError("fp8_warps_m must be zero or a power-of-two divisor of num_warps")
+        # The staging rewrite assumes a uniform, non-specialized gfx938 CTA.
+        if (self.target.arch != "gfx938" or args["arch"] != "gfx938" or args.get("wasp_enabled")
+                or args.get("num_ctas", 1) != 1):
+            args["gemm_buffer_mode"] = "default"
+            args["fp8_warps_m"] = 0
+            args["fold_buffer_offsets"] = False
+            args["fp8_warp_epilogue"] = False
+            args["fp8_a_cache_swizzle"] = False
+            args["fp8_b_cache_swizzle"] = False
+        if args.get("fold_buffer_offsets") and not self._supports_buffer_offsets(self.path_to_rocm_clang()):
+            args["fold_buffer_offsets"] = False
 
         # Consume the legacy `instruction_sched_variant` option and map it to
         # `schedule_hint`. If both are present, keep the explicit schedule_hint.
@@ -445,6 +524,17 @@ class HIPBackend(BaseBackend):
                         "Set 'TRITON_HIP_CLANG_PATH' to its path.")
 
     @staticmethod
+    @functools.lru_cache(None)
+    def _supports_buffer_offsets(clang):
+        # DTK-specific option. Probe once for the selected toolchain, before
+        # hashing HIPOptions, so unsupported compilers use the original key.
+        result = subprocess.run([
+            clang, "-target", hcu.TARGET_TRIPLE, "-mcpu=gfx938", "-nogpulib",
+            "-mllvm=-disable-buffer-with-offset=scratch", "-x", "ir", "-S", "-", "-o", os.devnull
+        ], input=b'target triple = "amdgcn-amd-amdhsa"\n', capture_output=True)
+        return result.returncode == 0
+
+    @staticmethod
     def _get_clang_args(metadata, options):
         arch_args = {
             "gfx928": [
@@ -467,6 +557,11 @@ class HIPBackend(BaseBackend):
             options_args = arch_args[options.arch]
         else:
             raise ValueError(f"Unknown arch: {options.arch}")
+
+        if options.arch == "gfx938" and options.fold_buffer_offsets:
+            # Preserve the scratch restriction. LLVM still decides whether a
+            # byte displacement fits the instruction and may be folded.
+            options_args.append("-mllvm=-disable-buffer-with-offset=scratch")
 
         version_args = {
             "18": [
@@ -578,15 +673,28 @@ class HIPBackend(BaseBackend):
         tle.passes.add_lower_async_load(pm)
         hcu.passes.ttgpuir.add_coalesce_async_copy(pm, options.arch)
         # end flagtree tle
+        fp8_layouts = (options.arch == "gfx938" and not options.wasp_enabled and options.warp_size == 64
+                       and options.num_ctas == 1)
+        mode = options.gemm_buffer_mode
+        fp8_affine = fp8_layouts and mode in ("double", "single")
+        # Persist the read capability across TTGIR serialization for LLVM lowering.
+        if fp8_layouts and options.lds_dot_operands:
+            mod.set_attr("hcug.fp8_matrix_read", ir.builder(mod.context).get_unit_attr())
         hcu.passes.ttgpuir.add_accelerate_matmul(pm, options.arch, options.matrix_instr_nonkdim, options.kpack,
-                                                 options.mmac_layout_force)
+                                                 options.mmac_layout_force,
+                                                 fp8_warps_m=options.fp8_warps_m if fp8_layouts else 0)
         passes.ttgpuir.add_remove_layout_conversions(pm)
+        # Match the scaled FP8 store before the generic epilogue changes its layout.
+        if fp8_layouts and options.fp8_warp_epilogue:
+            hcu.passes.ttgpuir.add_optimize_epilogue(pm, fp8_wave_store=True)
         if options.optimize_epilogue:
             hcu.passes.ttgpuir.add_optimize_epilogue(pm)
         if options.lds_dot_operands:
             passes.ttgpuir.add_optimize_dot_operands(pm, False)
             mod.set_attr("hcu.ds_read_m32x16", ir.builder(mod.context).get_unit_attr())
-        hcu.passes.ttgpuir.add_optimize_dot_operands(pm, options.arch, options.fold_load_to_dot_operand)
+        hcu.passes.ttgpuir.add_optimize_dot_operands(pm, options.arch, options.fold_load_to_dot_operand,
+                                                     fp8_direct=fp8_layouts and options.fold_load_to_dot_operand,
+                                                     fp8_affine=fp8_affine)
 
         hcu.passes.ttgpuir.add_mls_encoding_insertion(pm)
         passes.ttgpuir.add_remove_layout_conversions(pm)
@@ -600,17 +708,21 @@ class HIPBackend(BaseBackend):
 
         global_prefetch = getattr(knobs.hcu, "global_prefetch", 0)
         local_prefetch = getattr(knobs.hcu, "local_prefetch", 0)
-        use_async_copy = knobs.hcu.use_async_copy
+        use_async_copy = options.use_async_copy if mode == "default" else mode != "sync"
 
         # The `local-prefetch` scheduling variant requires turning on buffer ops.
         if options.schedule_hint == "local-prefetch":
             global_prefetch = 1
+            if (fp8_layouts and knobs.hcu.use_buffer_ops and options.fold_load_to_dot_operand
+                    and options.num_stages == 2 and mode in ("single", "double")
+                    and not hasattr(hcu.passes.ttgpuir, "add_stream_pipeline")):
+                mod.set_attr("hcug.fp8_private_prefetch", ir.builder(mod.context).get_unit_attr())
 
         async_copy_single_buffer = options.async_copy_use_single_buffer and (options.num_stages == 2
                                                                              and not global_prefetch)
         hcu.passes.ttgpuir.add_mls_stream_pipeline(pm, options.num_stages, global_prefetch, async_copy_single_buffer)
 
-        use_block_pingpong = is_pingpong_schedule_enabled(options.arch, use_async_copy)
+        use_block_pingpong = is_pingpong_schedule_enabled(options.arch, use_async_copy, options.use_block_pingpong)
         hcu.passes.ttgpuir.add_schedule_loops(pm, options.num_stages)
 
         if not options.wasp_enabled:
@@ -630,12 +742,13 @@ class HIPBackend(BaseBackend):
         hcu.passes.ttgpuir.add_mls_lowering_pass(pm)
 
         passes.ttgpuir.add_reduce_data_duplication(pm)
-        if is_in_thread_transpose_enabled(options.arch, options.in_thread_transpose):
+        if is_in_thread_transpose_enabled(options.arch, options.in_thread_transpose, options.use_in_thread_transpose):
             hcu.passes.ttgpuir.add_in_thread_transpose(pm)
             passes.ttgpuir.add_remove_layout_conversions(pm)
         hcu.passes.ttgpuir.add_reorder_instructions(pm)
         if use_block_pingpong and options.num_stages > 1:
-            hcu.passes.ttgpuir.add_block_pingpong(pm, options.num_stages)
+            hcu.passes.ttgpuir.add_block_pingpong(pm, options.num_stages, fp8_single_slot=fp8_layouts
+                                                  and mode == "single")
 
         if options.wasp_enabled:
             passes.ttgpuir.add_warp_specialize_hcu(pm, 2, options.wdra_enabled, options.wasp_num_load_warps,
@@ -656,15 +769,41 @@ class HIPBackend(BaseBackend):
                 options.arch,
                 knobs.hcu.use_buffer_atomics,
                 knobs.hcu.buffer_ops_analyze_small_tensor_range,
+                fp8_a_cache_swizzle=fp8_layouts and options.fp8_a_cache_swizzle,
+                fp8_b_cache_swizzle=fp8_layouts and options.fp8_b_cache_swizzle,
             )
 
         hcu.passes.ttgpuir.add_fold_true_cmpi(pm)
         passes.common.add_canonicalizer(pm)
         passes.common.add_cse(pm)
         passes.common.add_symbol_dce(pm)
-        if 1:  #use_async_copy:
-            hcu.passes.ttgpuir.add_update_async_wait_count(pm, options.arch)
+        hcu.passes.ttgpuir.add_update_async_wait_count(pm, options.arch)
+        if fp8_layouts:
+            hcu.passes.ttgpuir.add_optimize_fp8_staging(pm, options.arch, mode, options.num_stages)
         pm.run(mod, 'make_ttgir')
+        if fp8_layouts:
+            metadata["fp8_lds_slots"] = mod.get_int_attr("hcug.fp8_lds_slots") or 0
+            metadata["fp8_asymmetric_pingpong"] = bool(
+                mod.get_operation().get_bool_attr("hcug.fp8_asymmetric_pingpong"))
+            metadata["fp8_prefetched"] = bool(mod.get_operation().get_bool_attr("hcug.fp8_prefetched"))
+            reasons = []
+            if mode == "single" and metadata["fp8_lds_slots"] != 1:
+                reasons.append("single:requires_legal_unmasked_slot_reuse")
+            if options.schedule_hint == "local-prefetch" and not metadata["fp8_prefetched"]:
+                if not knobs.hcu.use_buffer_ops:
+                    reasons.append("prefetch:buffer_ops_disabled")
+                elif not options.fold_load_to_dot_operand:
+                    reasons.append("prefetch:private_layout_disabled")
+                elif options.num_stages != 2 or mode not in ("single", "double"):
+                    reasons.append("prefetch:requires_two_stage_async_pipeline")
+                else:
+                    reasons.append("prefetch:no_eligible_private_async_pair")
+            if metadata["fp8_prefetched"] and metadata["fp8_lds_slots"] not in (1, 2):
+                reasons.append("schedule:unknown_or_mixed_lds_slots")
+            if use_block_pingpong and not metadata["fp8_asymmetric_pingpong"]:
+                reasons.append("asymmetric_pingpong:prefetch_active"
+                               if metadata["fp8_prefetched"] else "asymmetric_pingpong:no_eligible_double_buffer_loop")
+            metadata["fp8_pipeline_fallback"] = ",".join(reasons)
         diagnostics = mod.get_operation().get_str_attr("hcug.async_load_diagnostics")
         if diagnostics:
             warnings.warn(diagnostics, UserWarning)
@@ -882,6 +1021,14 @@ class HIPBackend(BaseBackend):
             default_libdir = Path(__file__).parent / 'lib'
             llvm.link_extern_libs(llvm_mod, [str(default_libdir / "libnvshmem_device.bc")])
 
+        # The handoff protocol must be known before either LLVM transform.
+        # A kernel with mixed ring depths has no module-wide schedule.
+        slots = metadata.get("fp8_lds_slots", 0)
+        prefetch = (options.schedule_hint == "local-prefetch" and metadata.get("fp8_prefetched", False)
+                    and slots in (1, 2))
+        if prefetch:
+            metadata["fp8_protected_loops"] = hcu.add_protect_fp8_prefetch_llvm_pass(fns[0])
+
         llvm.optimize_module(llvm_mod, llvm.OPTIMIZE_O3, options.arch, '', [], options.enable_fp_fusion)
 
         # Architectures with architected SGPRs store the workgroup id in ttmp9 (X) and ttmp7 (Y[15:0], Z[31:16]).
@@ -892,6 +1039,24 @@ class HIPBackend(BaseBackend):
             fns[0].remove_fn_attr("amdgpu-no-workgroup-id-x")
             fns[0].remove_fn_attr("amdgpu-no-workgroup-id-y")
             fns[0].remove_fn_attr("amdgpu-no-workgroup-id-z")
+
+        if prefetch:
+            factor = options.fp8_prefetch_unroll if slots == 2 else 1
+            scheduled, unrolled = hcu.add_schedule_fp8_prefetch_llvm_pass(fns[0], factor, slots == 1)
+            metadata["fp8_scheduled_loops"] = scheduled
+            metadata["fp8_paired_loops"] = unrolled
+
+        # The consumer window has its own LDS wait. It does not require
+        # a private operand PHI or a refill in the same basic block.
+        if options.arch == "gfx938" and options.warp_size == 64 and (
+                options.schedule_hint == "local-prefetch" or src.get_int_attr("ttg.hcu.explicit-ws") is not None):
+            metadata["fp8_consumer_loops"] = hcu.add_schedule_fp8_consumer_llvm_pass(fns[0])
+
+        # Keep masked BF16 offsets close to their stores after O3 has
+        # exposed the single-use address chains. Preserve the TTGIR layout.
+        if (options.fp8_warp_epilogue and options.arch == "gfx938" and options.warp_size == 64 and options.num_ctas == 1
+                and not options.wasp_enabled):
+            metadata["fp8_store_offsets_sunk"] = hcu.sink_fp8_store_addresses(fns[0])
 
         if knobs.hcu.scalarize_packed_fops:
             hcu.add_scalarize_packed_fops_llvm_pass(fns[0])
@@ -1006,6 +1171,18 @@ class HIPBackend(BaseBackend):
             for file in [llir_file, asm_file]:
                 if os.path.exists(file):
                     os.remove(file)
+        if "fp8_pipeline_fallback" in metadata:
+            metadata.setdefault("fp8_protected_loops", 0)
+            metadata.setdefault("fp8_scheduled_loops", 0)
+            metadata.setdefault("fp8_paired_loops", 0)
+            metadata["fp8_schedule_hints"] = src.count("call void @llvm.amdgcn.sched.group.barrier")
+            metadata["fp8_matrix_reads"] = amdgcn.count("ds_read_m32x32_b8")
+            for name in ("vgpr_count", "vgpr_spill_count", "sgpr_spill_count"):
+                field = re.search(r"\." + name + r":\s+(\d+)", amdgcn)
+                metadata["hcu_" + name] = int(field[1]) if field else None
+            if options.fp8_prefetch_unroll > 1 and not metadata["fp8_paired_loops"]:
+                metadata["fp8_pipeline_fallback"] = ",".join(
+                    filter(None, (metadata["fp8_pipeline_fallback"], "unroll:no_eligible_scheduled_loop")))
         if knobs.hcu.dump_amdgcn:
             print("// -----// HCUGCN Dump //----- //")
             print(amdgcn)

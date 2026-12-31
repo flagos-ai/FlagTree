@@ -3,12 +3,14 @@
 #include "PatternTritonGPUOpToLLVM.h"
 #include "TritonHCUGPUToLLVM/TargetUtils.h"
 #include "mlir/Dialect/LLVMIR/ROCDLDialect.h"
+#include "mlir/Interfaces/ControlFlowInterfaces.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Attributes.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Types.h"
 #include "triton/Tools/LayoutUtils.h"
 #include "triton/Tools/LinearLayout.h"
+#include "llvm/ADT/DenseSet.h"
 using ::mlir::triton::gpu::MemDescType;
 
 namespace {
@@ -504,6 +506,194 @@ private:
   const HCU::TargetInfo &targetInfo;
 };
 
+// The pipeline carries a whole tile through CFG block arguments after
+// SCF-to-CF. Check every incoming descriptor, including the loop backedge
+// and the zero-trip edge into the drain. Do not infer provenance from the
+// first predecessor alone.
+static triton::gpu::LocalAllocOp getMatrixReadAllocation(Value tile) {
+  using namespace triton::gpu;
+  if (auto alloc = tile.getDefiningOp<LocalAllocOp>())
+    return alloc;
+
+  auto ty = cast<MemDescType>(tile.getType());
+  // MemDescIndexOpConversion advances the descriptor base by the physical
+  // per-CTA stride. For unpadded FP8 this is also the stride in bytes.
+  // An arbitrary slot index therefore preserves 16-byte alignment.
+  auto shape = getAllocationShapePerCTA(ty.getEncoding(), ty.getShape());
+  if (shape.size() != 2 || (shape[0] * shape[1]) % 16 ||
+      getNumCTAs(ty.getEncoding()) != 1)
+    return {};
+
+  SmallVector<Value> pending{tile};
+  llvm::SmallDenseSet<Value, 8> visited;
+  LocalAllocOp root;
+  while (!pending.empty()) {
+    Value value = pending.pop_back_val();
+    if (!visited.insert(value).second)
+      continue;
+    if (auto arg = dyn_cast<BlockArgument>(value)) {
+      Block *block = arg.getOwner();
+      if (block->isEntryBlock() || block->hasNoPredecessors())
+        return {};
+      for (auto *pred : block->getPredecessors()) {
+        auto br = dyn_cast<BranchOpInterface>(pred->getTerminator());
+        if (!br)
+          return {};
+        for (auto [i, dest] : llvm::enumerate(br->getSuccessors())) {
+          if (dest != block)
+            continue;
+          auto operands = br.getSuccessorOperands(i);
+          unsigned n = arg.getArgNumber();
+          if (n >= operands.size() || !operands[n] ||
+              operands[n].getType() != ty)
+            return {};
+          pending.push_back(operands[n]);
+        }
+      }
+      continue;
+    }
+    auto view = value.getDefiningOp<MemDescIndexOp>();
+    if (!view)
+      return {};
+    auto alloc = view.getSrc().getDefiningOp<LocalAllocOp>();
+    if (!alloc || (root && root != alloc))
+      return {};
+    auto src = view.getSrc().getType();
+    if (src.getRank() != 3 || src.getShape()[0] != 2 ||
+        src.getShape() != src.getAllocShape() ||
+        src.getShape().drop_front() != ty.getShape() ||
+        src.getEncoding() != ty.getEncoding() ||
+        src.getElementType() != ty.getElementType())
+      return {};
+    root = alloc;
+  }
+  return root;
+}
+
+// FP8 matrix read, gfx938 wave64. Like the 16-bit path above, match
+// the *actual* local_load result, not the shape of a particular GEMM.
+// Byte j of lane l comes from byte (l % 16) of the address provided by
+// lane 16*(l/16) + 2*(j%8) + j/8. Invert that mapping into the consumer
+// layout. An aligned, contiguous group of 16 bytes must exist in LDS.
+class LocalLoadDsReadM32x32OpConversion
+    : public ConvertOpToLLVMPattern<triton::gpu::LocalLoadOp> {
+public:
+  LocalLoadDsReadM32x32OpConversion(const LLVMTypeConverter &converter,
+                                    const HCU::TargetInfo &targetInfo,
+                                    ModuleOp module, PatternBenefit benefit)
+      : ConvertOpToLLVMPattern(converter, benefit), targetInfo(targetInfo) {
+    // Resolve CFG provenance before dialect conversion rewrites block
+    // arguments to LLVM structs and obscures the originating allocation.
+    if (targetInfo.getArch() == "gfx938" &&
+        module->hasAttr("hcug.fp8_matrix_read"))
+      module.walk([&](triton::gpu::LocalLoadOp load) {
+        auto ty = load.getSrc().getType();
+        if (ty.getRank() == 2 && isa<Float8E4M3FNType>(ty.getElementType()) &&
+            isa<triton::gpu::SwizzledSharedEncodingAttr>(ty.getEncoding()))
+          if (auto root = getMatrixReadAllocation(load.getSrc()))
+            allocations.try_emplace(load.getOperation(), root);
+      });
+  }
+
+private:
+  llvm::DenseMap<Operation *, triton::gpu::LocalAllocOp> allocations;
+
+public:
+  LogicalResult
+  matchAndRewrite(triton::gpu::LocalLoadOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto mod = op->getParentOfType<ModuleOp>();
+    if (!mod || !mod->hasAttr("hcug.fp8_matrix_read") ||
+        targetInfo.getArch() != "gfx938" || targetInfo.getWarpSize() != 64)
+      return failure();
+    MemDescType src = op.getSrc().getType();
+    RankedTensorType dst = op.getType();
+    auto enc = dyn_cast_or_null<triton::gpu::DotOperandEncodingAttr>(
+        dst.getEncoding());
+    if (!enc || enc.getKWidth() != 8 || dst.getRank() != 2 ||
+        src.getRank() != 2 || !isa<Float8E4M3FNType>(dst.getElementType()) ||
+        !isa<triton::gpu::SwizzledSharedEncodingAttr>(src.getEncoding()) ||
+        SharedMemoryObject::getMaskSpanOffsets(src) != 0)
+      return failure();
+    auto mma = dyn_cast<triton::gpu::AMDMfmaEncodingAttr>(enc.getParent());
+    if (!mma || !mma.isHCUMmac() || mma.getInstrShape().size() != 3 ||
+        mma.getInstrShape()[0] != 16 || mma.getInstrShape()[1] != 16 ||
+        mma.getInstrShape()[2] != 32 || triton::gpu::getNumCTAs(mma) != 1)
+      return failure();
+    // Use the root solely to prove alignment. The converted descriptor
+    // below already includes the dynamic slot offset.
+    auto alloc = allocations.lookup(op.getOperation());
+    if (!alloc || !alloc.isSharedMemoryAlloc() ||
+        alloc.getAlignmentOrDefault() < 16 ||
+        alloc.getAlignmentOrDefault() % 16)
+      return failure();
+    auto off = alloc->getAttrOfType<IntegerAttr>("allocation.offset");
+    auto global = mod.lookupSymbol<LLVM::GlobalOp>("global_smem");
+    if (!off || off.getInt() % 16 || !global ||
+        global.getAlignment().value_or(1) < 16)
+      return failure();
+    auto ctx = rewriter.getContext();
+    auto reg = str_attr("register"), lane = str_attr("lane");
+    auto warp = str_attr("warp"), block = str_attr("block");
+    auto ll = triton::gpu::toLinearLayout(dst);
+    auto shared = triton::gpu::toLinearLayout(src);
+    auto map = ll.invertAndCompose(shared).quotient({block});
+    if (!map || map->getInDimSize(lane) != 64 || map->getInDimSize(reg) < 16)
+      return failure();
+    // Each output lane's low four bits must index a contiguous 16B
+    // segment. Every other basis must preserve its alignment.
+    unsigned varying = 0;
+    for (auto dim : map->getInDimNames()) {
+      for (int i = 0; i < map->getInDimSizeLog2(dim); ++i) {
+        int val = map->getBasis(dim, i)[0];
+        if ((dim == reg && i < 4) || (dim == lane && i >= 4) || dim == warp)
+          varying |= val;
+        if (dim == lane && i < 4 ? val != (1 << i) : (val & 15) != 0)
+          return failure();
+      }
+    }
+    auto loc = op.getLoc();
+    auto b = TritonLLVMOpBuilder(loc, rewriter);
+    auto elem = getTypeConverter()->convertType(dst.getElementType());
+    auto smem = LLVM::getSharedMemoryObjectFromStruct(loc, adaptor.getSrc(),
+                                                      elem, rewriter);
+    auto [l, w] = getLaneAndWarpId(rewriter, loc);
+    Value logicalLane = b.and_(l, b.i32_val(48));
+    Value logicalReg = b.add(b.lshr(b.and_(l, b.i32_val(14)), b.i32_val(1)),
+                             b.shl(b.and_(l, b.i32_val(1)), b.i32_val(3)));
+    auto base =
+        applyLinearLayout(loc, rewriter, *map,
+                          {{reg, logicalReg}, {lane, logicalLane}, {warp, w}});
+    SmallVector<Value> values;
+    for (int r = 0; r < map->getInDimSize(reg); r += 16) {
+      auto delta = map->apply({{reg, r}, {lane, 0}, {warp, 0}})[0].second;
+      // Fold XOR into the instruction immediate only when addition
+      // cannot carry into any varying address bit.
+      bool imm = delta >= 0 && delta < 65536 && !(varying & delta);
+      Value byteOffset = base[0].second;
+      if (!imm)
+        byteOffset = b.xor_(byteOffset, b.i32_val(delta));
+      Value addr = b.gep(ptr_ty(ctx, 3), i8_ty, smem.getBase(), byteOffset,
+                         LLVM::GEPNoWrapFlags::inbounds);
+      auto raw = LLVM::createLLVMIntrinsicCallOp(
+                     rewriter, loc, "llvm.hcu.ds.read.m32x32.b8",
+                     {vec_ty(i32_ty, 4)}, {addr, b.i32_val(imm ? delta : 0)})
+                     .getResult(0);
+      Value bytes = b.bitcast(raw, vec_ty(elem, 16));
+      for (int j = 0; j < 16; ++j)
+        values.push_back(b.extract_element(elem, bytes, b.i32_val(j)));
+    }
+    auto packed = LLVM::LLVMStructType::getLiteral(
+        ctx, SmallVector<Type>(values.size(), elem));
+    rewriter.replaceOp(
+        op, packLLElements(loc, getTypeConverter(), values, rewriter, packed));
+    return success();
+  }
+
+private:
+  const HCU::TargetInfo &targetInfo;
+};
+
 class LocalLoadPackedTransposedOpConversion
     : public ConvertOpToLLVMPattern<
           triton::hcugpu::LocalLoadPackedTransposedOp> {
@@ -801,12 +991,15 @@ private:
 
 void mlir::triton::HCU::populateMemoryOpToLLVMPatterns(
     LLVMTypeConverter &typeConverter, RewritePatternSet &patterns,
-    const TargetInfo &targetInfo, PatternBenefit benefit) {
+    const TargetInfo &targetInfo, ModuleOp module, PatternBenefit benefit) {
   PatternBenefit transBenefit = PatternBenefit(benefit.getBenefit() + 1);
   PatternBenefit barrierBenefit = PatternBenefit(benefit.getBenefit() + 1);
 
   patterns.add<TransLocalLoadOpConversion>(typeConverter, targetInfo,
                                            transBenefit);
+  patterns.add<LocalLoadDsReadM32x32OpConversion>(
+      typeConverter, targetInfo, module,
+      PatternBenefit(benefit.getBenefit() + 2));
   patterns.add<LocalLoadDsReadM32x16OpConversion>(
       typeConverter, targetInfo, PatternBenefit(benefit.getBenefit() + 2));
   patterns.add<LocalLoadPackedTransposedOpConversion>(typeConverter, targetInfo,

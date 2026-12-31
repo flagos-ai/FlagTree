@@ -14,6 +14,7 @@
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/Transforms/DecomposeScaledBlocked.h"
 #include "triton/Dialect/TritonGPU/Transforms/LayoutPropagationUtility.h"
+#include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Tools/LayoutUtils.h"
 #include "triton/Tools/LinearLayout.h"
 #include "llvm/ADT/TypeSwitch.h"
@@ -837,14 +838,15 @@ class BlockedToMFMA : public OpRewritePattern<tt::DotOp> {
 
   HCUISAFeature features;
   MmacLayout mmacLayout; // Added for HCUs
+  unsigned fp8WarpsM;
 
 public:
   BlockedToMFMA(MLIRContext *context, int mfmaVersion, int nonKDim, int kPack,
                 HCUISAFeature features, MmacLayout mmacLayout,
-                PatternBenefit benefit = 1)
+                unsigned fp8WarpsM, PatternBenefit benefit = 1)
       : OpRewritePattern(context, benefit), mfmaVersion(mfmaVersion),
         nonKDim(nonKDim), kPack(kPack), features(features),
-        mmacLayout(mmacLayout) {}
+        mmacLayout(mmacLayout), fp8WarpsM(fp8WarpsM) {}
 
   LogicalResult matchAndRewrite(tt::DotOp dotOp,
                                 PatternRewriter &rewriter) const override {
@@ -947,6 +949,15 @@ public:
           warpsPerTileMFMA(dotOp, retShape, numWarps, {tileM, tileN});
     }
 
+    // The consumer grid is a layout hint, never a producer count.
+    unsigned wm = fp8WarpsM;
+    if (rank == 2 && !useMatrixLoad && wm && numWarps % wm == 0 &&
+        isa<Float8E4M3FNType>(aElemType) && isa<Float8E4M3FNType>(bElemType) &&
+        mDim == 16 && nDim == 16 && kDim == 32 && !isChainDotHead(dotOp) &&
+        !isChainDotTail(dotOp) && retShape[0] % (16 * wm) == 0 &&
+        retShape[1] % (16 * (numWarps / wm)) == 0)
+      warpsPerTile = {wm, static_cast<unsigned>(numWarps / wm)};
+
     Type mfmaAccType;
     if (oldRetType.getElementType().isIntOrIndex())
       mfmaAccType = rewriter.getIntegerType(32);
@@ -1014,6 +1025,23 @@ public:
     auto isDotChainTail = isChainDotTail(dotOp);
     if (!isDotChainTail)
       kWidth *= kPack;
+
+    // Packing consecutive MMACs must not duplicate a lane's K slice.
+    // A legal packed fragment spans whole instructions, divides the K
+    // panel and fits in a single 128-bit vector.
+    if (!isDotChainTail && isa<Float8E4M3FNType>(aElemType) &&
+        aElemType == bElemType && kDim && kBase) {
+      auto arch = getHCUArch(dotOp->getParentOfType<ModuleOp>());
+      if (arch && arch->split(':').first == "gfx938") {
+        int64_t bk = oldAType.getShape().back();
+        unsigned vectorElems = 128 / aElemType.getIntOrFloatBitWidth();
+        unsigned pack =
+            kPack > 0 ? std::min<unsigned>(kPack, vectorElems / kBase) : 1;
+        if (!pack || bk <= 0 || bk % (int64_t(kDim) * pack))
+          pack = 1;
+        kWidth = kBase * pack;
+      }
+    }
 
     // For FA fwd kernel with f16 elementTy, we limit the 2nd dot to have
     // kWidth = 4 so that the coversion from #mma (result of 1st dot)
@@ -1808,6 +1836,7 @@ struct TritonHCUGPUAccelerateMatmulPass
           context,
           archGenerationName == "gfx946" ? 3 : getMfmaVersion(isaFamily),
           matrixInstructionSize, kPack, features, mmacLayout,
+          archGenerationName == "gfx938" ? fp8WarpsM.getValue() : 0,
           /*benefit=*/2);
       break;
     case ISAFamily::RDNA3:

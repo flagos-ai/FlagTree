@@ -68,7 +68,7 @@ class Pingponger {
 public:
   Pingponger(scf::ForOp forOp, int32_t numWarps, int32_t numStages)
       : forOp(forOp), numWarps(numWarps), numStages(numStages) {}
-  void getDotPingponged();
+  void getDotPingponged(bool fp8SingleSlot);
 
 private:
   void genOffsetConstants(Location loc, OpBuilder &builder, unsigned numSlices,
@@ -938,7 +938,7 @@ void Pingponger::addAsymmetricSyncToLoop(OpBuilder &builder, Location loc) {
       tt::hcugpu::CondBarrierOp::create(builder, loc, warpLow);
 }
 
-void Pingponger::getDotPingponged() {
+void Pingponger::getDotPingponged(bool fp8SingleSlot) {
   if (numStages <= 1) {
     LDBG("Pingpong pass expect a loop transformed by pipeliner that prefetches "
          "memory and reduces dependencies among the operations in the same "
@@ -1006,6 +1006,62 @@ void Pingponger::getDotPingponged() {
   }
 
   useAsyncCopy = (asyncCopyOps.size() > 0);
+  // One async panel and one register operand. Keep both groups of waves
+  // in phase: the ready wait protects an LDS tile shared by all waves.
+  // Delimit the memory and dot clusters without moving any operation or
+  // changing the number of workgroup barriers.
+  if (numStages == 2 && (numWarps == 4 || numWarps == 8) &&
+      dotOps.size() == 1 && asyncCopyOps.size() == 1 &&
+      asyncCommitOps.size() == 1 && asyncWaitOps.size() == 1 &&
+      gLoadOps.size() == 1 && lLoadOps.size() == 1) {
+    auto mod = forOp->getParentOfType<ModuleOp>();
+    auto arch = getHCUArch(mod);
+    auto direct = [&](Operation *op) {
+      return op->getBlock() == forOp.getBody();
+    };
+    // Slot contraction runs later. Leave its candidates and the LLVM
+    // private-prefetch schedule untouched.
+    if (!arch || arch->split(':').first != "gfx938" ||
+        ttg::TritonGPUDialect::getThreadsPerWarp(mod) != 64 || fp8SingleSlot ||
+        mod->hasAttr("hcug.fp8_prefetched") || !lStoreOps.empty() ||
+        !scaledDotOps.empty() || !direct(dotOps.front()) ||
+        !direct(gLoadOps.front()) || !direct(lLoadOps.front()) ||
+        !direct(asyncCopyOps.front()) || !direct(asyncCommitOps.front()) ||
+        !direct(asyncWaitOps.front()) || gLoadOps.front().getIsVolatile() ||
+        asyncCopyOps.front().getIsVolatile() ||
+        dotOps.front().getType().getRank() != 2 ||
+        llvm::any_of(forOp.getBody()->getOperations(), [](Operation &op) {
+          return op.getNumRegions() || isa<gpu::BarrierOp, ROCDL::SBarrierOp,
+                                           tt::hcugpu::CondBarrierOp>(op);
+        }))
+      return;
+    auto dot = dotOps.front();
+    auto load = gLoadOps.front();
+    auto read = lLoadOps.front();
+    auto copy = asyncCopyOps.front();
+    auto slot = copy.getResult().getDefiningOp<ttg::MemDescIndexOp>();
+    if (!slot || slot.getSrc().getType().getShape().front() != 2 ||
+        !load->hasAttr("hcug.private_at_use") || load.getMask() ||
+        copy.getMask() || !copy->isBeforeInBlock(dot) ||
+        !asyncCommitOps.front()->isBeforeInBlock(dot) ||
+        !isa<Float8E4M3FNType>(dot.getA().getType().getElementType()) ||
+        !isa<Float8E4M3FNType>(dot.getB().getType().getElementType()))
+      return;
+    auto privateOperand =
+        dot.getA() == read.getResult() ? dot.getB() : dot.getA();
+    auto cvt = privateOperand.getDefiningOp<ttg::ConvertLayoutOp>();
+    if ((dot.getA() != read.getResult() && dot.getB() != read.getResult()) ||
+        !cvt || cvt.getSrc() != load.getResult())
+      return;
+    mod->setAttr("hcug.fp8_asymmetric_pingpong", builder.getBoolAttr(true));
+    builder.setInsertionPoint(dot);
+    ROCDL::SchedBarrier::create(builder, loc, 1);
+    ROCDL::SetPrioOp::create(builder, loc, highPriority);
+    builder.setInsertionPointAfter(dot);
+    ROCDL::SetPrioOp::create(builder, loc, lowPriority);
+    return;
+  }
+
   int64_t gloadSize = useAsyncCopy ? asyncCopyOps.size() : gLoadOps.size();
   int64_t dotSize =
       scaledDotOps.size() > 0 ? scaledDotOps.size() : dotOps.size();
@@ -1240,7 +1296,7 @@ struct TritonHCUGPUBlockPingpongPass
     for (auto funcOp : m.getOps<tt::FuncOp>()) {
       funcOp.walk([&](scf::ForOp forOp) {
         Pingponger pingponger(forOp, ttg::lookupNumWarps(forOp), numStages);
-        pingponger.getDotPingponged();
+        pingponger.getDotPingponged(fp8SingleSlot);
       });
     }
   }

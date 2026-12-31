@@ -125,7 +125,7 @@ struct ConvertHCUDistributedToLLVM
     int HCUBenefit = commonBenefit + 1;
 
     HCU::populateMemoryOpToLLVMPatterns(typeConverter, patterns, targetInfo,
-                                        HCUBenefit);
+                                        mod, HCUBenefit);
     mlir::triton::populateMemoryOpToLLVMPatterns(typeConverter, targetInfo,
                                                  patterns, commonBenefit);
     mlir::triton::populateMakeRangeOpToLLVMPattern(typeConverter, targetInfo,

@@ -668,6 +668,76 @@ void scheduleStreamOps(const LoadToStreamOpMap &loadToStreamOp,
   }
 }
 
+// The private load is deliberately excluded from LDS allocation. Give it
+// a stage only if its peer actually becomes an asynchronous copy.
+static tt::LoadOp getPrivatePrefetch(scf::ForOp loop) {
+  auto mod = loop->getParentOfType<ModuleOp>();
+  if (!mod->hasAttr("hcug.fp8_private_prefetch"))
+    return {};
+  auto lo = loop.getLowerBound().getDefiningOp<arith::ConstantIntOp>();
+  auto hi = loop.getUpperBound().getDefiningOp<arith::ConstantIntOp>();
+  auto step = loop.getStep().getDefiningOp<arith::ConstantIntOp>();
+  if (!lo || !hi || !step || lo.value() != 0 || step.value() != 1 ||
+      hi.value() < 2)
+    return {};
+
+  // Do not speculate across a store, an unknown side effect or a masked tail.
+  unsigned loads = 0;
+  for (auto &op : loop.getBody()->without_terminator()) {
+    if (auto ld = dyn_cast<tt::LoadOp>(op)) {
+      // A loop-invariant boundary on the shared side stays attached to
+      // its existing copy. Never speculate a masked private operand.
+      if (ld.getIsVolatile() ||
+          (ld.getMask() && (!loop.isDefinedOutsideOfLoop(ld.getMask()) ||
+                            ld->hasAttr("hcug.private_at_use"))) ||
+          (ld.getOther() && !loop.isDefinedOutsideOfLoop(ld.getOther())))
+        return {};
+      ++loads;
+    } else if (op.getNumRegions() || !isMemoryEffectFree(&op)) {
+      return {};
+    }
+  }
+  auto dots = llvm::to_vector(loop.getBody()->getOps<tt::DotOp>());
+  if (dots.size() != 1 || loads != 2)
+    return {};
+  for (unsigned side : {0u, 1u}) {
+    auto cvt =
+        dots.front()->getOperand(side).getDefiningOp<ttg::ConvertLayoutOp>();
+    if (!cvt || !cvt->hasOneUse() || cvt->getBlock() != loop.getBody())
+      continue;
+    auto load = cvt.getSrc().getDefiningOp<tt::LoadOp>();
+    if (!load || !load->hasAttr("hcug.private_at_use") || !load->hasOneUse() ||
+        load->getBlock() != loop.getBody())
+      continue;
+    auto enc =
+        dyn_cast<ttg::DotOperandEncodingAttr>(cvt.getType().getEncoding());
+    auto ty = cvt.getType();
+    if (!enc || enc.getOpIdx() != side || ty.getRank() != 2 ||
+        !isa<Float8E4M3FNType>(ty.getElementType()))
+      continue;
+    auto mma = dyn_cast<ttg::AMDMfmaEncodingAttr>(enc.getParent());
+    if (!mma || !mma.isHCUMmac() || mma.getInstrShape().size() != 3)
+      continue;
+
+    // The private load already passed the planner's alignment and lane
+    // contiguity checks. A wave consumes M*K or N*K values per MMAC.
+    auto shape = mma.getInstrShape();
+    int64_t bk = ty.getDimSize(1 - side);
+    unsigned lanes = ttg::TritonGPUDialect::getThreadsPerWarp(mod);
+    unsigned elems = shape[side] * shape[2];
+    if (!lanes || !elems || elems % lanes || bk <= 0 || bk % shape[2])
+      continue;
+    unsigned fragment = elems / lanes;
+    unsigned vectorElems = 128 / ty.getElementType().getIntOrFloatBitWidth();
+    // Respect the chosen load width, including unpacked instructions.
+    unsigned width = enc.getKWidth();
+    if (width && width <= vectorElems && width % fragment == 0 &&
+        (bk / shape[2]) % (width / fragment) == 0)
+      return load;
+  }
+  return {};
+}
+
 void updateSchedule(scf::ForOp &forOp, const LoadToInfoMap &loadToInfo,
                     tt::CoarseSchedule &schedule,
                     triton::HCU::ModuleAxisInfoAnalysis &axisInfoAnalysis,
@@ -686,11 +756,23 @@ void updateSchedule(scf::ForOp &forOp, const LoadToInfoMap &loadToInfo,
                           waitAtTail, clusters, schedule)))
     return;
 
+  tt::LoadOp prefetch;
+  if (numStages == 2 && maxDist == 0 && useAsyncCopy && loadToInfo.size() == 1)
+    prefetch = getPrivatePrefetch(forOp);
+
   // Convert the loads into shared memory allocations and loads from them.
   auto loadToStreamOps = createStreamOps(loadToInfo, forOp, numBuffers,
                                          useAsyncCopy, axisInfoAnalysis);
 
   scheduleStreamOps(loadToStreamOps, schedule, stages, clusters);
+  if (prefetch && loadToStreamOps.size() == 1 &&
+      std::holds_alternative<AsyncCopyChainOps>(
+          loadToStreamOps.begin()->second)) {
+    schedule.insert(prefetch, stages[SCHED_GLOBAL_LOAD],
+                    clusters[SCHED_GLOBAL_LOAD]);
+    forOp->getParentOfType<ModuleOp>()->setAttr(
+        "hcug.fp8_prefetched", BoolAttr::get(forOp.getContext(), true));
+  }
   dumpSchedule(schedule, "Coarse schedule stream ops:");
 
   scheduleDependencies(forOp, schedule);
@@ -886,11 +968,10 @@ void lowerLoops(ModuleOp moduleOp, bool useAsyncCopy, bool usePingpong) {
   triton::HCU::ModuleAxisInfoAnalysis axisInfoAnalysis(moduleOp);
   SmallVector<scf::ForOp> loops;
   moduleOp->walk([&](scf::ForOp forOp) { loops.push_back(forOp); });
-  if (loops.empty())
-    return;
   for (auto forOp : loops) {
     lowerLoop(forOp, axisInfoAnalysis, useAsyncCopy, usePingpong);
   }
+  moduleOp->removeAttr("hcug.fp8_private_prefetch");
 }
 
 } // namespace mlir

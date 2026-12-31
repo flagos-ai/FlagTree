@@ -206,6 +206,16 @@ struct ConvertTritonHCUGPUToLLVM
 
     AMD::addWaitCntHCU(mod);
 
+    RewritePatternSet patterns(context);
+    int commonBenefit = patternBenefitPrioritizeOverLLVMConversions;
+    // Make benefit for HCU specific patterns higher so they apply before common
+    // patterns
+    int HCUBenefit = commonBenefit + 1;
+    // Capture the original CFG edges before function lowering replaces
+    // shared-memory block arguments with LLVM structs.
+    HCU::populateMemoryOpToLLVMPatterns(typeConverter, patterns, targetInfo,
+                                        mod, HCUBenefit);
+
     // Lower functions
     {
       TritonLLVMFunctionConversionTarget funcTarget(*context);
@@ -302,11 +312,6 @@ struct ConvertTritonHCUGPUToLLVM
     // other values will be DCEed if not used hereafter.
     OpBuilder::InsertPoint indexInsertPoint;
 
-    RewritePatternSet patterns(context);
-    int commonBenefit = patternBenefitPrioritizeOverLLVMConversions;
-    // Make benefit for HCU specific patterns higher so they apply before common
-    // patterns
-    int HCUBenefit = commonBenefit + 1;
     auto populatePatterns1 = [&](auto populateFunc, int benefit) {
       populateFunc(typeConverter, patterns, axisInfoAnalysis, allocation,
                    benefit);
@@ -361,8 +366,6 @@ struct ConvertTritonHCUGPUToLLVM
     populatePatterns7(mlir::triton::populateGatherOpToLLVMPatterns,
                       commonBenefit);
 
-    HCU::populateMemoryOpToLLVMPatterns(typeConverter, patterns, targetInfo,
-                                        HCUBenefit);
     mlir::triton::populateMemoryOpToLLVMPatterns(typeConverter, targetInfo,
                                                  patterns, commonBenefit);
     mlir::triton::populateMakeRangeOpToLLVMPattern(typeConverter, targetInfo,

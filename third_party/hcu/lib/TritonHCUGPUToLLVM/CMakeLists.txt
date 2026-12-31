@@ -37,10 +37,13 @@ add_triton_library(TritonHCUGPUToLLVM
     OptimizeLDSUtility.cpp
     SPMDOpToLLVM.cpp
     SchedInstructions.cpp
+    FP8Consumer.cpp
+    FP8Prefetch.cpp
     UpcastMXFPToLLVM.cpp
     Fp4ToFpOpToLLVM.cpp
     MembarUtility.cpp
     WaitCntHCUUtility.cpp
+    FP8StoreAddress.cpp
     ScalarizePackedFOps.cpp
     TDMUtility.cpp
     BarrierOpToLLVM.cpp

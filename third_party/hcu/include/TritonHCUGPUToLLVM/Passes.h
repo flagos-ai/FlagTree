@@ -8,6 +8,7 @@
 #include "llvm/IR/Function.h"
 
 #include <memory>
+#include <utility>
 
 namespace mlir {
 
@@ -31,6 +32,12 @@ namespace mlir::triton::HCU {
 /// @return created pass
 std::unique_ptr<OperationPass<ModuleOp>>
 createOptimizeLDSUsagePass(StringRef arch, int32_t customLDSLimit = 0);
+
+/// Protect eligible gfx938 FP8 loops before LLVM optimization.
+unsigned protectFP8Prefetch(llvm::Function &F);
+/// Return the counts of scheduled and explicitly unrolled loops after O3.
+std::pair<unsigned, unsigned>
+scheduleFP8Prefetch(llvm::Function &F, unsigned unroll, bool singleSlot);
 
 void runScalarizePackedFOpsPass(llvm::Function &F);
 
