@@ -18,7 +18,7 @@
 #include "tle/dialect/include/Conversion/TleToLLVM/FlagCxOpToLLVM/GetWorldRankOpToLLVM.h"
 #include "tle/dialect/include/Conversion/TleToLLVM/GetDeviceIdToFlagCX.h"
 #include "tle/dialect/include/Conversion/TleToLLVM/LocalPointersOpToLLVM.h"
-#include "tle/dialect/include/Conversion/TleToLLVM/NodeTransferOpToLLVM.h"
+#include "tle/dialect/include/Conversion/TleToLLVM/RemoteTransferOpToLLVM.h"
 #include "tle/dialect/include/Conversion/TleToLLVM/SignalOpToLLVM.h"
 #include "tle/dialect/include/IR/Dialect.h"
 #endif
@@ -520,8 +520,8 @@ struct ConvertTritonMUSAGPUToLLVM
                                                             patterns, benefit);
     mlir::triton::tle::populateRemotePointersOpToLLVMPatterns(
         typeConverter, targetInfo, patterns, benefit);
-    mlir::triton::tle::populateNodeTransferOpToLLVMPatterns(typeConverter,
-                                                            patterns, benefit);
+    mlir::triton::tle::populateRemoteTransferOpToLLVMPatterns(
+        typeConverter, patterns, benefit);
 #endif
 #endif
     mlir::triton::MUSA::populateConvertLayoutOpToLLVMPatterns(

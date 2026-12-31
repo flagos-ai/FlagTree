@@ -28,6 +28,7 @@
 #include "tle/dialect/include/Analysis/TlePipeEffectAnalysis.h"
 #include "tle/dialect/include/IR/Dialect.h"
 #include "tle/dialect/include/IR/ExactSMEM.h"
+#include "tle/dialect/include/Transforms/TransformAttrs.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "llvm/ADT/DenseSet.h"
 #endif
@@ -78,6 +79,15 @@ void processProducerAcquireOp(OpBuilder &builder, ttnvws::ProducerAcquireOp op,
   auto waitOp = ttng::WaitBarrierOp::create(builder, loc, bufferEmpty, phase);
   assert(op.getOperation()->hasAttr("async_task_id"));
   setAsyncTaskIds(waitOp, getAsyncTaskIds(op.getOperation()));
+#ifdef __TLE__
+  if (op->hasAttrOfType<UnitAttr>(ttle::kTlePipeCollectiveAcquireAttr)) {
+    // A subset of the writer role can publish the slot. Join the role after
+    // the empty wait so a reader cannot recycle the phase before all writers
+    // have observed it.
+    auto barrier = ttg::LocalBarrierOp::create(builder, loc);
+    setAsyncTaskIds(barrier, getAsyncTaskIds(op.getOperation()));
+  }
+#endif
 }
 
 void processProducerCommitOp(OpBuilder &builder, ttnvws::ProducerCommitOp op,

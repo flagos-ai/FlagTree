@@ -56,11 +56,11 @@ export VLLM_CONFIGURE_LOGGING=1
 export GEMS_VENDOR=kunlunxin
 
 nohup vllm serve ./Qwen3.6-27B/  \
-    --tensor-parallel-size 4 \
+    --tensor-parallel-size 2 \
     --port "${VLLM_QWEN3_PORT}" \
     --served-model-name qwen36 \
-    --max-model-len 16384 \
-    --max-num-seqs 256 \
+    --max-model-len 8192 \
+    --max-num-seqs 64 \
     --gpu-memory-utilization 0.8 \
     --trust-remote-code \
     --dtype bfloat16 >vllm.log 2>&1 &

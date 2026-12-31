@@ -9,6 +9,10 @@ target_sources(TritonTools PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/spec_cpp/lib/Tools/SwizzleDumpUtils.cpp
 )
 
+if(FLAGTREE_COMMON_IR_ENABLED)
+  add_subdirectory(commonir)
+endif()
+
 if(FLAGTREE_PLUGIN)
   set(PLUGIN_DIR "${Python3_SITELIB}/triton/_C")
 elseif(EDITABLE_MODE)

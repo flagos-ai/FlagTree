@@ -30,7 +30,7 @@ if(FLAGTREE_MTHREADS_TLE)
     add_subdirectory(
       ${CMAKE_SOURCE_DIR}/third_party/tle/dialect/lib/Tools
       ${CMAKE_BINARY_DIR}/third_party/tle/dialect/lib/Tools)
-    add_subdirectory(tle/dialect/lib/NodeTransfer)
+    add_subdirectory(tle/dialect/lib/RemoteTransfer)
     add_subdirectory(tle/dialect/lib/Conversion/FlagCxToLLVM)
   endif()
   add_subdirectory(tle)
@@ -56,7 +56,7 @@ if(TRITON_BUILD_PYTHON_MODULE)
         MUSATLEFrontendTransforms
         TleTableGen)
     if(FLAGCX_ENABLED)
-      list(APPEND _MTHREADS_TLE_PLUGIN_LIBS TritonTLENodeTransferTransforms)
+      list(APPEND _MTHREADS_TLE_PLUGIN_LIBS TritonTLERemoteTransferTransforms)
       list(APPEND _MTHREADS_TLE_PLUGIN_DEPS TritonTLETransformsIncGen)
     endif()
   else()

@@ -24,10 +24,12 @@
 #include "tle/utils/include/TleRawMaterialize.h"
 #include "ir.h"
 #include "mlir/IR/IRMapping.h"
+#include "mlir/IR/SymbolTable.h"
 #include "mlir/Parser/Parser.h"
 #include "tle/utils/include/Protocol.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVectorExtras.h"
+#include "llvm/ADT/StringSet.h"
 
 using namespace mlir;
 namespace tle = mlir::triton::tle;
@@ -74,26 +76,117 @@ LLVM::LLVMFuncOp findExternalLLVMFunc(ModuleOp module,
   return func;
 }
 
+FailureOr<llvm::StringMap<Operation *>> renameLLVMSymbols(
+    ModuleOp module,
+    llvm::function_ref<StringAttr(Operation *)> targetNameGenerator) {
+
+  llvm::StringMap<Operation *> originals;
+  llvm::StringSet<> occupied, finalNames;
+  SmallVector<std::pair<Operation *, StringAttr>> changes;
+
+  for (Operation &op : module.getBody()->getOperations()) {
+    auto name = op.getAttrOfType<StringAttr>(SymbolTable::getSymbolAttrName());
+    if (name)
+      occupied.insert(name.getValue());
+    if (!isa<LLVM::LLVMFuncOp, LLVM::GlobalOp>(op))
+      continue;
+
+    auto finalName = targetNameGenerator(&op);
+    if (!finalName || finalName.getValue().empty() ||
+        !finalNames.insert(finalName.getValue()).second) {
+      return failure();
+    }
+    if (Operation *other = module.lookupSymbol(finalName.getValue())) {
+      if (!isa<LLVM::LLVMFuncOp, LLVM::GlobalOp>(other)) {
+        return failure();
+      }
+    }
+    occupied.insert(finalName);
+    originals[name.getValue()] = &op;
+    if (name != finalName)
+      changes.emplace_back(&op, finalName);
+  }
+
+  unsigned temporaryIndex = 0;
+  for (auto [op, finalName] : changes) {
+    std::string temporary;
+    do {
+      temporary = "__tle_raw_rename_tmp_" + std::to_string(temporaryIndex++);
+    } while (!occupied.insert(temporary).second);
+    auto temporaryName = StringAttr::get(module.getContext(), temporary);
+    if (failed(SymbolTable::replaceAllSymbolUses(op, temporaryName, module))) {
+      op->emitError("cannot update raw symbol references");
+      return failure();
+    }
+    SymbolTable::setSymbolName(op, temporaryName);
+  }
+
+  for (auto [op, finalName] : changes) {
+    if (failed(SymbolTable::replaceAllSymbolUses(op, finalName, module))) {
+      op->emitError("cannot update raw symbol references");
+      return failure();
+    }
+    SymbolTable::setSymbolName(op, finalName);
+  }
+  return originals;
+}
+
+FailureOr<IRMapping> cloneLLVMSymbols(ModuleOp dstModule, ModuleOp srcModule) {
+  // Check existing users' type and address space before changing the module.
+  for (auto global : srcModule.getOps<LLVM::GlobalOp>()) {
+    auto target = dstModule.lookupSymbol<LLVM::GlobalOp>(global.getSymName());
+    if (target && (target.getGlobalType() != global.getGlobalType() ||
+                   target.getAddrSpace() != global.getAddrSpace()))
+      return global.emitOpError(
+                 "incompatible type or address space for global @")
+             << global.getSymName();
+  }
+  OpBuilder builder(dstModule.getContext());
+  OpBuilder::InsertionGuard guard(builder);
+  builder.setInsertionPointToStart(dstModule.getBody());
+  IRMapping mapper;
+
+  for (auto func : srcModule.getOps<LLVM::LLVMFuncOp>()) {
+    if (auto target =
+            dstModule.lookupSymbol<LLVM::LLVMFuncOp>(func.getSymName())) {
+      mapper.map(func.getOperation(), target.getOperation());
+    } else {
+      auto imported = cast<LLVM::LLVMFuncOp>(builder.clone(*func, mapper));
+      // The source module's COMDAT selector is outside the imported function.
+      imported.removeComdatAttr();
+    }
+  }
+
+  for (auto global : srcModule.getOps<LLVM::GlobalOp>()) {
+    auto target = dstModule.lookupSymbol<LLVM::GlobalOp>(global.getSymName());
+    if (!target) {
+      builder.clone(*global, mapper);
+      continue;
+    }
+    mapper.map(global.getOperation(), target.getOperation());
+    auto hasInitializer = [](LLVM::GlobalOp op) {
+      return op.getValueOrNull() || !op.getInitializerRegion().empty();
+    };
+    if (!hasInitializer(target) && hasInitializer(global)) {
+      // Earlier imports may still hold the declaration's Operation *.
+      target->setAttrs(global->getAttrDictionary());
+      target->setLoc(global.getLoc());
+      Region &initializer = global.getInitializerRegion();
+      if (!initializer.empty())
+        initializer.cloneInto(&target.getInitializerRegion(), mapper);
+    }
+  }
+  return mapper;
+}
+
 FailureOr<LLVM::LLVMFuncOp>
 cloneLLVMSymbolsAndLookupFunc(ModuleOp curModule, ModuleOp parsedModule,
                               std::optional<llvm::StringRef> funcName) {
   LLVM::LLVMFuncOp parsedFunc = findExternalLLVMFunc(parsedModule, funcName);
   if (!parsedFunc)
     return failure();
-
-  OpBuilder builder(curModule.getContext());
-  OpBuilder::InsertionGuard guard(builder);
-  builder.setInsertionPointToStart(curModule.getBody());
-  IRMapping mapper;
-  for (auto func : parsedModule.getOps<LLVM::LLVMFuncOp>()) {
-    if (!curModule.lookupSymbol<LLVM::LLVMFuncOp>(func.getSymName()))
-      builder.clone(*func, mapper);
-  }
-  for (auto global : parsedModule.getOps<LLVM::GlobalOp>()) {
-    if (!curModule.lookupSymbol<LLVM::GlobalOp>(global.getSymName()))
-      builder.clone(*global, mapper);
-  }
-
+  if (failed(cloneLLVMSymbols(curModule, parsedModule)))
+    return failure();
   LLVM::LLVMFuncOp funcOp =
       curModule.lookupSymbol<LLVM::LLVMFuncOp>(parsedFunc.getSymName());
   if (!funcOp)
@@ -122,13 +215,36 @@ LogicalResult buildDSLRegionBodyFromLLVMFunc(TritonOpBuilder &builder,
       &body, {}, operandTys, SmallVector<Location>(operandTys.size(), loc));
   builder.setInsertionPointToStart(*entryBlock);
 
+  auto entry =
+      dslRegionOp->getAttrOfType<StringAttr>("tle_raw.extern_func_name");
+  StringRef name = entry && !entry.getValue().empty() ? entry.getValue()
+                                                      : funcOp.getSymName();
+  auto mismatch = [&]() {
+    auto diag = dslRegionOp.emitError();
+    diag << "At raw call to '" << name << "': ";
+    return diag;
+  };
+
   TypeRange tgts = funcOp.getArgumentTypes();
   SmallVector<Value> callOperands;
-  for (Value src : entryBlock->getArguments()) {
-    SmallVector<Value> rets =
-        tle::protocol::SignaturePattern::apply(builder, tgts, src);
-    callOperands.append(std::move(rets));
+  for (auto [index, src] : llvm::enumerate(entryBlock->getArguments())) {
+    auto fields = protocol::SignatureProtocols::apply(builder, tgts, src);
+    if (failed(fields)) {
+      if (tgts.empty())
+        return mismatch() << "unexpected call argument #" << index
+                          << " of type " << src.getType();
+      return mismatch() << "cannot match call argument #" << index
+                        << " of type " << src.getType()
+                        << " with LLVM parameters starting at #"
+                        << callOperands.size();
+    }
+    llvm::append_range(callOperands, *fields);
   }
+  if (!tgts.empty())
+    return mismatch() << tgts.size()
+                      << " LLVM parameters remain unmatched after processing "
+                         "all call arguments, starting at #"
+                      << callOperands.size() << " of type " << tgts.front();
 
   builder.setInsertionPointToEnd(*entryBlock);
   LLVM::CallOp callOp = builder.create<LLVM::CallOp>(funcOp, callOperands);
@@ -150,15 +266,32 @@ LogicalResult buildDSLRegionBodyFromLLVMFunc(TritonOpBuilder &builder,
     } else if (dslRegionOp.getNumResults() == 1) {
       operands = callOp.getResults();
     } else {
-      operands = flatten(
-          builder, cast<TypedValue<LLVM::LLVMStructType>>(callOp.getResult()));
+      auto result =
+          dyn_cast<TypedValue<LLVM::LLVMStructType>>(callOp.getResult());
+      if (!result || result.getType().isOpaque() ||
+          result.getType().getBody().size() != dslRegionOp.getNumResults())
+        return mismatch() << "expected an LLVM struct with "
+                          << dslRegionOp.getNumResults()
+                          << " fields for the requested outputs, got " << retTy;
+      operands = flatten(builder, result);
     }
     TypeRange outTys = dslRegionOp.getOutputs().getTypes();
-    for (Value operand : operands) {
-      SmallVector<Value> rets =
-          tle::protocol::ReturnPattern::apply(builder, outTys, operand);
-      yields.append(std::move(rets));
+    for (auto [index, operand] : llvm::enumerate(operands)) {
+      auto values = protocol::ReturnProtocols::apply(builder, outTys, operand);
+      if (failed(values)) {
+        auto diag = mismatch();
+        diag << "result #" << index << " has LLVM type " << operand.getType();
+        if (outTys.empty())
+          diag << ", but no more outputs were requested";
+        else
+          diag << ", which cannot be converted to " << outTys.front();
+        return diag;
+      }
+      llvm::append_range(yields, *values);
     }
+    if (!outTys.empty())
+      return mismatch() << "no matching result for output #" << yields.size()
+                        << " of type " << outTys.front();
   }
 
   builder.setLastLoc(loc);

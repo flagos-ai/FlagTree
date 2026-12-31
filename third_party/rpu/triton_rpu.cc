@@ -8,6 +8,7 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/Pass/PassManager.h"
+#include "triton/Dialect/Triton/IR/Dialect.h"
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include <stdexcept>
@@ -66,6 +67,23 @@ void init_triton_rpu(py::module &&m) {
     return attr.getValue().str();
   });
 
+  m.def("_has_parallel_linear_contract", [](mlir::ModuleOp &module) {
+    bool found = module->hasAttr("rpu.pl_m");
+    module.walk([&](mlir::triton::FuncOp function) {
+      if (function.getNumArguments())
+        found |= static_cast<bool>(function.getArgAttr(0, "tt.rpu.pl_profile"));
+    });
+    return found;
+  });
+  m.def("_has_flash_attention_contract", [](mlir::ModuleOp &module) {
+    bool found = false;
+    module.walk([&](mlir::triton::FuncOp function) {
+      for (unsigned i = 0; i < function.getNumArguments(); ++i)
+        found |= static_cast<bool>(function.getArgAttr(i, "tt.rpu.fa_profile"));
+    });
+    return found;
+  });
+
   m.def("_direct_rpurc_supported_patterns",
         []() { return mlir::rpu::directRPUDSLSupportedPatterns(); });
 
@@ -86,6 +104,28 @@ void init_triton_rpu(py::module &&m) {
     py::dict dict;
     dict["kernel_name"] = summary->kernelName;
     dict["pattern"] = summary->pattern;
+    for (auto kernel : module.getOps<mlir::rpu::plan::KernelOp>()) {
+      auto shape = kernel.getShape();
+      if (kernel.getPattern() != "flashattention" && !shape.get("pl"))
+        continue;
+      auto integer = [&](llvm::StringRef key) -> int64_t {
+        auto value = mlir::dyn_cast_or_null<mlir::IntegerAttr>(shape.get(key));
+        return value ? value.getInt() : 0;
+      };
+      const bool fa = kernel.getPattern() == "flashattention";
+      const int64_t x =
+          integer(fa && shape.get("grid_q") ? "grid_q" : "grid_x");
+      const int64_t y =
+          integer(fa && shape.get("grid_kv") ? "grid_kv" : "grid_y");
+      const int64_t cores = integer("cores");
+      if (x <= 0 || y <= 0 || cores <= 0)
+        throw std::runtime_error(
+            "RPU profile Plan has invalid launch dimensions");
+      // Logical pid.z is the physical core, not another block dimension.
+      dict["launch_grid"] = py::make_tuple(x, y, 1);
+      dict["launch_cores"] = cores;
+      dict["launch_abi"] = "profile";
+    }
     return dict;
   });
 

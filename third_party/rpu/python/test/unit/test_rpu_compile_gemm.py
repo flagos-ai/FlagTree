@@ -14,8 +14,7 @@ def test_rpu_compile_gemm16_kernel_produces_binary(tmp_path, monkeypatch):
     assert "ttir" in kernel.asm
     assert "rpuplan" in kernel.asm
     assert "rpurc" in kernel.asm
-    assert "rpuinstr" in kernel.asm
-    assert "rpubin" in kernel.asm
+    assert "rpuelf" in kernel.asm
     _assert_native_exec_artifact(kernel.asm["rpuplan"], "gemm")
     assert kernel.asm["rpuplan"] == kernel.asm["rpuexec"]
     plan = _recognized_plan_from_kernel(kernel, tmp_path, monkeypatch)
@@ -28,7 +27,7 @@ def test_rpu_compile_gemm16_kernel_produces_binary(tmp_path, monkeypatch):
         "order": "row_major",
     }
     assert "ctx.mma" in plan["required_dsl_features"]
-    assert len(kernel.asm["rpubin"]) > 0
+    assert len(kernel.asm["rpuelf"]) > 0
     assert "ctx.mma<16, 16, 16>" in kernel.asm["rpurc"]
     assert "ctx.store<half, 16, 16>" in kernel.asm["rpurc"]
 
@@ -111,8 +110,8 @@ def test_rpu_mlir_plan_pass_rejects_gemm_non_row_major_rhs(tmp_path, monkeypatch
 def test_rpu_compile_gemm64_kernel_produces_binary(tmp_path, monkeypatch):
     kernel = _compile_rpu_gemm_kernel(tmp_path, monkeypatch, m=64, n=64, k=64)
 
-    assert "rpubin" in kernel.asm
-    assert len(kernel.asm["rpubin"]) > 0
+    assert "rpuelf" in kernel.asm
+    assert len(kernel.asm["rpuelf"]) > 0
     assert "rpu::Array<half, 2> arg2_matrix{arg2, 64, 64}" in kernel.asm["rpurc"]
     assert "rpu::layout::physical_b" in kernel.asm["rpurc"]
     assert "ctx.mma<64, 64, 64>" in kernel.asm["rpurc"]
@@ -130,7 +129,7 @@ def test_rpu_compile_gemm64_kernel_produces_binary(tmp_path, monkeypatch):
 def test_rpu_compile_rectangular_gemm_kernels_produce_binary(tmp_path, monkeypatch, m, n, k):
     kernel = _compile_rpu_gemm_kernel(tmp_path, monkeypatch, m=m, n=n, k=k)
 
-    assert len(kernel.asm["rpubin"]) > 0
+    assert len(kernel.asm["rpuelf"]) > 0
     assert f"arg2_matrix{{arg2, {n}, {k}}}" in kernel.asm["rpurc"]
     assert f"ctx.load<half, {n}, {k}>(arg2_matrix" in kernel.asm["rpurc"]
     assert (f"rpu::LayoutTile<half, {k}, {n}, rpu::layout::physical_b> tile1" in kernel.asm["rpurc"])

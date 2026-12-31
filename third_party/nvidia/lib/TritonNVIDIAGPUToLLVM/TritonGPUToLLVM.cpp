@@ -28,8 +28,8 @@
 #include "tle/dialect/include/Conversion/TleToLLVM/FlagCxOpToLLVM/FlagCxOpToLLVM.h"
 #include "tle/dialect/include/Conversion/TleToLLVM/GetDeviceIdToFlagCX.h"
 #include "tle/dialect/include/Conversion/TleToLLVM/LocalPointersOpToLLVM.h"
-#include "tle/dialect/include/Conversion/TleToLLVM/NodeTransferOpToLLVM.h"
 #include "tle/dialect/include/Conversion/TleToLLVM/PackOpToLLVM.h"
+#include "tle/dialect/include/Conversion/TleToLLVM/RemoteTransferOpToLLVM.h"
 #include "tle/dialect/include/Conversion/TleToLLVM/SignalOpToLLVM.h"
 #include "tle/dialect/include/IR/Dialect.h"
 #endif
@@ -98,23 +98,13 @@ public:
 #ifdef __TLE__
 class TleLLVMConversionTarget : public ConversionTarget {
 public:
-  explicit TleLLVMConversionTarget(MLIRContext &ctx,
-                                   LLVMTypeConverter &typeConverter)
-      : ConversionTarget(ctx) {
+  explicit TleLLVMConversionTarget(MLIRContext &ctx) : ConversionTarget(ctx) {
     addLegalDialect<arith::ArithDialect, LLVM::LLVMDialect, math::MathDialect,
                     NVVM::NVVMDialect, mlir::gpu::GPUDialect>();
     addIllegalDialect<tle::TleDialect>();
     addLegalOp<mlir::UnrealizedConversionCastOp>();
-    addDynamicallyLegalOp<tle::DSLRegionOp, tle::YieldOp>(
-        [&](Operation *op) -> bool {
-          bool hasLegalRegions = true;
-          for (auto &region : op->getRegions()) {
-            hasLegalRegions = hasLegalRegions && typeConverter.isLegal(&region);
-          }
-          return hasLegalRegions && typeConverter.isLegal(op);
-        });
-    addLegalOp<tle::LocalPointersOp, tle::RemotePointersOp, tle::NodePutOp,
-               tle::NodeGetOp>();
+    addLegalOp<tle::LocalPointersOp, tle::RemotePointersOp, tle::RemotePutOp,
+               tle::RemoteGetOp>();
     // Allow non-TLE ops to remain during this partial conversion.
     markUnknownOpDynamicallyLegal([](Operation *) -> bool { return true; });
   }
@@ -169,7 +159,7 @@ struct ConvertTritonGPUToLLVM
     int benefit = patternBenefitPrioritizeOverLLVMConversions;
 #ifdef __TLE__
     {
-      TleLLVMConversionTarget target(*context, typeConverter);
+      TleLLVMConversionTarget target(*context);
       RewritePatternSet patterns(context);
       mlir::triton::tle::populateDSLRegionOpToLLVMPatterns(typeConverter,
                                                            patterns, benefit);
@@ -231,8 +221,8 @@ struct ConvertTritonGPUToLLVM
         typeConverter, targetInfo, patterns, benefit);
     mlir::triton::tle::populateRemotePointersOpToLLVMPatterns(
         typeConverter, targetInfo, patterns, benefit + 1);
-    mlir::triton::tle::populateNodeTransferOpToLLVMPatterns(typeConverter,
-                                                            patterns, benefit);
+    mlir::triton::tle::populateRemoteTransferOpToLLVMPatterns(
+        typeConverter, patterns, benefit);
 #endif
     mlir::triton::populateReduceOpToLLVMPatterns(typeConverter, patterns,
                                                  targetInfo, benefit);

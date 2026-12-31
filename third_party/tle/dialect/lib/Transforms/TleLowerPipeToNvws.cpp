@@ -2031,6 +2031,7 @@ public:
         Value token = getWarpSpecializeCaptureForUse(op, state.token);
         auto nvwsOp = ttnvws::ProducerAcquireOp::create(
             builder, loc, token, acquire.getStage(), acquire.getPhase());
+        nvwsOp->setAttr(kTlePipeCollectiveAcquireAttr, builder.getUnitAttr());
         setRoleTaskId(op, nvwsOp.getOperation(), *taskId);
         acquire.erase();
         continue;
@@ -2174,6 +2175,8 @@ public:
         Value token = getWarpSpecializeCaptureForUse(op, state.token);
         auto acquireOp = ttnvws::ProducerAcquireOp::create(
             builder, loc, token, close.getStage(), close.getPhase());
+        acquireOp->setAttr(kTlePipeCollectiveAcquireAttr,
+                           builder.getUnitAttr());
         setRoleTaskId(op, acquireOp.getOperation(), *taskId);
         storeCloseTag(builder, loc, state, close.getStage(), /*value=*/true, op,
                       *taskId);

@@ -1,5 +1,6 @@
 from triton.backends.compiler import BaseBackend, GPUTarget, Language
 from triton._C.libtriton import ir, passes, llvm, amd
+from triton._common_ir import ENABLED as COMMON_IR_ENABLED
 
 try:
     from triton._C.libtriton import tle
@@ -171,6 +172,8 @@ class HIPBackend(BaseBackend):
 
     def load_dialects(self, ctx):
         amd.load_dialects(ctx)
+        if COMMON_IR_ENABLED:
+            tle.load_tile_dialects(ctx)
         if HIPBackend.instrumentation:
             HIPBackend.instrumentation.load_dialects(ctx)
 
@@ -204,6 +207,8 @@ class HIPBackend(BaseBackend):
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
         passes.common.add_inliner(pm)
+        if COMMON_IR_ENABLED:
+            tle.passes.commonir.add_to_ttgir(pm, False)
         passes.ttir.add_rewrite_tensor_pointer(pm)
         passes.ttir.add_rewrite_tensor_descriptor_to_pointer(pm)
         passes.common.add_canonicalizer(pm)
@@ -231,6 +236,9 @@ class HIPBackend(BaseBackend):
         passes.ttgpuir.add_remove_layout_conversions(pm)
         passes.ttgpuir.add_optimize_thread_locality(pm)
         if tle is not None:
+            # flagtree keep smem read order
+            keep_smem_read_order = knobs.compilation.keep_smem_read_order
+
             # Assigns the shared encodings and inserts the barriers that
             # tle.local_pointers lowering relies on. The order is load-bearing.
             tle.passes.add_early_assign_memory_space(pm)
@@ -242,7 +250,11 @@ class HIPBackend(BaseBackend):
             # local_allocs get LDS offsets.
             tle.passes.add_lower_pipe_to_rdna(pm)
             tle.passes.add_restore_pipe_function_calls(pm)
-            tle.passes.add_optimize_local_pointer_loads(pm)
+            # flagtree keep smem read order
+            if keep_smem_read_order:
+                tle.passes.add_optimize_local_pointer_loads(pm, keep_smem_read_order)
+            else:
+                tle.passes.add_optimize_local_pointer_loads(pm)
             tle.passes.add_optimize_local_pointer_stores(pm)
             # Lower partitions after their TLE pipes have LDS mbarriers.
             amd.passes.ttgpuir.add_convert_warp_specialize(pm)
@@ -250,7 +262,11 @@ class HIPBackend(BaseBackend):
         if tle is not None:
             # Rematerialize local-pointer loads after WMMA/matmul layout
             # selection so tiled TLE matmul does not stage shared operands twice.
-            tle.passes.add_optimize_local_pointer_loads(pm)
+            # flagtree keep smem read order
+            if keep_smem_read_order:
+                tle.passes.add_optimize_local_pointer_loads(pm, keep_smem_read_order)
+            else:
+                tle.passes.add_optimize_local_pointer_loads(pm)
         passes.ttgpuir.add_remove_layout_conversions(pm)
         amd.passes.ttgpuir.add_optimize_epilogue(pm)
         amd.passes.ttgpuir.add_optimize_dot_operands(pm, options.arch)
@@ -544,4 +560,6 @@ class HIPBackend(BaseBackend):
 
     @functools.lru_cache()
     def hash(self):
+        if COMMON_IR_ENABLED:
+            return f'{self.target}-common-ir'
         return f'{self.target}'

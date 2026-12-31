@@ -11,18 +11,19 @@
 #include "nvidia/hopper/include/Transforms/Passes.h"
 #include "nvidia/include/Dialect/NVWS/Transforms/Passes.h"
 #ifdef __TLE__
-#include "nvidia/tle_raw/include/DeferredRawSourceRegistry.h"
+#include "nvidia/tle_raw/include/CompiledRaw.h"
 #include "nvidia/tle_raw/include/Passes.h"
+#include "tle/dialect/include/IR/Dialect.h"
+#include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #endif
 #include "passes.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/Transforms/Passes.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/IR/Constants.h"
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include <pybind11/stl_bind.h>
-
-#include "llvm/Support/raw_ostream.h"
 
 namespace py = pybind11;
 namespace ttng = mlir::triton::nvidia_gpu;
@@ -58,6 +59,18 @@ createTritonGPUProxyFenceInsertionWrapper(int32_t capability) {
 }
 
 void init_triton_nvidia_passes_ttnvgpuir(py::module &&m) {
+#ifdef __TLE__
+  m.def("fold_identity_layout_conversions", [](mlir::ModuleOp mod) {
+    // Explicit identity converts anchor propagation until layout selection has
+    // finished. Once layouts are fixed they have no effect on the tensor.
+    mod.walk([](mlir::triton::gpu::ConvertLayoutOp op) {
+      if (op.getSrc().getType() == op.getType()) {
+        op.getResult().replaceAllUsesWith(op.getSrc());
+        op.erase();
+      }
+    });
+  });
+#endif
   ADD_PASS_WRAPPER_0("add_plan_cta", ttng::createTritonNvidiaGPUPlanCTAPass);
   ADD_PASS_WRAPPER_1("add_fence_insertion",
                      createTritonGPUFenceInsertionWrapper, int32_t);
@@ -162,34 +175,31 @@ static void checkMatmulConstraints(const std::string &A_dtype,
 }
 
 #ifdef __TLE__
-static void setDeferredRawPendingSources(py::dict sources) {
-  mlir::triton::nvidia::tle_raw::clearDeferredRawSourceRegistry();
+static llvm::StringMap<mlir::triton::nvidia::tle_raw::CompiledRaw>
+convertCompiledRawSources(py::dict sources) {
+
+  llvm::StringMap<mlir::triton::nvidia::tle_raw::CompiledRaw> compiled;
   for (auto item : sources) {
     std::string key = py::cast<std::string>(item.first);
     py::dict entry = py::cast<py::dict>(item.second);
-
-    mlir::triton::nvidia::tle_raw::DeferredRawSourceEntry rawEntry;
-    rawEntry.sourceId = key;
-    rawEntry.regionDialect = entry["region_dialect"].cast<std::string>();
+    mlir::triton::nvidia::tle_raw::CompiledRaw source;
+    source.regionDialect = entry["region_dialect"].cast<std::string>();
     if (entry.contains("extern_func_name") &&
         !entry["extern_func_name"].is_none()) {
-      rawEntry.externFuncName = entry["extern_func_name"].cast<std::string>();
+      source.externFuncName = entry["extern_func_name"].cast<std::string>();
     }
-    rawEntry.source = entry["source"].cast<std::string>();
     if (entry.contains("llvm_ir"))
-      rawEntry.llvmIr = entry["llvm_ir"].cast<std::string>();
-    if (entry.contains("hint"))
-      rawEntry.hint = entry["hint"].cast<std::string>();
-    mlir::triton::nvidia::tle_raw::getDeferredRawSourceRegistry()[key] =
-        std::move(rawEntry);
+      source.llvmIr = entry["llvm_ir"].cast<std::string>();
+    compiled[key] = std::move(source);
   }
+  return compiled;
 }
 
 void init_nvidia_tle_raw_passes(py::module &&m) {
   m.def("deferred_raw_materialize",
         [](py::dict sources, mlir::PassManager &pm) {
-          setDeferredRawPendingSources(sources);
-          pm.addPass(mlir::createNvidiaMaterializeDeferredRaw());
+          pm.addPass(mlir::createNvidiaMaterializeDeferredRaw(
+              convertCompiledRawSources(sources)));
         });
 }
 #endif

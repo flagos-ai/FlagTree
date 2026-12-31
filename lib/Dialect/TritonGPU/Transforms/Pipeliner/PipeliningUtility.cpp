@@ -197,42 +197,58 @@ bool mlir::triton::isOuterLoop(scf::ForOp forOp) {
 }
 
 #ifdef __TLE__
-static Operation *predicateWarpGroupDotWithIf(RewriterBase &rewriter,
-                                              ttng::WarpGroupDotOp dotOp,
-                                              Value pred) {
-  Location loc = dotOp.getLoc();
-  rewriter.setInsertionPoint(dotOp);
-  auto ifOp =
-      scf::IfOp::create(rewriter, loc, dotOp.getResult().getType(), pred,
-                        /*withElseRegion=*/true);
+static Operation *predicateWithIf(RewriterBase &rewriter, Operation *op,
+                                  Value pred, SmallVector<Value> passthrough) {
+  Location loc = op->getLoc();
+  rewriter.setInsertionPoint(op);
+  auto guarded = scf::IfOp::create(rewriter, loc, op->getResultTypes(), pred,
+                                   /*withElseRegion=*/!passthrough.empty());
+  if (passthrough.empty()) {
+    rewriter.moveOpBefore(op, guarded.thenYield());
+    return guarded;
+  }
 
-  OpBuilder thenBuilder = ifOp.getThenBodyBuilder();
-  auto thenYield = scf::YieldOp::create(thenBuilder, loc, dotOp.getResult());
-  dotOp->moveBefore(thenYield);
-
-  OpBuilder elseBuilder = ifOp.getElseBodyBuilder();
-  scf::YieldOp::create(elseBuilder, loc, dotOp.getC());
-
-  dotOp.getResult().replaceUsesWithIf(ifOp.getResult(0), [&](OpOperand &use) {
-    return use.getOwner() != thenYield;
-  });
-  return ifOp;
+  // Redirect existing users before introducing the yield of the original op.
+  rewriter.replaceAllUsesWith(op->getResults(), guarded.getResults());
+  OpBuilder thenBuilder = guarded.getThenBodyBuilder();
+  auto yield = scf::YieldOp::create(thenBuilder, loc, op->getResults());
+  rewriter.moveOpBefore(op, yield);
+  OpBuilder elseBuilder = guarded.getElseBodyBuilder();
+  for (auto [input, resultTy] :
+       llvm::zip_equal(passthrough, op->getResultTypes())) {
+    if (input.getType() == resultTy)
+      continue;
+    // Only a layout difference can be reconciled here. Leave incompatible
+    // types for scf.if verification to diagnose at the original call site.
+    auto src = dyn_cast<RankedTensorType>(input.getType());
+    auto dst = dyn_cast<RankedTensorType>(resultTy);
+    if (src && dst && src.getShape() == dst.getShape() &&
+        src.getElementType() == dst.getElementType())
+      input = ttg::ConvertLayoutOp::create(elseBuilder, loc, dst, input);
+  }
+  scf::YieldOp::create(elseBuilder, loc, passthrough);
+  return guarded;
 }
 #endif
 
 // Function to mask operations during scheduling.
 Operation *mlir::triton::predicateOp(RewriterBase &rewriter, Operation *op,
                                      Value pred) {
+  if (isConstantIntValue(pred, 1))
+    return op;
   OpBuilder::InsertionGuard guard(rewriter);
 #ifdef __TLE__
-  if (!isConstantIntValue(pred, 1)) {
-    if (auto dotOp = dyn_cast<ttng::WarpGroupDotOp>(op))
-      return predicateWarpGroupDotWithIf(rewriter, dotOp, pred);
+  if (auto raw = dyn_cast<tt::tle::DSLRegionOp>(op)) {
+    // An inactive call preserves each output operand, including accumulators.
+    SmallVector<Value> passthrough;
+    for (int32_t index : raw.getOutputOperandIndices())
+      passthrough.push_back(raw.getOperand(index));
+    return predicateWithIf(rewriter, raw, pred, std::move(passthrough));
   }
+  if (auto dot = dyn_cast<ttng::WarpGroupDotOp>(op))
+    return predicateWithIf(rewriter, dot, pred, {dot.getC()});
 #endif
   if (mlir::isMemoryEffectFree(op))
-    return op;
-  if (isConstantIntValue(pred, 1))
     return op;
 #ifdef __TLE__
   if (isa<tt::tle::WGMMASharedOperandFenceOp>(op))
@@ -893,30 +909,45 @@ DenseSet<Operation *>
 triton::getTopLevelUsersInLoop(Operation *op, scf::ForOp forOp,
                                std::function<bool(Operation *)> filter) {
   DenseSet<Operation *> topLevelUsers;
-  SmallVector<OpOperand *> q;
-  for (auto &use : op->getUses())
-    q.push_back(&use);
-  while (!q.empty()) {
-    auto use = q.pop_back_val();
-    auto yieldOp = dyn_cast<scf::YieldOp>(use->getOwner());
-    if (yieldOp && yieldOp->getParentOp() == forOp) {
-      for (auto &use :
-           forOp.getRegionIterArgs()[use->getOperandNumber()].getUses())
-        q.push_back(&use);
+  auto recordUser = [&](Operation *user) {
+    if (!filter || filter(user))
+      topLevelUsers.insert(forOp.getBody()->findAncestorOpInBlock(*user));
+  };
+
+  SmallVector<Value> worklist(op->getResults());
+  DenseSet<Value> visited;
+  while (!worklist.empty()) {
+    Value value = worklist.pop_back_val();
+    if (!visited.insert(value).second)
       continue;
+
+    for (OpOperand &use : value.getUses()) {
+      Operation *user = use.getOwner();
+      // A yield can lead back to the same value through a loop-carried alias.
+      if (isa<scf::YieldOp>(user) && user->getParentOp() == forOp) {
+        worklist.push_back(forOp.getRegionIterArgs()[use.getOperandNumber()]);
+        continue;
+      }
+#ifdef __TLE__
+      if (auto raw = dyn_cast<tt::tle::DSLRegionOp>(user)) {
+        // Raw consumes the input itself. Only matching memdesc outputs
+        // can expose the input's storage to later users.
+        recordUser(raw);
+        if (!isa<ttg::MemDescType>(value.getType()))
+          continue;
+        for (auto [result, index] :
+             llvm::zip(raw.getResults(), raw.getOutputOperandIndices()))
+          if (static_cast<unsigned>(index) == use.getOperandNumber())
+            worklist.push_back(result);
+        continue;
+      }
+#endif
+      if (user->hasTrait<OpTrait::MemDescViewTrait>()) {
+        llvm::append_range(worklist, user->getResults());
+        continue;
+      }
+      recordUser(user);
     }
-    // Don't count view operations as uses. Follow them through to their
-    // users.
-    if (use->getOwner()->hasTrait<OpTrait::MemDescViewTrait>()) {
-      for (auto &use : use->getOwner()->getUses())
-        q.push_back(&use);
-      continue;
-    }
-    if (filter && !filter(use->getOwner()))
-      continue;
-    Operation *topLevelUser =
-        forOp.getBody()->findAncestorOpInBlock(*use->getOwner());
-    topLevelUsers.insert(topLevelUser);
   }
   return topLevelUsers;
 }

@@ -23,6 +23,7 @@ import torch
 import triton
 import importlib.util
 import inspect
+import types
 import triton.language as tl
 import triton.experimental.tle.language as tle
 #import triton.experimental.tle.mega as tlem
@@ -519,6 +520,15 @@ class TestBufferedTensor:
         def __str__(self):
             return "tensor<4xi32>"
 
+    class _FakeHandle:
+        """Allocation handle that records the attributes alloc() stamps on it."""
+
+        def __init__(self):
+            self.attrs = {}
+
+        def set_attr(self, name, value):
+            self.attrs[name] = value
+
     class _FakeBuilder:
 
         def __init__(self):
@@ -529,12 +539,25 @@ class TestBufferedTensor:
             self.pipe_create_args = None
             self.tma_copy_args = None
             self.pipe_ops = []
+            self.local_alloc_args = None
+            self.local_alloc_handle = None
 
         def get_half_ty(self):
             return "fp16"
 
         def get_int64_ty(self):
             return "i64"
+
+        def create_local_alloc(self, shape, element_ty, layout):
+            self.local_alloc_args = (list(shape), element_ty, layout)
+            self.local_alloc_handle = TestBufferedTensor._FakeHandle()
+            return self.local_alloc_handle
+
+        def get_bool_attr(self, value):
+            return ("bool", bool(value))
+
+        def get_string_attr(self, value):
+            return ("str", str(value))
 
         def make_swizzled_shared_encoding_attr(self, vector_size, per_phase, max_phase, order, ctas_per_cga,
                                                cta_split_num, cta_order):
@@ -716,6 +739,438 @@ class TestBufferedTensor:
 
         with pytest.raises(ValueError, match="out of range"):
             buffer.subslice(start, length, dim, _semantic=semantic)
+
+
+class TestAllocSharding:
+    """alloc(sharding=...) turns a tle.sharding spec into cluster placement attrs."""
+
+    MESH = tle.device_mesh({"block_cluster": [("cluster_x", 2), ("cluster_y", 3)]})
+
+    @pytest.fixture(autouse=True)
+    def _enflame_backend(self, monkeypatch):
+        # Cluster placement is gated to backends whose lowering consumes the
+        # placement attributes; the default build does not.
+        import triton._flagtree_backend as flagtree_backend
+        from triton.experimental.tle.language.gpu import semantic as tle_semantic
+        monkeypatch.setattr(flagtree_backend, "FLAGTREE_BACKEND", "enflame")
+        # These cases exercise the native TTGIR placement attrs through the
+        # fake builder, but CommonIR-capable builds default to the CommonIR
+        # alloc path at runtime.
+        monkeypatch.setattr(tle_semantic, "COMMON_IR_ENABLED", False)
+
+    def _alloc(self, sharding=None, shape=(4, 16), init_value=None, semantic=None):
+        semantic = semantic if semantic is not None else TestBufferedTensor._FakeSemantic()
+        buffer = tle.gpu.alloc(
+            list(shape),
+            dtype=tl.float16,
+            layout=None,
+            scope=tle.gpu.smem,
+            nv_mma_shared_layout=False,
+            init_value=init_value,
+            sharding=sharding,
+            _semantic=semantic,
+        )
+        return buffer, semantic.builder.local_alloc_handle
+
+    def test_split_axis_records_mesh_share_and_axis(self):
+        buffer, handle = self._alloc(tle.sharding(self.MESH, split=("cluster_y", )))
+
+        assert isinstance(buffer, tle.gpu.buffered_tensor)
+        assert buffer.shape == [4, 16]
+        assert handle.attrs["ttg.local_alloc.mesh_share"] == ("bool", True)
+        assert handle.attrs["ttg.local_alloc.mesh_axis"] == ("str", "cluster_y")
+
+    def test_no_split_axis_records_single_shared_copy(self):
+        _, handle = self._alloc(tle.sharding(self.MESH))
+
+        assert handle.attrs["ttg.local_alloc.mesh_share"] == ("bool", True)
+        assert "ttg.local_alloc.mesh_axis" not in handle.attrs
+
+    def test_without_sharding_keeps_cta_private(self):
+        _, handle = self._alloc()
+
+        assert handle.attrs == {}
+
+    def test_sharding_is_registered_as_builtin(self):
+        # The JIT dependency finder rejects plain Python callables referenced
+        # from a kernel, so tle.sharding must carry the builtin flag.
+        assert getattr(tle.sharding, "__triton_builtin__", False)
+
+    def test_sharding_accepts_constexpr_mesh_and_language_tuple(self):
+        # Inside a kernel the mesh is a constexpr and tuple literals are
+        # language.tuple, so sharding() has to normalize both.
+        split = tl.tuple([tl.tuple([tl.constexpr("cluster_y")]), tl.tuple([])])
+        spec = tle.sharding(tl.constexpr(self.MESH), split=split)
+
+        _, handle = self._alloc(spec)
+
+        assert handle.attrs["ttg.local_alloc.mesh_axis"] == ("str", "cluster_y")
+
+    def test_non_canonical_cluster_axis_name_is_canonicalized(self):
+        # The axis is resolved from the mesh topology, not from its spelling.
+        mesh = tle.device_mesh({"block_cluster": [("cluster_m", 2)]})
+
+        _, handle = self._alloc(tle.sharding(mesh, split=(("cluster_m", ), [])))
+
+        assert handle.attrs["ttg.local_alloc.mesh_axis"] == ("str", "cluster_x")
+
+    def test_cluster_axis_position_selects_canonical_token(self):
+        _, handle = self._alloc(tle.sharding(self.MESH, split=(("cluster_x", ), [])))
+
+        assert handle.attrs["ttg.local_alloc.mesh_axis"] == ("str", "cluster_x")
+
+    def test_rejects_partial(self):
+        with pytest.raises(RuntimeError, match="cannot be partial"):
+            self._alloc(tle.sharding(self.MESH, partial=["cluster_x"]))
+
+    def test_split_all_cluster_axes_is_shared_by_whole_cluster(self):
+        for split in (("cluster_x", "cluster_y"), (("cluster_x", "cluster_y"), []), (("cluster_x", ), ("cluster_y", ))):
+            _, handle = self._alloc(tle.sharding(self.MESH, split=split))
+
+            assert handle.attrs["ttg.local_alloc.mesh_share"] == ("bool", True)
+            assert "ttg.local_alloc.mesh_axis" not in handle.attrs
+
+    def test_rejects_partial_multiple_split_axes(self):
+        # Splitting only a proper subset of the cluster axes still needs one
+        # replica axis, so it is rejected.
+        mesh = tle.device_mesh({"block_cluster": [("cluster_x", 2), ("cluster_y", 1), ("cluster_z", 1)]})
+
+        with pytest.raises(RuntimeError, match="at most one split axis"):
+            self._alloc(tle.sharding(mesh, split=(("cluster_x", "cluster_y"), [])))
+
+    def test_resolver_rejects_non_cluster_split_axis(self):
+        from triton.experimental.tle.language.distributed import ShardingSpec
+        from triton.experimental.tle.language.gpu.core import _resolve_sharding_placement
+        mesh = tle.device_mesh({"node": [("node_x", 2)], "block_cluster": [("cluster_x", 2)]})
+        spec = ShardingSpec(mesh=mesh, split=(("node_x", ), []), partial=(), broadcast=("cluster_x", ))
+
+        with pytest.raises(ValueError, match="must be cluster dimensions"):
+            _resolve_sharding_placement(spec, tle.gpu.smem, None)
+
+    def test_same_rank_reshape_grouping_mismatch_is_rejected(self):
+        # (2, 3) -> (3, 2) keeps ("cluster_x", "cluster_y") names, but the first
+        # logical axis now groups three CTAs per replica. Allocation must not
+        # reuse mesh_axis="cluster_x" with hardware cluster_dims=(2, 3, 1).
+        reshaped = self.MESH.reshape(3, 2)
+        assert reshaped.dim_names == ("cluster_x", "cluster_y")
+        assert reshaped.shape == (3, 2)
+
+        with pytest.raises(RuntimeError, match="does not support reshaped or sliced meshes"):
+            self._alloc(tle.sharding(reshaped, split=(("cluster_x", ), [])))
+
+        # The unreshaped view still resolves along the hardware cluster axis.
+        semantic = self._semantic_with_options(arch="gcu410")
+        _, handle = self._alloc(tle.sharding(self.MESH, split=(("cluster_x", ), [])), semantic=semantic)
+        assert handle.attrs["ttg.local_alloc.mesh_axis"] == ("str", "cluster_x")
+        assert tuple(semantic.builder.options.cluster_dims) == (2, 3, 1)
+
+    def test_reshape_same_axis_extent_but_different_cta_groups_is_rejected(self):
+        # (2, 3, 1) -> (1, 3, 2) keeps cluster_y at extent 3, but its CTA
+        # groups change from [[0, 3], [1, 4], [2, 5]] to [[0, 1], [2, 3], [4, 5]];
+        # Enflame cannot regroup the hardware cluster.
+        mesh = tle.device_mesh({"block_cluster": [("cluster_x", 2), ("cluster_y", 3), ("cluster_z", 1)]})
+        reshaped = mesh.reshape(1, 3, 2)
+        assert reshaped.dim_names == mesh.dim_names
+        assert reshaped.shape == (1, 3, 2)
+
+        with pytest.raises(RuntimeError, match="does not support reshaped or sliced meshes"):
+            self._alloc(tle.sharding(reshaped, split=(("cluster_y", ), [])))
+
+        # The original (2, 3, 1) view still resolves cluster_y.
+        semantic = self._semantic_with_options(arch="gcu410")
+        _, handle = self._alloc(tle.sharding(mesh, split=(("cluster_y", ), [])), semantic=semantic)
+        assert handle.attrs["ttg.local_alloc.mesh_axis"] == ("str", "cluster_y")
+
+    def test_slice_permuted_mesh_with_same_shape_is_rejected(self):
+        # A reverse slice followed by reshape restores the original shape and
+        # axis names, but cluster_y now groups [(4, 3), (5, 0), (2, 1)] instead
+        # of [(0, 3), (1, 4), (2, 5)].
+        mesh = tle.device_mesh({"block_cluster": [("cluster_x", 2), ("cluster_y", 3), ("cluster_z", 1)]})
+        permuted = mesh.reshape(1, 3, 2)[:, ::-1, :].reshape(2, 3, 1)
+        assert permuted.shape == mesh.shape
+        assert permuted.dim_names == mesh.dim_names
+        assert tuple(permuted.physical_ids) != tuple(mesh.physical_ids)
+
+        with pytest.raises(RuntimeError, match="does not support reshaped or sliced meshes"):
+            self._alloc(tle.sharding(permuted, split=(("cluster_y", ), [])))
+
+    def test_rejects_non_cluster_axis(self):
+        # A node-level axis is a real mesh axis, but allocation placement only
+        # accepts cluster dimensions; the sharding spec itself stays generic.
+        mesh = tle.device_mesh({"node": [("node_x", 2)], "block_cluster": [("cluster_x", 2)]})
+        spec = tle.sharding(mesh, split=(("node_x", ), []))
+        assert spec.axis_state("node_x") == "S"
+
+        with pytest.raises(RuntimeError, match="must be cluster dimensions"):
+            self._alloc(spec)
+
+    def test_rejects_block_axis(self):
+        # Block (CTA-grid) axes do not index cluster replicas.
+        mesh = tle.device_mesh({"block": [("block_x", 4)]})
+        spec = tle.sharding(mesh, split=(("block_x", ), []))
+        assert spec.axis_state("block_x") == "S"
+
+        with pytest.raises(RuntimeError, match="requires a block_cluster mesh"):
+            self._alloc(spec)
+
+    def test_sharding_spec_allows_non_cluster_split_axes(self):
+        # Sharding specs for make_sharded_tensor()/barrier are independent of
+        # the alloc placement restrictions.
+        mesh = tle.device_mesh({"device": 4, "block": [("block_x", 4)]})
+        spec = tle.sharding(mesh, split=(("device", ), ("block_x", )))
+        assert spec.axis_state("device") == "S"
+        assert spec.axis_state("block_x") == "S"
+
+    def test_rejects_mixed_block_and_block_cluster_mesh(self):
+        # Enflame alloc sharding rejects mixing block_cluster with other launch axes.
+        mesh = tle.device_mesh({"block_cluster": [("cluster_x", 2)], "block": [("block_x", 4)]})
+
+        with pytest.raises(RuntimeError, match="mixing block_cluster with other launch axes"):
+            self._alloc(tle.sharding(mesh))
+
+    def test_rejects_non_cluster_prefixed_block_cluster_axes(self):
+        mesh = tle.device_mesh({"block_cluster": [("m", 2)]})
+
+        with pytest.raises(RuntimeError, match="must be named 'cluster_\\*'"):
+            self._alloc(tle.sharding(mesh))
+
+    def test_block_cluster_topology_is_part_of_mesh_identity(self):
+        # Same axis names and extents, but only the block_cluster mesh names
+        # cluster axes for placement; the two must not share identity or cache key.
+        block_mesh = tle.device_mesh({"block_cluster": [("cluster_x", 2)]})
+        cluster_mesh = tle.device_mesh({"cluster": [("cluster_x", 2)]})
+        assert block_mesh != cluster_mesh
+        assert repr(block_mesh) != repr(cluster_mesh)
+
+        # Supported mesh first, then the unsupported one must still be rejected.
+        _, handle = self._alloc(tle.sharding(block_mesh))
+        assert handle.attrs["ttg.local_alloc.mesh_share"] == ("bool", True)
+        with pytest.raises(RuntimeError, match="requires a block_cluster mesh"):
+            self._alloc(tle.sharding(cluster_mesh))
+
+    def test_rejects_mesh_with_too_many_cluster_axes(self):
+        # Launch inference can only map three hardware cluster axes; a fourth
+        # axis would otherwise be flattened and emit an inconsistent mesh_axis.
+        mesh = tle.device_mesh(
+            {"block_cluster": [("cluster_x", 2), ("cluster_y", 3), ("cluster_z", 1), ("cluster_w", 1)]})
+
+        with pytest.raises(RuntimeError, match="only 3 are supported"):
+            self._alloc(tle.sharding(mesh, split=(("cluster_y", ), [])))
+
+    def test_rejects_device_only_mesh(self):
+        # node/device are rank coordinates, not a launch cluster domain.
+        mesh = tle.device_mesh({"node": 2, "device": 8})
+
+        with pytest.raises(RuntimeError, match="requires a block_cluster mesh"):
+            self._alloc(tle.sharding(mesh))
+
+    def test_rejects_block_only_mesh(self):
+        # A block (grid) mesh does not describe CTA-cluster replicas.
+        mesh = tle.device_mesh({"block": [("block_y", 8), ("block_x", 16)]})
+
+        with pytest.raises(RuntimeError, match="requires a block_cluster mesh"):
+            self._alloc(tle.sharding(mesh))
+
+    def test_split_accepts_shorthand_and_explicit_forms(self):
+        for split in (("cluster_y", ), (("cluster_y", ), [])):
+            _, handle = self._alloc(tle.sharding(self.MESH, split=split))
+
+            assert handle.attrs["ttg.local_alloc.mesh_axis"] == ("str", "cluster_y")
+
+    def test_rejects_split_rank_exceeding_buffer_rank(self):
+        with pytest.raises(RuntimeError, match="splits 2 tensor dims"):
+            self._alloc(tle.sharding(self.MESH, split=(("cluster_x", ), ("cluster_y", ))), shape=(16, ))
+
+    def test_staged_buffer_accepts_payload_rank_split(self):
+        # A 3D allocation carries a stage dim; its split spec describes the
+        # (M, N) payload tile.
+        buffer, handle = self._alloc(tle.sharding(self.MESH, split=(("cluster_y", ), [])), shape=(2, 4, 16))
+
+        assert buffer.shape == [2, 4, 16]
+        assert handle.attrs["ttg.local_alloc.mesh_axis"] == ("str", "cluster_y")
+
+    def test_rejects_unsupported_backend(self, monkeypatch):
+        import triton._flagtree_backend as flagtree_backend
+        monkeypatch.setattr(flagtree_backend, "FLAGTREE_BACKEND", "nvidia")
+
+        with pytest.raises(RuntimeError, match="only supported on the Enflame"):
+            self._alloc(tle.sharding(self.MESH))
+
+    @pytest.mark.parametrize("arch", ["gcu400", "gcu410"])
+    def test_accepts_gcu400_410_arch(self, arch):
+        # Only the GCU400/410 pipeline consumes the placement attributes.
+        semantic = TestBufferedTensor._FakeSemantic()
+        semantic.builder.options = types.SimpleNamespace(arch=arch)
+
+        _, handle = self._alloc(tle.sharding(self.MESH, split=(("cluster_y", ), [])), semantic=semantic)
+
+        assert handle.attrs["ttg.local_alloc.mesh_axis"] == ("str", "cluster_y")
+
+    @pytest.mark.parametrize("arch", ["gcu300", "gcu500"])
+    def test_rejects_other_enflame_arch(self, arch):
+        semantic = TestBufferedTensor._FakeSemantic()
+        semantic.builder.options = types.SimpleNamespace(arch=arch)
+
+        with pytest.raises(RuntimeError, match="GCU400/410"):
+            self._alloc(tle.sharding(self.MESH, split=(("cluster_y", ), [])), semantic=semantic)
+
+    def _semantic_with_options(self, **options):
+        semantic = TestBufferedTensor._FakeSemantic()
+        semantic.builder.options = types.SimpleNamespace(**options)
+        return semantic
+
+    def test_rejects_non_unit_cluster_z(self):
+        # The GCU400/410 lowering report_fatal_error()s on clusterDimZ != 1;
+        # the frontend must diagnose it instead of aborting the compiler. The
+        # mesh infers the same (2, 1, 2) the options already record.
+        mesh = tle.device_mesh({"block_cluster": [("cluster_x", 2), ("cluster_y", 1), ("cluster_z", 2)]})
+        semantic = self._semantic_with_options(arch="gcu400", cluster_dims=(2, 1, 2))
+
+        with pytest.raises(RuntimeError, match="non-unit Z dimension"):
+            self._alloc(tle.sharding(mesh), semantic=semantic)
+
+    def test_rejects_cluster_over_six_ctas(self):
+        # Same for clusters larger than six CTAs: (4, 2, 1) is recorded by the
+        # options, matches the mesh, but exceeds the hardware limit.
+        mesh = tle.device_mesh({"block_cluster": [("cluster_x", 4), ("cluster_y", 2)]})
+        semantic = self._semantic_with_options(arch="gcu400", cluster_dims=(4, 2, 1))
+
+        with pytest.raises(RuntimeError, match="more than six CTAs"):
+            self._alloc(tle.sharding(mesh), semantic=semantic)
+
+    def test_accepts_cluster_within_gcu400_limits(self):
+        mesh = tle.device_mesh({"block_cluster": [("cluster_x", 2), ("cluster_y", 3)]})
+        semantic = self._semantic_with_options(arch="gcu410")
+
+        self._alloc(tle.sharding(mesh), semantic=semantic)
+
+        assert tuple(semantic.builder.options.cluster_dims) == (2, 3, 1)
+
+    def test_rejects_redundant_sip_with_cluster_dims(self):
+        # The redundant_sip launcher hard-codes blockDim=(1, 1, 1), so it
+        # cannot honor a multi-CTA cluster launch compiled with cluster_dims.
+        semantic = self._semantic_with_options(arch="gcu410", redundant_sip=True)
+
+        with pytest.raises(RuntimeError, match="redundant_sip launch requires cluster_dims=\\(1, 1, 1\\)"):
+            self._alloc(tle.sharding(self.MESH, split=("cluster_y", )), semantic=semantic)
+
+    def test_accepts_redundant_sip_with_single_cta_cluster(self):
+        mesh = tle.device_mesh({"block_cluster": [("cluster_x", 1)]})
+        semantic = self._semantic_with_options(arch="gcu410", redundant_sip=True)
+
+        _, handle = self._alloc(tle.sharding(mesh), semantic=semantic)
+
+        assert handle.attrs["ttg.local_alloc.mesh_share"] == ("bool", True)
+        assert tuple(semantic.builder.options.cluster_dims) == (1, 1, 1)
+
+    def test_rejects_redundant_sip_with_grid_barrier(self):
+        # redundant_sip is selected at compile time; a grid barrier later
+        # infers a cooperative launch, which the redundant SIP launcher cannot
+        # emit (it omits topsLaunchAttributeCooperative).
+        grid_mesh = tle.device_mesh({"block": [("block_x", 4)]})
+        options = types.SimpleNamespace(
+            arch="gcu410",
+            num_ctas=1,
+            cluster_dims=(1, 1, 1),
+            launch_cooperative_grid=False,
+            redundant_sip=True,
+        )
+        semantic = types.SimpleNamespace(builder=types.SimpleNamespace(options=options))
+
+        with pytest.raises(ValueError, match="redundant_sip launch does not support cooperative grid launch"):
+            tle.distributed_barrier(mesh=grid_mesh, _semantic=semantic)
+        assert options.launch_cooperative_grid is False
+
+    def test_cluster_and_grid_launch_conflict_in_both_orders(self):
+        from triton.experimental.tle.language.distributed import (
+            _apply_mesh_cluster_launch,
+            _apply_mesh_grid_launch,
+        )
+
+        def make_semantic():
+            options = types.SimpleNamespace(
+                arch="gcu410",
+                num_ctas=1,
+                cluster_dims=(1, 1, 1),
+                launch_cooperative_grid=False,
+            )
+            return types.SimpleNamespace(builder=types.SimpleNamespace(options=options))
+
+        cluster_mesh = tle.device_mesh({"block_cluster": [("cluster_x", 2)]})
+        grid_mesh = tle.device_mesh({"block": [("block_x", 4)]})
+
+        # Cluster allocation first, then grid barrier.
+        cluster_first = make_semantic()
+        _apply_mesh_cluster_launch(cluster_mesh, cluster_first)
+        assert cluster_first.builder.options.cluster_dims == (2, 1, 1)
+        with pytest.raises(ValueError, match="requires cluster_dims=\\(1, 1, 1\\)"):
+            _apply_mesh_grid_launch(grid_mesh, cluster_first)
+
+        # Grid barrier first, then cluster allocation.
+        grid_first = make_semantic()
+        _apply_mesh_grid_launch(grid_mesh, grid_first)
+        assert grid_first.builder.options.launch_cooperative_grid is True
+        with pytest.raises(ValueError, match="requires cluster_dims=\\(1, 1, 1\\)"):
+            _apply_mesh_cluster_launch(cluster_mesh, grid_first)
+        assert grid_first.builder.options.cluster_dims == (1, 1, 1)
+
+        # Single-CTA cluster mesh is compatible with a grid barrier in both
+        # source orders.
+        single_cta_mesh = tle.device_mesh({"block_cluster": [("cluster_x", 1)]})
+        cluster_first_single = make_semantic()
+        _apply_mesh_cluster_launch(single_cta_mesh, cluster_first_single)
+        _apply_mesh_grid_launch(grid_mesh, cluster_first_single)
+        assert cluster_first_single.builder.options.cluster_dims == (1, 1, 1)
+        assert cluster_first_single.builder.options.launch_cooperative_grid is True
+
+        grid_first_single = make_semantic()
+        _apply_mesh_grid_launch(grid_mesh, grid_first_single)
+        _apply_mesh_cluster_launch(single_cta_mesh, grid_first_single)
+        assert grid_first_single.builder.options.cluster_dims == (1, 1, 1)
+        assert grid_first_single.builder.options.launch_cooperative_grid is True
+
+    def test_rejects_mthreads_buffer(self, monkeypatch):
+        from triton.experimental.tle.language.gpu.mthreads import buffer as mthreads_buffer
+        from triton.experimental.tle.language.gpu.mthreads import common as mthreads_common
+        monkeypatch.setattr(mthreads_common, "enabled", lambda: True)
+        monkeypatch.setattr(mthreads_buffer, "needs_non_power_of_two_leading_dim", lambda builder, shape: True)
+        monkeypatch.setattr(mthreads_buffer, "validate_shape", lambda shape: None)
+
+        with pytest.raises(RuntimeError, match="mthreads buffers"):
+            self._alloc(tle.sharding(self.MESH))
+
+    def test_rejects_alias_with_sharding(self):
+        semantic = TestBufferedTensor._FakeSemantic()
+        layout = tle.gpu.swizzled_shared_layout.make_default(2)
+        source = tle.gpu.buffered_tensor("base", tl.float16, [4, 16], tle.gpu.smem, layout, semantic)
+
+        with pytest.raises(RuntimeError, match="alias views"):
+            tle.gpu.alloc(
+                [4, 16],
+                dtype=tl.float16,
+                layout=None,
+                scope=tle.gpu.smem,
+                nv_mma_shared_layout=False,
+                alias=source,
+                sharding=tle.sharding(self.MESH),
+                _semantic=semantic,
+            )
+
+    def test_rejects_init_value_with_sharding(self):
+        with pytest.raises(RuntimeError, match="init_value"):
+            self._alloc(tle.sharding(self.MESH), init_value=object())
+
+    def test_rejects_axis_missing_from_mesh(self):
+        with pytest.raises(ValueError, match="unknown mesh axis"):
+            tle.sharding(self.MESH, split=(("cluster_z", ), []))
+
+    def test_resolver_rejects_non_smem_storage(self):
+        from triton.experimental.tle.language.gpu.core import _resolve_sharding_placement
+
+        spec = tle.sharding(self.MESH, split=(("cluster_y", ), []))
+
+        with pytest.raises(ValueError, match="only supported for tle.gpu.smem"):
+            _resolve_sharding_placement(spec, tle.gpu.tmem, None)
 
 
 class TestCachePolicyFrontend:
@@ -922,11 +1377,50 @@ class TestPipeFrontend:
         assert pipe.type.one_shot is False
         assert semantic.builder.pipe_create_args == (["base", "base"], 4, "cta", "ab", ["a", "b"], [], False)
 
-    def test_pipe_rejects_non_cta_scope(self):
+    def test_pipe_rejects_invalid_scope(self):
         a, semantic = self._make_buffer([4, 16])
 
-        with pytest.raises(ValueError, match="scope='cta'"):
+        with pytest.raises(ValueError, match="scope must be 'cluster' or 'cta'"):
             tle.pipe(capacity=4, scope="device", a=a, _semantic=semantic)
+
+    def test_pipe_cluster_scope_uses_compilation_target_arch(self, monkeypatch):
+        from triton import _flagtree_backend
+
+        a, semantic = self._make_buffer([4, 16])
+
+        def set_arch(arch):
+            semantic.builder.options = types.SimpleNamespace(arch=arch)
+
+        # Non-Enflame builds reject cluster scope regardless of the target arch.
+        monkeypatch.setattr(_flagtree_backend, "FLAGTREE_BACKEND", "nvidia")
+        set_arch("gcu400")
+        with pytest.raises(ValueError, match="only supported on the Enflame"):
+            tle.pipe(capacity=4, scope="cluster", a=a, _semantic=semantic)
+
+        # GCU300/500 do not register the pipe lowering: the build marker alone
+        # would accept them, so the target arch must be checked too.
+        monkeypatch.setattr(_flagtree_backend, "FLAGTREE_BACKEND", "enflame")
+        for arch in ("gcu300", "gcu500"):
+            set_arch(arch)
+            with pytest.raises(ValueError, match="only supported on the Enflame"):
+                tle.pipe(capacity=4, scope="cluster", a=a, _semantic=semantic)
+
+        # GCU400/410 register add_tle_lower_pipe_to_gcuws: accept.
+        for arch in ("gcu400", "gcu410"):
+            set_arch(arch)
+            pipe = tle.pipe(capacity=4, scope="cluster", a=a, _semantic=semantic)
+            assert pipe.scope == "cluster"
+
+    def test_pipe_cluster_scope_falls_back_to_build_marker_without_arch(self, monkeypatch):
+        from triton import _flagtree_backend
+
+        a, semantic = self._make_buffer([4, 16])
+        # Synthetic frontend-test builders carry no compilation options.
+        assert not hasattr(semantic.builder, "options")
+
+        monkeypatch.setattr(_flagtree_backend, "FLAGTREE_BACKEND", "enflame")
+        pipe = tle.pipe(capacity=4, scope="cluster", a=a, _semantic=semantic)
+        assert pipe.scope == "cluster"
 
     def test_pipe_rejects_dynamic_or_invalid_capacity(self):
         a, semantic = self._make_buffer([4, 16])

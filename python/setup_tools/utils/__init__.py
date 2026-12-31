@@ -67,16 +67,16 @@ submodule_registrar = SubmoduleRegistrar(submodules=(
         "name":
         "flir", "url":
         "https://github.com/flagos-ai/flir.git", "commit_id":
-        "4ad96efad2f890c2b1d6135674775787d6c7f363" if flagtree_configs.flagtree_backend ==
-        "evas" else "d5645bfd747c85d2cd177922940494304f200e8f"
+        "e64025a314eb1ef5549f1de21190d15e972cb504" if flagtree_configs.flagtree_backend ==
+        "evas" else "58e92dd2a9bb4e0e8107dc209fab40e37ba1fdf8"
     },
     {
         "name": "flagmega", "url": "https://github.com/flagos-ai/FlagMega.git", "commit_id":
-        "98cfb6f76ea7495a7af83a0f29aff113b4ecfa8e"
+        "d663a6ae433eb4b39774f3fbd28a43547b30bbd9"
     },
     {"name": "FlagPrism", "url": "https://github.com/flagos-ai/FlagPrism.git"},
     {
-        "name": "AscendNPU-IR", "url": "https://gitcode.com/Ascend/AscendNPU-IR.git", "relative_path":
+        "name": "AscendNPU-IR", "url": "https://github.com/Ascend/AscendNPU-IR.git", "relative_path":
         "ascend/AscendNPU-IR", "commit_id": "efb7141581c009bbd1d676b18941ed15ede62a68"
     },
     {

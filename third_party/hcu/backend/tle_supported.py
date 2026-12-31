@@ -1,9 +1,11 @@
 TLE_SUPPORTED_PRIMITIVES = [
+    "load",
     ## TLE-Raw
     "raw.call",
     "raw.call_smem",
 
     ## TLE-Lite
+    "range",
     "extract_tile",
     "cumsum",
 

@@ -75,7 +75,8 @@ def evcc_command(src_path, dst_path, *, device=False):
     command = [
         str(hgss / "bin/evcc"),
         *("-O2 -Wall -Werror -std=c++17 -fno-omit-frame-pointer "
-          "-Wno-unused-command-line-argument -Wno-implicitly-unsigned-literal -Wno-unused-variable "
+          "-Wno-unused-command-line-argument -Wno-implicitly-unsigned-literal "
+          "-Wno-unused-variable -Wno-unused-but-set-variable "
           "-ftls-model=local-exec -fno-common -ffunction-sections -fdata-sections "
           "-Wl,--gc-sections").split(),
         f"-D__riscv_v_vlen={config.vector_bits}",

@@ -25,7 +25,8 @@ build selected by cmake/llvm-hash.txt), and pinned FLIR sources in third_party/f
 JIT frontend passes run in libtriton.evas.
 
 These hooks set build defaults, ensure triton/FLAGTREE_BACKEND and FLIR's
-license are staged into wheels, and exclude LLVM diagnostic plugins from wheels.
+license are staged into wheels, and exclude LLVM diagnostic plugins and
+unrelated vendor ``triton/spec/`` packages from wheels.
 The EVAS release script separately selects Release and strips wheel debug info.
 
 Device compilation and execution require the separately installed SDK. Set
@@ -57,14 +58,19 @@ def register_cache(cache, flagtree_backend, check_env, set_llvm_env):
     os.environ.setdefault("TRITON_BUILD_PROTON", "OFF")
 
 
+def _is_spec_package(package: str) -> bool:
+    return package == "triton.spec" or package.startswith("triton.spec.")
+
+
 def overlay_runtime_so(cache, build_py_command=None, **kwargs):
-    """Stage FLAGTREE_BACKEND and FLIR's license, and exclude diagnostic plugins.
+    """Stage FLAGTREE_BACKEND and FLIR's license, and exclude diagnostic plugins and vendor specs.
 
     Write triton/FLAGTREE_BACKEND directly into build_lib so clean-tree wheel
     builds never lose the marker after egg_info snapshots SOURCES.txt. Read the
     license directly from FLIR to avoid maintaining a separate copy. Remove
-    CMake-staged plugins and prevent copying source-tree plugins back into the
-    wheel, including from cached package-data lists.
+    CMake-staged plugins and prevent copying source-tree plugins or other
+    backends' triton.spec.* packages into the wheel, including from cached
+    package-data lists.
     """
     if build_py_command is None:
         return
@@ -76,11 +82,28 @@ def overlay_runtime_so(cache, build_py_command=None, **kwargs):
     shutil.copy2(Path(__file__).resolve().parents[3] / "third_party/flir/LICENSE", backend_dir / "LICENSE.FLIR")
     # CMake writes plugins directly into build_lib; package-data exclusions
     # also prevent copies from the Python source tree from being staged again.
-    instrumentation_dir = triton_dir / "instrumentation"
-    if instrumentation_dir.is_dir():
-        shutil.rmtree(instrumentation_dir)
+    for subdir in ("instrumentation", "spec"):
+        staged_dir = triton_dir / subdir
+        if staged_dir.is_symlink():
+            staged_dir.unlink()
+        elif staged_dir.is_dir():
+            shutil.rmtree(staged_dir)
+    # Filter triton.spec.* from both distribution and build_py command so
+    # refresh_generated_backend_packages() and build_packages() never stage
+    # unrelated vendor specialization modules into EVAS wheels.
+    if build_py_command.distribution.packages:
+        build_py_command.distribution.packages = [
+            pkg for pkg in build_py_command.distribution.packages if not _is_spec_package(pkg)
+        ]
+    if build_py_command.packages:
+        build_py_command.packages = [pkg for pkg in build_py_command.packages if not _is_spec_package(pkg)]
+    for mapping in (build_py_command.distribution.package_dir, build_py_command.package_dir):
+        if isinstance(mapping, dict):
+            for pkg in [k for k in mapping if _is_spec_package(k)]:
+                del mapping[pkg]
     exclusions = build_py_command.exclude_package_data.setdefault("triton", [])
-    if "instrumentation/*" not in exclusions:
-        exclusions.append("instrumentation/*")
+    for pattern in ("instrumentation/*", "spec/*", "spec/**/*"):
+        if pattern not in exclusions:
+            exclusions.append(pattern)
     build_py_command.distribution.exclude_package_data = build_py_command.exclude_package_data
     build_py_command.__dict__.pop("data_files", None)

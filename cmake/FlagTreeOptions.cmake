@@ -32,7 +32,7 @@ macro(flagtree_configure_options)
   if(DEFINED ENV{FLAGTREE_COMMON_IR})
     set(FLAGTREE_COMMON_IR_ENABLED "$ENV{FLAGTREE_COMMON_IR}")
   elseif(NOT DEFINED FLAGTREE_COMMON_IR_ENABLED)
-    if(FLAGTREE_BACKEND MATCHES "^(ascend|enflame|hcu|iluvatar|metax|mthreads|tsingmicro)$")
+    if(FLAGTREE_BACKEND MATCHES "^(amd|ascend|enflame|hcu|iluvatar|metax|mthreads|ppu|tsingmicro)$")
       set(FLAGTREE_COMMON_IR_ENABLED ON)
     else()
       set(FLAGTREE_COMMON_IR_ENABLED OFF)
@@ -72,11 +72,13 @@ macro(flagtree_configure_options)
     set(FLAGTREE_REORDER_LOOP_LOADS_ENABLED ON)
     add_definitions(-D__FLAGTREE_RLC_ENHANCE__)
     list(APPEND LLVM_TABLEGEN_FLAGS -D__FLAGTREE_RLC_ENHANCE__)
-    add_definitions(-D__FLAGTREE_PIPELINE_ENHANCE__)
-    list(APPEND LLVM_TABLEGEN_FLAGS -D__FLAGTREE_PIPELINE_ENHANCE__)
+    set(FLAGTREE_PIPELINE_ENHANCE ON)
     add_definitions(-D__FLAGTREE_SAME_WARP_LAYOUT_SHUFFLE__)
     add_definitions(-D__FLAGTREE_CONCAT_DOT_OPERAND__)
     list(APPEND LLVM_TABLEGEN_FLAGS -D__FLAGTREE_CONCAT_DOT_OPERAND__)
+    add_definitions(-D__FLAGTREE_KEEP_SMEM_READ_ORDER__)
+    list(APPEND LLVM_TABLEGEN_FLAGS -D__FLAGTREE_KEEP_SMEM_READ_ORDER__)
+    set(FLAGTREE_KEEP_SMEM_READ_ORDER_ENABLED ON)
   elseif(FLAGTREE_BACKEND STREQUAL "iluvatar")
     add_definitions(-D__ILUVATAR__)
     set(FLAGTREE_TLE OFF)
@@ -141,10 +143,30 @@ macro(flagtree_configure_options)
     if(NOT FLAGTREE_COMMON_IR_ENABLED)
       set(FLAGTREE_TLE OFF)
     endif()
+    # The shared reorder pass judges a write by its memory effects here: the
+    # part of the analysis that needs no TLE dialect (SmemReadOrderCore.h).
+    add_definitions(-D__FLAGTREE_KEEP_SMEM_READ_ORDER__)
+    list(APPEND LLVM_TABLEGEN_FLAGS -D__FLAGTREE_KEEP_SMEM_READ_ORDER__)
+    set(FLAGTREE_KEEP_SMEM_READ_ORDER_ENABLED ON)
   elseif(FLAGTREE_BACKEND STREQUAL "sunrise")
     find_package(Python3 3.10 REQUIRED COMPONENTS Development.Module Interpreter)
+    add_definitions(-D__FLAGTREE_KEEP_SMEM_READ_ORDER__)
+    list(APPEND LLVM_TABLEGEN_FLAGS -D__FLAGTREE_KEEP_SMEM_READ_ORDER__)
+    set(FLAGTREE_KEEP_SMEM_READ_ORDER_ENABLED ON)
   elseif(FLAGTREE_BACKEND STREQUAL "ppu")
     add_definitions(-D__PPU__)
+    add_definitions(-D__FLAGTREE_KEEP_SMEM_READ_ORDER__)
+    list(APPEND LLVM_TABLEGEN_FLAGS -D__FLAGTREE_KEEP_SMEM_READ_ORDER__)
+    set(FLAGTREE_KEEP_SMEM_READ_ORDER_ENABLED ON)
+    # PPU runs the same three-stage pipeliner, so the TTGIR fixes apply here.
+    set(FLAGTREE_PIPELINE_ENHANCE ON)
+  endif()
+
+  # Backend independent: this variable drives both the define below and the
+  # pass source list of lib/Dialect/TritonGPU/Transforms/CMakeLists.txt.
+  if(FLAGTREE_PIPELINE_ENHANCE)
+    add_definitions(-D__FLAGTREE_PIPELINE_ENHANCE__)
+    list(APPEND LLVM_TABLEGEN_FLAGS -D__FLAGTREE_PIPELINE_ENHANCE__)
   endif()
 
   set(FLAGTREE_PLUGIN "$ENV{FLAGTREE_PLUGIN}")
@@ -158,7 +180,7 @@ endmacro()
 macro(flagtree_configure_flagprism)
   set(_flagprism_default OFF)
   # FlagPrism: enable the external tools for supported backends.
-  if(FLAGTREE_BACKEND MATCHES "^(ascend|iluvatar|mthreads|enflame|metax|hcu)$")
+  if(FLAGTREE_BACKEND MATCHES "^(ascend|iluvatar|mthreads|enflame|metax|hcu|amd)$")
     set(_flagprism_default ON)
   endif()
   option(TRITON_BUILD_FLAGPRISM
@@ -168,10 +190,10 @@ macro(flagtree_configure_flagprism)
   if(TRITON_BUILD_FLAGPRISM)
     # FlagPrism: allow the default NVIDIA build and supported named backends.
     if(FLAGTREE_BACKEND AND
-       NOT FLAGTREE_BACKEND MATCHES "^(ascend|iluvatar|mthreads|enflame|metax|hcu)$")
+       NOT FLAGTREE_BACKEND MATCHES "^(ascend|iluvatar|mthreads|enflame|metax|hcu|amd)$")
       message(FATAL_ERROR
         "TRITON_BUILD_FLAGPRISM is only supported when "
-        "FLAGTREE_BACKEND is ascend, iluvatar, mthreads, enflame, metax, or hcu.")
+        "FLAGTREE_BACKEND is ascend, iluvatar, mthreads, enflame, metax, hcu, or amd.")
     endif()
     if(TRITON_BUILD_PROTON)
       message(FATAL_ERROR
@@ -783,6 +805,10 @@ macro(flagtree_added_python_src)
     # its implementation must be part of the triton module.
     target_sources(triton PRIVATE
       ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ascend/python/triton/extension/buffer/src/buffer_ir.cc)
+  endif()
+
+  if(FLAGTREE_BACKEND STREQUAL "metax" AND FLAGTREE_COMMON_IR_ENABLED)
+    target_sources(triton PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/metax/commonir/python/layout_tune.cc)
   endif()
 
   if(FLAGTREE_BACKEND STREQUAL "xpu")

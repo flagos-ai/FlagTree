@@ -38,6 +38,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
   //
   // TTNG-LABEL: tt.func @participant_two_local_ptr_writes
   // TTNG: ttng.init_barrier {{.*}}, 64
+  // TTNG: ttng.wait_barrier {{.*}} {async_task_id = array<i32: 0>}
+  // TTNG-NEXT: ttg.local_barrier {async_task_id = array<i32: 0>}
   // TTNG: ttng.arrive_barrier {{.*}}, 64
   // TTNG-SAME: participant_arrive = true
   // TTNG-SAME: release_fence = true
@@ -94,6 +96,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
   //
   // TTNG-LABEL: tt.func @mixed_tma_local_store_pipe_commit
   // TTNG: ttng.init_barrier {{.*}}, 65
+  // TTNG: ttng.wait_barrier {{.*}} {async_task_id = array<i32: 0>}
+  // TTNG-NEXT: ttg.local_barrier {async_task_id = array<i32: 0>}
   // TTNG: ttng.barrier_expect {{.*}}, 8192
   // TTNG: ttng.async_tma_copy_global_to_local
   // TTNG: ttng.arrive_barrier {{.*}}, 64

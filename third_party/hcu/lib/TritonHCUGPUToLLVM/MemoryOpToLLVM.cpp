@@ -9,7 +9,6 @@
 #include "triton/Dialect/TritonGPU/IR/Types.h"
 #include "triton/Tools/LayoutUtils.h"
 #include "triton/Tools/LinearLayout.h"
-
 using ::mlir::triton::gpu::MemDescType;
 
 namespace {
@@ -310,6 +309,194 @@ private:
     assert(vals.size() == cvt.getInDimSize(kReg));
     vals = permStrides.inverse().apply(vals);
 
+    return success();
+  }
+
+private:
+  const HCU::TargetInfo &targetInfo;
+};
+
+// Shared -> dot operand B (opIdx = 1, kWidth = 4, 16-bit) through the matrix
+// transposing LDS read ds_read_m32x16. One instruction returns, per lane,
+// 4 consecutive k rows of two adjacent 16-column groups: for a [16 k, 32 n]
+// tile whose n index is contiguous in LDS, out(L, j < 4) = V[4 * (L / 16) + j]
+// [L % 16] and out(L, j >= 4) = V[4 * (L / 16) + j - 4][16 + L % 16], which is
+// the operand layout of mmac_16x16x16. Every lane supplies its own address
+// (row 4 * (L / 16) + (L % 16) / 4, 16 byte chunk L % 4), so any row pitch and
+// any swizzle that keeps 8 elements contiguous works. This replaces the
+// element-wise LDS read (or the register transpose in front of it) for a
+// V tile that is stored once in its natural [k, n] order.
+//
+// Opt-in per kernel: the `lds_dot_operands` launch option marks the module.
+class LocalLoadDsReadM32x16OpConversion
+    : public ConvertOpToLLVMPattern<triton::gpu::LocalLoadOp> {
+public:
+  LocalLoadDsReadM32x16OpConversion(const LLVMTypeConverter &converter,
+                                    const HCU::TargetInfo &targetInfo,
+                                    PatternBenefit benefit)
+      : ConvertOpToLLVMPattern<triton::gpu::LocalLoadOp>(converter, benefit),
+        targetInfo(targetInfo) {}
+  using OpAdaptor = typename triton::gpu::LocalLoadOp::Adaptor;
+
+  LogicalResult
+  matchAndRewrite(triton::gpu::LocalLoadOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    // Opt-in per kernel: the `lds_dot_operands` launch option marks the module.
+    auto mod = op->getParentOfType<ModuleOp>();
+    if (!mod || !mod->hasAttr("hcu.ds_read_m32x16"))
+      return failure();
+    if (!targetInfo.getArch().starts_with("gfx938"))
+      return failure();
+
+    auto ctx = rewriter.getContext();
+    auto loc = op.getLoc();
+    auto b = TritonLLVMOpBuilder(loc, rewriter);
+    MemDescType srcTy = op.getSrc().getType();
+    RankedTensorType dstTy = op.getType();
+
+    auto dotEnc =
+        dyn_cast<triton::gpu::DotOperandEncodingAttr>(dstTy.getEncoding());
+    if (!dotEnc || dotEnc.getOpIdx() != 1 || dotEnc.getKWidth() != 4)
+      return failure();
+    auto mfma = dyn_cast<triton::gpu::AMDMfmaEncodingAttr>(dotEnc.getParent());
+    if (!mfma || !mfma.isHCUMmac())
+      return failure();
+    auto elemTy = dstTy.getElementType();
+    if (!elemTy.isBF16() && !elemTy.isF16())
+      return failure();
+    if (dstTy.getRank() != 2 || srcTy.getRank() != 2)
+      return failure();
+    if (!isa<triton::gpu::SwizzledSharedEncodingAttr>(srcTy.getEncoding()))
+      return failure();
+    if (SharedMemoryObject::getMaskSpanOffsets(srcTy) != 0)
+      return failure();
+
+    auto kReg = str_attr("register");
+    auto kLane = str_attr("lane");
+    auto kWarp = str_attr("warp");
+    auto kBlock = str_attr("block");
+    auto kOffset = str_attr("offset");
+    auto dim0 = str_attr("dim0");
+    auto dim1 = str_attr("dim1");
+
+    // The operand layout has to be the one the instruction produces: lanes
+    // 0-15 walk n, lane bits 4 and 5 walk k in steps of 4.
+    LinearLayout dstLL = triton::gpu::toLinearLayout(dstTy);
+    if (dstLL.getOutDimNames().begin()->str() != "dim0")
+      return failure();
+    std::vector<std::vector<int32_t>> expectLane = {{0, 1}, {0, 2}, {0, 4},
+                                                    {0, 8}, {4, 0}, {8, 0}};
+    if (dstLL.getBases().lookup(kLane) != expectLane)
+      return failure();
+
+    // The shared layout must keep 8 consecutive n elements contiguous.
+    LinearLayout sharedLL = triton::gpu::toLinearLayout(srcTy);
+    {
+      auto offBases = sharedLL.getBases().lookup(kOffset);
+      if (offBases.size() < 3)
+        return failure();
+      for (int i = 0; i < 3; ++i)
+        if (offBases[i] != std::vector<int32_t>{0, 1 << i})
+          return failure();
+    }
+    LinearLayout sharedOffsetLL = sharedLL.sublayout({kOffset}, {dim0, dim1});
+    if (!sharedOffsetLL.isInvertible())
+      return failure();
+    LinearLayout sharedInv = sharedOffsetLL.invert();
+
+    // One instruction yields 4 consecutive k for two column groups of 16: the
+    // lane's own column and a second one that the pointer lanes may aim
+    // anywhere. The layout decides where it has to point: the register basis
+    // that moves along n (columns held by one lane, as opposed to by another
+    // warp).
+    int colStride = 0;
+    for (auto &base : dstLL.getBases().lookup(kReg))
+      if (base[0] == 0 && base[1] >= 16) {
+        colStride = base[1];
+        break;
+      }
+    if (colStride == 0 || (colStride & (colStride - 1)))
+      return failure();
+
+    int numRegs = dstLL.getInDimSize(kReg);
+    std::map<std::pair<int, int>, int> coordToReg;
+    SmallVector<std::pair<int, int>> coords(numRegs);
+    for (int r = 0; r < numRegs; ++r) {
+      auto out = dstLL.apply({{kReg, r}, {kLane, 0}, {kWarp, 0}, {kBlock, 0}});
+      coords[r] = {out[0].second, out[1].second};
+      coordToReg[coords[r]] = r;
+    }
+    struct Inst {
+      int kb, nb;
+      std::array<int, 8> regs;
+    };
+    SmallVector<Inst> insts;
+    std::vector<bool> covered(numRegs, false);
+    for (int r = 0; r < numRegs; ++r) {
+      auto [k, n] = coords[r];
+      if (k % 4 != 0 || (n & colStride))
+        continue;
+      Inst inst{k, n, {}};
+      for (int j = 0; j < 8; ++j) {
+        auto it = coordToReg.find({k + (j & 3), n + colStride * (j >> 2)});
+        if (it == coordToReg.end() || covered[it->second])
+          return failure();
+        inst.regs[j] = it->second;
+        covered[it->second] = true;
+      }
+      insts.push_back(inst);
+    }
+    if (llvm::count(covered, true) != numRegs)
+      return failure();
+
+    auto llvmElemTy = getTypeConverter()->convertType(elemTy);
+    auto smemObj = LLVM::getSharedMemoryObjectFromStruct(loc, adaptor.getSrc(),
+                                                         llvmElemTy, rewriter);
+    auto smemPtrTy = ptr_ty(ctx, 3);
+    auto [laneId, warpId] = getLaneAndWarpId(rewriter, loc);
+
+    // The warp's own origin inside the operand (zero when warps broadcast).
+    SmallVector<std::pair<StringAttr, Value>> warpIdx;
+    for (auto name : dstLL.getInDimNames())
+      warpIdx.push_back({name, name == kWarp ? warpId : b.i32_val(0)});
+    auto warpOrigin = applyLinearLayout(loc, rewriter, dstLL, warpIdx);
+
+    // Pointer lane decomposition of the instruction.
+    Value rowInTile = b.add(b.shl(b.lshr(laneId, b.i32_val(4)), b.i32_val(2)),
+                            b.and_(b.lshr(laneId, b.i32_val(2)), b.i32_val(3)));
+    Value chunk = b.and_(laneId, b.i32_val(3));
+    Value upper = b.lshr(chunk, b.i32_val(1));
+    Value colInTile = b.add(b.shl(b.and_(chunk, b.i32_val(1)), b.i32_val(3)),
+                            b.mul(upper, b.i32_val(colStride)));
+    Value k0 = b.add(warpOrigin[0].second, rowInTile);
+    Value n0 = b.add(warpOrigin[1].second, colInTile);
+
+    auto vecI32Ty = vec_ty(i32_ty, 4);
+    auto vecElemTy = vec_ty(llvmElemTy, 8);
+    SmallVector<Value> outVals(numRegs);
+    for (const Inst &inst : insts) {
+      Value kk = b.add(k0, b.i32_val(inst.kb));
+      Value nn = b.add(n0, b.i32_val(inst.nb));
+      auto off =
+          applyLinearLayout(loc, rewriter, sharedInv, {{dim0, kk}, {dim1, nn}});
+      Value byteOff = b.shl(off[0].second, b.i32_val(1));
+      Value addr = b.gep(smemPtrTy, i8_ty, smemObj.getBase(), byteOff,
+                         LLVM::GEPNoWrapFlags::inbounds);
+      Value raw = LLVM::createLLVMIntrinsicCallOp(
+                      rewriter, loc, "llvm.hcu.ds.read.m32x16.b16", {vecI32Ty},
+                      {addr, b.i32_val(0)})
+                      .getResult(0);
+      Value vec = b.bitcast(raw, vecElemTy);
+      for (int j = 0; j < 8; ++j)
+        outVals[inst.regs[j]] =
+            b.extract_element(llvmElemTy, vec, b.i32_val(j));
+    }
+
+    auto structTy = LLVM::LLVMStructType::getLiteral(
+        ctx, SmallVector<Type>(numRegs, llvmElemTy));
+    Value result =
+        packLLElements(loc, getTypeConverter(), outVals, rewriter, structTy);
+    rewriter.replaceOp(op, result);
     return success();
   }
 
@@ -620,6 +807,8 @@ void mlir::triton::HCU::populateMemoryOpToLLVMPatterns(
 
   patterns.add<TransLocalLoadOpConversion>(typeConverter, targetInfo,
                                            transBenefit);
+  patterns.add<LocalLoadDsReadM32x16OpConversion>(
+      typeConverter, targetInfo, PatternBenefit(benefit.getBenefit() + 2));
   patterns.add<LocalLoadPackedTransposedOpConversion>(typeConverter, targetInfo,
                                                       benefit);
   patterns.add<LocalBarrierOpConversion, MemoryCounterWaitOpConversion>(

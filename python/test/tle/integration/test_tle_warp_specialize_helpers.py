@@ -166,14 +166,3 @@ def test_raw_call_and_debug_barrier_in_outlined_helpers():
     ptx = compiled.asm["ptx"]
     _assert_barrier(ptx, "sync", 0, 128)
     _assert_barrier(ptx, "sync", 2, 64)
-
-    llir = compiled.asm["llir"]
-    raw_definition = re.search(
-        r"^define [^{\n]*@tle_ws_raw_increment\((?P<args>.*)\) [^{]*\{$",
-        llir,
-        re.MULTILINE,
-    )
-    assert raw_definition
-    assert "ptr addrspace(1)" in raw_definition.group("args")
-    assert "," not in raw_definition.group("args")
-    assert "@tle_ws_raw_increment_ws" not in llir

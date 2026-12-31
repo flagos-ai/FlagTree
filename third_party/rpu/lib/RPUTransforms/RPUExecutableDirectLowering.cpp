@@ -15,6 +15,7 @@
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/Support/MathExtras.h"
 #include "llvm/Support/raw_ostream.h"
 #include <string>
 
@@ -28,6 +29,11 @@ LogicalResult emitUnsupportedDirectExecutablePattern(ModuleOp module);
 } // namespace
 
 LogicalResult lowerSupportedTTIRToRPUExecutable(ModuleOp module) {
+  if (module->hasAttr("rpu.pl_m") ||
+      llvm::any_of(module.getOps<triton::FuncOp>(), [](triton::FuncOp f) {
+        return f.getNumArguments() && f.getArgAttr(0, "tt.rpu.pl_profile");
+      }))
+    return success(); // Recognized by the typed Plan pass.
   FailureOr<triton::FuncOp> maybeFunc = getSinglePublicFunc(module);
   if (failed(maybeFunc)) {
     module.emitError(
@@ -313,7 +319,7 @@ lowerMatchedGemmToExecutable(PatternRewriter &rewriter, ModuleOp module,
 static exec::ExecutableSoftmaxBodyBuildSpec
 buildExecutableSoftmaxBodySpec(const SoftmaxOperands &source) {
   exec::ExecutableSoftmaxBodyBuildSpec body;
-  body.nvec = source.n / 16;
+  body.nvec = llvm::divideCeil(source.n, 256);
   body.outputArgIndex = static_cast<unsigned>(source.out);
   body.inputArgIndex = static_cast<unsigned>(source.input);
   return body;
@@ -484,7 +490,7 @@ static LogicalResult lowerMatchedReduceSumAllToExecutable(
 static exec::ExecutableReluBodyBuildSpec
 buildExecutableReluBodySpec(const ReluOperands &source) {
   exec::ExecutableReluBodyBuildSpec body;
-  body.nvec = source.n / 16;
+  body.nvec = llvm::divideCeil(source.n, 256);
   body.outputArgIndex = static_cast<unsigned>(source.out);
   body.inputArgIndex = static_cast<unsigned>(source.input);
   return body;

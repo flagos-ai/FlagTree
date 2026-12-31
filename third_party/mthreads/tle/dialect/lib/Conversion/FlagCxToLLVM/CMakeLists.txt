@@ -14,7 +14,7 @@ set(FLAGCX_TO_LLVM_SRC
     ${_TLE_TO_LLVM_DIR}/DistributedBarrierOpToLLVM.cpp
     ${_TLE_TO_LLVM_DIR}/LocalPointersOpToLLVM.cpp
     ${_TLE_TO_LLVM_DIR}/SignalOpToLLVM.cpp
-    ${_TLE_TO_LLVM_DIR}/NodeTransferOpToLLVM.cpp
+    ${_TLE_TO_LLVM_DIR}/RemoteTransferOpToLLVM.cpp
 )
 
 add_triton_library(FlagCxToLLVM

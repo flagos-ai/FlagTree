@@ -1,6 +1,6 @@
 # flagtree tle
 add_triton_library(TritonTLETransforms
-  TleFuseNodeRemoteTransfers.cpp
+  TleFuseRemoteTransfers.cpp
   TleEarlyAssignMemorySpace.cpp
   TleSelectEncodings.cpp
   TleInsertLocalPointerBarriers.cpp
