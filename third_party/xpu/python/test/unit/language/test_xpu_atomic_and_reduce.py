@@ -96,3 +96,48 @@ def test_loop_carried_argmax():
     actual = out.cpu()
     assert torch.equal(actual[:6], expected)
     assert torch.all(actual[6:] == -1)
+
+
+@triton.jit
+def _rank_and_rescale(scores, weights, indices, rows, stride, k, width: tl.constexpr, normalize: tl.constexpr):
+    row = tl.program_id(0) * 32 + tl.arange(0, 32)
+    col = tl.arange(0, width)
+    x = tl.load(scores + row[:, None] * stride + col[None, :], (row[:, None] < rows) & (col[None, :] < stride),
+                other=-float("inf"))
+    p = tl.exp(x - tl.max(x, 1)[:, None])
+    p = p / tl.sum(p, 1)[:, None]
+    total = tl.full((32, ), 0., tl.float32)
+    for rank in range(k):
+        value, index = tl.max(p, axis=1, return_indices=True)
+        offset = row * k + rank
+        tl.store(weights + offset, value, row < rows)
+        tl.store(indices + offset, index, row < rows)
+        if normalize:
+            total += value
+        p = tl.where(col[None, :] == index[:, None], -float("inf"), p)
+    if normalize:
+        for rank in range(k):
+            offset = row * k + rank
+            value = tl.load(weights + offset, row < rows, other=0.)
+            tl.store(weights + offset, value / total, row < rows)
+
+
+@pytest.mark.parametrize("normalize", [False, True])
+def test_compile_rank_and_rescale(tmp_path, monkeypatch, normalize):
+    sig = {"scores": "*fp32", "weights": "*fp32", "indices": "*i32", "rows": "i32", "stride": "i32", "k": "i32"}
+    ir = _compile(_rank_and_rescale, sig, {"width": 32, "normalize": normalize}, tmp_path, monkeypatch)
+    assert "triton_xpu.reduce" in ir
+
+
+@device
+def test_rank_and_rescale():
+    scores = ((torch.arange(5 * 32).reshape(5, 32) * 11) % 37).float() / 7
+    values, indices = scores.softmax(1).topk(3, dim=1)
+    expected = values / values.sum(1, keepdim=True)
+    weights = torch.full((32, 3), -1., device="cuda")
+    out = torch.full((32, 3), -1, device="cuda", dtype=torch.int32)
+    _rank_and_rescale[(1, )](scores.cuda(), weights, out, 5, 32, 3, 32, True, is_sdnn=False)
+    torch.testing.assert_close(weights[:5].cpu(), expected)
+    assert torch.equal(out[:5].cpu(), indices.int())
+    assert torch.all(out[5:].cpu() == -1)
+    assert torch.all(weights[5:].cpu() == -1)
