@@ -26,6 +26,7 @@
 
 #include "TargetInfo.h"
 #include "mlir/Conversion/LLVMCommon/TypeConverter.h"
+#include "triton/Analysis/Allocation.h"
 #include "triton/Analysis/AxisInfo.h"
 
 namespace mlir {
@@ -84,6 +85,15 @@ void populateClampFOpToLLVMPattern(LLVMTypeConverter &typeConverter,
                                    ModuleAxisInfoAnalysis &axisInfoAnalysis,
                                    int computeCapability,
                                    PatternBenefit benefit);
+
+void populateReduceOpToLLVMPatterns(LLVMTypeConverter &typeConverter,
+                                    const TargetInfo &targetInfo,
+                                    RewritePatternSet &patterns,
+                                    PatternBenefit benefit);
+
+void planSubgroupReduceBarriers(
+    ModuleOp mod, ModuleAllocation &allocation,
+    const DenseSet<Operation *> &preExistingBarriers);
 
 } // namespace ppu
 } // namespace triton

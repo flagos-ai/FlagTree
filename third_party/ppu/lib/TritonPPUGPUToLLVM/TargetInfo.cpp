@@ -184,6 +184,18 @@ void TargetInfo::barrier(Location loc, RewriterBase &rewriter,
   }
 }
 
+bool TargetInfo::subgroupBarrier(Location loc, RewriterBase &rewriter,
+                                 Value subgroupId,
+                                 unsigned numSubgroupThreads) const {
+  auto b = TritonLLVMOpBuilder(loc, rewriter);
+  // Reserve barrier id 0 for CTA-wide barriers and assign ids 1..N to
+  // disjoint warp subgroups.
+  Value barId = b.add(b.i32_val(1), subgroupId);
+  createPPUBarrierSync(rewriter, loc, barId, numSubgroupThreads,
+                       kPPUBarrierFenceShared);
+  return true;
+}
+
 static Value mapa(RewriterBase &rewriter, Location loc, Value ptr, Value ctaid,
                   Value pred) {
   return NVVM::MapaOp::create(rewriter, loc, ptr.getType(), ptr, ctaid);
