@@ -197,8 +197,10 @@ def copy(src, dst, shape, offsets, direction, _semantic, completion_barrier=None
     if COMMON_IR_ENABLED:
         if descriptor is None:
             validate_common_ir_pointer_copy(src, dst, shape)
+            # Keep the four-argument vendor bindings for copies without CUDA-specific options.
             if mask is None:
-                _semantic.builder.create_tile_copy(src.handle, dst.handle, False, is_async)
+                policy_args = (eviction_policy, ) if eviction_policy else ()
+                _semantic.builder.create_tile_copy(src.handle, dst.handle, False, is_async, *policy_args)
                 return
             buffer = dst if isinstance(dst, tle.buffered_tensor) else src
             mask = _semantic.to_tensor(mask)
@@ -209,7 +211,8 @@ def copy(src, dst, shape, offsets, direction, _semantic, completion_barrier=None
             if other is not None:
                 value = _semantic.broadcast_impl_shape(_semantic.to_tensor(other), list(buffer.type.shape))
                 fill = value.to(buffer.dtype, _semantic=_semantic).handle
-            _semantic.builder.create_masked_tile_copy(src.handle, dst.handle, mask.handle, fill)
+            copy_args = (is_async, eviction_policy) if is_async or eviction_policy else ()
+            _semantic.builder.create_masked_tile_copy(src.handle, dst.handle, mask.handle, fill, *copy_args)
             return
         indices = _semantic._convert_to_ir_values(offsets, require_i64=False)
         buffer = dst if isinstance(dst, tle.buffered_tensor) else src

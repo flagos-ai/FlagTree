@@ -1567,7 +1567,7 @@ def copy(
             Only a tensor of global pointers copied to a shared-memory
             ``buffered_tensor`` is supported. Defaults to ``False`` so the
             existing synchronous behavior is unchanged.
-        eviction_policy: L2 eviction policy for global-memory reads. Supported
+        eviction_policy: L2 eviction policy for global-memory accesses. Supported
             values are ``""``, ``"evict_first"``, and ``"evict_last"``.
         _semantic: Internal semantic analyzer for validation and compilation (user-provided)
 
@@ -1925,8 +1925,11 @@ def copy(
             if len(offsets) != len(descriptor.shape):
                 raise ValueError("Offsets and descriptor shape must have the same rank")
         else:
+            eviction_policy = tl._unwrap_if_constexpr(eviction_policy) or ""
             if eviction_policy:
-                raise ValueError("GPU CommonIR copy does not support eviction policies")
+                if backend != "cuda":
+                    raise ValueError("GPU CommonIR copy does not support eviction policies")
+                _semantic._str_to_eviction_policy(eviction_policy)
             if tl._unwrap_if_constexpr(offsets) is not None:
                 raise ValueError(
                     "GPU CommonIR normal copy does not support offsets; offset the global pointers instead")

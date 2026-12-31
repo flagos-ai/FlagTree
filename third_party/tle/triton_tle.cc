@@ -84,6 +84,14 @@ namespace tle = triton::tle;
 #ifdef __FLAGTREE_COMMON_IR__
 namespace tile = triton::tile;
 
+static void setTileCopyAttrs(OpBuilder &builder, tile::CopyOp op, bool isAsync,
+                             StringRef evictionPolicy) {
+  if (isAsync)
+    op->setAttr("tle.async", builder.getUnitAttr());
+  if (!evictionPolicy.empty() && evictionPolicy != "evict_normal")
+    op->setAttr("tle.eviction_policy", builder.getStringAttr(evictionPolicy));
+}
+
 static std::string attrToLowerString(Attribute attr) {
   if (!attr)
     return "";
@@ -573,35 +581,41 @@ void init_triton_tle_ir(py::module &&m) {
              op->setAttr("tle.gpu_layout", targetLayout);
              return op.getResult();
            })
-      .def("create_tile_copy",
-           [](TritonOpBuilder &self, Value &src, Value &dst, bool interNoAlias,
-              bool isAsync) -> void {
-             auto op = self.create<tile::CopyOp>(
-                 src, dst, /*engine=*/tile::EngineAttr(),
-                 /*src_layout=*/
-                 tile::LayoutAttr::get(self.getBuilder().getContext(),
-                                       tile::Layout::ND),
-                 /*dst_nz_layout=*/tile::NZLayoutAttr(),
-                 /*transpose=*/mlir::UnitAttr(),
-                 /*comment=*/mlir::StringAttr());
-             if (interNoAlias)
-               op->setAttr("inter_no_alias",
-                           self.getBuilder().getBoolAttr(true));
-             if (isAsync)
-               op->setAttr("tle.async", self.getBuilder().getUnitAttr());
-           })
-      .def("create_masked_tile_copy",
-           [](TritonOpBuilder &self, Value src, Value dst, Value mask,
-              Value other) {
-             SmallVector<Value, 2> predication{mask};
-             if (other)
-               predication.push_back(other);
-             self.create<tile::CopyOp>(
-                 src, dst, predication, tile::EngineAttr(),
-                 tile::LayoutAttr::get(self.getBuilder().getContext(),
-                                       tile::Layout::ND),
-                 tile::NZLayoutAttr(), UnitAttr(), StringAttr());
-           })
+      .def(
+          "create_tile_copy",
+          [](TritonOpBuilder &self, Value &src, Value &dst, bool interNoAlias,
+             bool isAsync, const std::string &evictionPolicy) {
+            auto op = self.create<tile::CopyOp>(
+                src, dst, /*engine=*/tile::EngineAttr(),
+                /*src_layout=*/
+                tile::LayoutAttr::get(self.getBuilder().getContext(),
+                                      tile::Layout::ND),
+                /*dst_nz_layout=*/tile::NZLayoutAttr(),
+                /*transpose=*/mlir::UnitAttr(),
+                /*comment=*/mlir::StringAttr());
+            if (interNoAlias)
+              op->setAttr("inter_no_alias",
+                          self.getBuilder().getBoolAttr(true));
+            setTileCopyAttrs(self.getBuilder(), op, isAsync, evictionPolicy);
+          },
+          py::arg("src"), py::arg("dst"), py::arg("inter_no_alias"),
+          py::arg("is_async"), py::arg("eviction_policy") = "")
+      .def(
+          "create_masked_tile_copy",
+          [](TritonOpBuilder &self, Value src, Value dst, Value mask,
+             Value other, bool isAsync, const std::string &evictionPolicy) {
+            SmallVector<Value, 2> predication{mask};
+            if (other)
+              predication.push_back(other);
+            auto op = self.create<tile::CopyOp>(
+                src, dst, predication, tile::EngineAttr(),
+                tile::LayoutAttr::get(self.getBuilder().getContext(),
+                                      tile::Layout::ND),
+                tile::NZLayoutAttr(), UnitAttr(), StringAttr());
+            setTileCopyAttrs(self.getBuilder(), op, isAsync, evictionPolicy);
+          },
+          py::arg("src"), py::arg("dst"), py::arg("mask"), py::arg("other"),
+          py::arg("is_async") = false, py::arg("eviction_policy") = "")
       .def("create_tile_get_memdesc",
            [](TritonOpBuilder &self, Type resultTy, Value source) -> Value {
              return self

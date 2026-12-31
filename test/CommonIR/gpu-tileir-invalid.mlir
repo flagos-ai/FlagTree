@@ -1,5 +1,5 @@
 // REQUIRES: flagtree-common-ir
-// RUN: triton-opt %s --split-input-file --convert-common-ir-to-ttgir --verify-diagnostics
+// RUN: triton-opt %s --split-input-file --convert-common-ir-to-ttgir='enable-async-copy=false' --verify-diagnostics
 
 #shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
 #smem = #ttg.shared_memory
@@ -239,5 +239,45 @@ tt.func @bad_mask(%ptr: tensor<8x!tt.ptr<f32>>, %buf: !tile.buf<[8], f32, shared
 tt.func @bad_other(%ptr: tensor<8x!tt.ptr<f32>>, %buf: !tile.buf<[8], f32, shared>, %mask: tensor<8xi1>, %other: tensor<8xf16>) {
   // expected-error@+1 {{other must match the buffer shape and element type}}
   tile.copy %ptr -> %buf mask %mask : tensor<8xi1> other %other : tensor<8xf16> : tensor<8x!tt.ptr<f32>>, !tile.buf<[8], f32, shared>
+  tt.return
+}
+
+// -----
+
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+tt.func @async_copy_disabled(%src: tensor<16x!tt.ptr<f32>>) {
+  %buf = tile.alloc {space = 7 : i64, tle.gpu_layout = #shared} : <[16], f32, shared>
+  // expected-error@+1 {{explicit async tile.copy requires SM80+ (enable-async-copy)}}
+  tile.copy %src -> %buf {tle.async} : tensor<16x!tt.ptr<f32>>, !tile.buf<[16], f32, shared>
+  tt.return
+}
+
+// -----
+
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+tt.func @async_copy_to_global(%dst: tensor<16x!tt.ptr<f32>>) {
+  %buf = tile.alloc {space = 7 : i64, tle.gpu_layout = #shared} : <[16], f32, shared>
+  // expected-error@+1 {{explicit async tile.copy requires global-to-shared copy}}
+  tile.copy %buf -> %dst {tle.async} : !tile.buf<[16], f32, shared>, tensor<16x!tt.ptr<f32>>
+  tt.return
+}
+
+// -----
+
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+tt.func @unknown_eviction_policy(%src: tensor<16x!tt.ptr<f32>>) {
+  %buf = tile.alloc {space = 7 : i64, tle.gpu_layout = #shared} : <[16], f32, shared>
+  // expected-error@+1 {{invalid tle.eviction_policy}}
+  tile.copy %src -> %buf {tle.eviction_policy = "bad_policy"} : tensor<16x!tt.ptr<f32>>, !tile.buf<[16], f32, shared>
+  tt.return
+}
+
+// -----
+
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+tt.func @non_string_eviction_policy(%src: tensor<16x!tt.ptr<f32>>) {
+  %buf = tile.alloc {space = 7 : i64, tle.gpu_layout = #shared} : <[16], f32, shared>
+  // expected-error@+1 {{expected tle.eviction_policy to be a string}}
+  tile.copy %src -> %buf {tle.eviction_policy = 1 : i32} : tensor<16x!tt.ptr<f32>>, !tile.buf<[16], f32, shared>
   tt.return
 }

@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: MIT
 """Required cp.async widths must match both global and shared layouts."""
 
+import re
+
 import pytest
 import torch
 import triton
@@ -49,4 +51,5 @@ def test_representable_source_shared_layouts_execute(dtype, column_major, match_
     kernel = _layout_copy[(1, )](source, result, column_major, layout, num_warps=num_warps)
     expected = source.reshape(32, 4).T.reshape(-1) if column_major else source
     torch.testing.assert_close(result, expected, rtol=0, atol=0)
-    assert "cp.async" in kernel.asm["ptx"]
+    assert kernel.asm["ttgir"].count("tle.required_async_copy") == 1
+    assert re.search(r"\bcp\.async\.(ca|cg)\.", kernel.asm["ptx"])

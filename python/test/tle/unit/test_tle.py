@@ -431,6 +431,72 @@ class TestCopyFrontend:
         with pytest.raises(ValueError, match=match):
             tle.gpu.copy(source, buffer, [16], _semantic=semantic, **{option: value})
 
+    @staticmethod
+    def _common_ir_copy_args(monkeypatch, backend, plugin=""):
+        from unittest.mock import Mock
+        from triton import _flagtree_backend
+        from triton.experimental.tle.language.gpu import core
+
+        monkeypatch.setattr(core.tle_semantic, "COMMON_IR_ENABLED", True)
+        monkeypatch.setattr(_flagtree_backend, "FLAGTREE_BACKEND", plugin)
+        monkeypatch.setattr(core.mthreads_common, "enabled", lambda: plugin == "mthreads")
+        monkeypatch.setattr(core.iluvatar_copy, "enabled", lambda: plugin == "iluvatar")
+        builder = Mock()
+        builder.options.backend_name = backend
+        semantic = core.tle_semantic.TLEFrontendSemantic(builder)
+        src = tl.tensor("global", tl.block_type(tl.pointer_type(tl.float32), [16]))
+        dst = tle.gpu.buffered_tensor("smem", tl.float32, [16], tle.gpu.smem, semantic=semantic)
+        return src, dst, semantic
+
+    @pytest.mark.parametrize("masked", [False, True])
+    @pytest.mark.parametrize("is_async", [False, True])
+    @pytest.mark.parametrize("policy", ["", "evict_first", "evict_last"])
+    def test_cuda_common_ir_copy_options(self, monkeypatch, masked, is_async, policy):
+        src, dst, semantic = self._common_ir_copy_args(monkeypatch, "cuda")
+        mask = tl.tensor("mask", tl.block_type(tl.int1, [16])) if masked else None
+        other = tl.tensor("fill", tl.block_type(tl.float32, [16])) if masked else None
+        tle.gpu.copy(src, dst, [16], mask=mask, other=other, is_async=is_async, eviction_policy=tl.constexpr(policy),
+                     _semantic=semantic)
+        if masked:
+            extra = (is_async, policy) if is_async or policy else ()
+            semantic.builder.create_masked_tile_copy.assert_called_once_with("global", "smem", "mask", "fill", *extra)
+        else:
+            extra = (policy, ) if policy else ()
+            semantic.builder.create_tile_copy.assert_called_once_with("global", "smem", False, is_async, *extra)
+
+    @pytest.mark.parametrize("policy", ["bad_policy", "evict_normal"])
+    def test_cuda_common_ir_copy_rejects_invalid_policy(self, monkeypatch, policy):
+        src, dst, semantic = self._common_ir_copy_args(monkeypatch, "cuda")
+        with pytest.raises(ValueError, match=f"Eviction policy {policy} not supported"):
+            tle.gpu.copy(src, dst, [16], eviction_policy=policy, _semantic=semantic)
+        semantic.builder.create_tile_copy.assert_not_called()
+
+    @pytest.mark.parametrize("backend,plugin", [
+        ("maca", "metax"),
+        ("musa", "mthreads"),
+        ("corex", "iluvatar"),
+        ("gcu", "enflame"),
+        ("hip", "hcu"),
+        ("hip", "amd"),
+    ])
+    def test_common_ir_copy_preserves_vendor_bindings(self, monkeypatch, backend, plugin):
+        src, dst, semantic = self._common_ir_copy_args(monkeypatch, backend, plugin)
+        with pytest.raises(ValueError, match="GPU CommonIR copy does not support eviction policies"):
+            tle.gpu.copy(src, dst, [16], eviction_policy="evict_last", _semantic=semantic)
+        tle.gpu.copy(src, dst, [16], _semantic=semantic)
+        semantic.builder.create_tile_copy.assert_called_once_with("global", "smem", False, False)
+        if plugin != "amd":
+            mask = tl.tensor("mask", tl.block_type(tl.int1, [16]))
+            other = tl.tensor("fill", tl.block_type(tl.float32, [16]))
+            tle.gpu.copy(src, dst, [16], mask=mask, other=other, _semantic=semantic)
+            semantic.builder.create_masked_tile_copy.assert_called_once_with("global", "smem", "mask", "fill")
+
+    def test_metax_common_ir_async_copy_preserves_mask_keyword(self, monkeypatch):
+        src, dst, semantic = self._common_ir_copy_args(monkeypatch, "maca", "metax")
+        mask = tl.tensor("mask", tl.block_type(tl.int1, [16]))
+        tle.gpu.copy(src, dst, [16], mask=mask, is_async=True, _semantic=semantic)
+        semantic.builder.create_tile_copy.assert_called_once_with("global", "smem", False, True, mask="mask")
+
 
 class TestWarpSpecializeFrontend:
     """Test warp_specialize front-end capture handling."""
