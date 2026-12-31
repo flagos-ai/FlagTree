@@ -69,12 +69,19 @@ SmallVector<unsigned> getWarpsPerCTA(Attribute layout) {
       sliceDims.push_back(curSliceDim);
       parent = innerSliceEnc.getParent();
     }
-    if (!isa<triton::gpu::BlockedEncodingAttr>(parent)) {
+    SmallVector<unsigned> parentWarpsPerCTA;
+    if (auto blockEncParent =
+            dyn_cast<triton::gpu::BlockedEncodingAttr>(parent)) {
+      parentWarpsPerCTA =
+          SmallVector<unsigned>(blockEncParent.getWarpsPerCTA());
+    } else if (auto linearEncParent =
+                   dyn_cast<triton::gpu::LinearEncodingAttr>(parent)) {
+      parentWarpsPerCTA =
+          SmallVector<unsigned>(linearEncParent.getWarpsPerCTA());
+    } else {
       llvm::report_fatal_error("[Error] bad slice layout parent");
       assert(false && "bad slice layout parent");
     }
-    auto blockEncParent = dyn_cast<triton::gpu::BlockedEncodingAttr>(parent);
-    auto parentWarpsPerCTA = blockEncParent.getWarpsPerCTA();
     SmallVector<unsigned> warpsPerCTA;
     for (unsigned i = 0; i < parentWarpsPerCTA.size(); ++i) {
       if (!llvm::is_contained(sliceDims, i)) {
@@ -257,6 +264,47 @@ int getNumWarps(ModuleOp mod) {
     llvm::report_fatal_error(
         "TritonGPU module should contain a ttg.num-warps attribute");
   return cast<IntegerAttr>(mod->getAttr("ttg.num-warps")).getInt();
+}
+
+// Strip expand_dims / broadcast / convert_layout / reshape wrappers
+Value stripLayoutCasts(Value v) {
+  Operation *op = v.getDefiningOp();
+  if (!op || !isa<triton::ExpandDimsOp, triton::BroadcastOp,
+                  triton::gpu::ConvertLayoutOp, triton::ReshapeOp>(op))
+    return v;
+  return stripLayoutCasts(op->getOperand(0));
+}
+
+// stripLayoutCasts, then keep peeling through splat
+Value peelThroughSplat(Value v) {
+  v = stripLayoutCasts(v);
+  auto splat = v.getDefiningOp<triton::SplatOp>();
+  return splat ? peelThroughSplat(splat.getSrc()) : v;
+}
+
+// extract a scalar pointer from a splat/tensor pointer chain.
+Value getScalarPtr(Value v) {
+  v = stripLayoutCasts(v);
+  auto splat = v.getDefiningOp<triton::SplatOp>();
+  if (!splat)
+    return v;
+  Value src = splat.getSrc();
+  return isa<triton::PointerType>(src.getType()) ? src : getScalarPtr(src);
+}
+
+// return the MakeRange value if v after layout casts is a MakeRangeOp.
+Value getMakeRangeOrNull(Value v) {
+  v = stripLayoutCasts(v);
+  return v.getDefiningOp<triton::MakeRangeOp>() ? v : Value{};
+}
+
+IntegerAttr getConstInt(Value v) {
+  auto c = v.getDefiningOp<arith::ConstantOp>();
+  if (!c)
+    return {};
+  if (auto d = dyn_cast<DenseElementsAttr>(c.getValue()))
+    return d.isSplat() ? d.getSplatValue<IntegerAttr>() : IntegerAttr();
+  return dyn_cast<IntegerAttr>(c.getValue());
 }
 
 } // namespace gcu

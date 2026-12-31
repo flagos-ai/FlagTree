@@ -18,6 +18,7 @@
 
 #include "Constants.h"
 #include "Conversion/TritonToGCU/TritonToGCUPass.h"
+#include "Conversion/TritonToGCU/Utility.h"
 #include "Utils/TritonVersionCompat.h"
 
 #include "Dialect/TritonGCU/IR/TritonGCUDialect.h"
@@ -26,6 +27,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
@@ -80,18 +82,121 @@ static int64_t getOrCreateGroup(llvm::DenseMap<Value, int64_t> &memdescToGroup,
   return groupId;
 }
 
-/// Trace through MemDesc view ops (subslice, trans, reshape, index) to
+/// Trace through MemDesc view ops (subslice, trans, reshape, index, alias) to
 /// the root local_alloc, so barrier groups are keyed on the underlying
 /// allocation rather than the view op result.
 static Value traceToRootAlloc(Value memdesc) {
   while (auto *def = memdesc.getDefiningOp()) {
     if (isa<triton::gpu::MemDescSubsliceOp, triton::gpu::MemDescTransOp,
-            triton::gpu::MemDescReshapeOp, triton::gpu::MemDescIndexOp>(def))
+            triton::gpu::MemDescReshapeOp, triton::gpu::MemDescIndexOp>(def) ||
+        def->getName().getStringRef() == "tle.memdesc_alias")
       memdesc = def->getOperand(0);
     else
       break;
   }
   return memdesc;
+}
+
+// ===----------------------------------------------------------------------===//
+// Phase 0: cluster-shared dot operands.
+//
+// When the kernel launches with a CTA cluster (cluster dims x/y > 1), a dot
+// whose two operands are both read from SMEM does not need one copy per CTA:
+// the left operand only needs one copy per cluster-y coordinate and the right
+// operand one per cluster-x coordinate. Mark the owning ttg.local_alloc so the
+// backend can place the buffer through the cluster shared-memory
+// (remote_memref) path. The marker is advisory IR metadata; backends that do
+// not consume it keep the per-CTA allocation.
+// ===----------------------------------------------------------------------===//
+
+/// Follow `v` back through data-movement ops until the ttg.local_alloc that
+/// owns the storage is reached. Returns an empty Value when the chain leaves
+/// the locally analysable region (function argument, opaque user, ...).
+static Value traceToLocalAlloc(Value v, unsigned depth = 0) {
+  if (!v || depth > 32)
+    return Value();
+  Operation *def = v.getDefiningOp();
+  if (!def) {
+    auto arg = dyn_cast<BlockArgument>(v);
+    if (!arg)
+      return Value();
+    Block *block = arg.getOwner();
+    auto forOp = dyn_cast<scf::ForOp>(block->getParentOp());
+    if (!forOp || forOp.getBody() != block)
+      return Value();
+    unsigned idx = arg.getArgNumber();
+    if (idx == 0) // induction variable
+      return Value();
+    if (Value root = traceToLocalAlloc(forOp.getInitArgs()[idx - 1], depth + 1))
+      return root;
+    auto yield = cast<scf::YieldOp>(block->getTerminator());
+    return traceToLocalAlloc(yield.getOperand(idx - 1), depth + 1);
+  }
+
+  if (isa<triton::gpu::LocalAllocOp>(def))
+    return v;
+
+  // if/else results: resolve both branches when present; without an else
+  // there is only one path, so follow the then branch.
+  if (auto ifOp = dyn_cast<scf::IfOp>(def)) {
+    unsigned resIdx = cast<OpResult>(v).getResultNumber();
+    auto thenYield =
+        cast<scf::YieldOp>(ifOp.getThenRegion().front().getTerminator());
+    Value thenRoot = traceToLocalAlloc(thenYield.getOperand(resIdx), depth + 1);
+    if (ifOp.getElseRegion().empty())
+      return thenRoot;
+    auto elseYield =
+        cast<scf::YieldOp>(ifOp.getElseRegion().front().getTerminator());
+    Value elseRoot = traceToLocalAlloc(elseYield.getOperand(resIdx), depth + 1);
+    return (thenRoot && thenRoot == elseRoot) ? thenRoot : Value();
+  }
+
+  if (def->getNumResults() != 1 || def->getNumOperands() < 1)
+    return Value();
+
+  // Ops that only forward the underlying storage.
+  if (isa<triton::LoadOp, triton::gpu::ConvertLayoutOp,
+          triton::gpu::LocalLoadOp, triton::gpu::MemDescIndexOp,
+          triton::gpu::MemDescSubsliceOp, triton::gpu::MemDescTransOp,
+          triton::gpu::MemDescReshapeOp, triton::gcu::MemDescToPtrOp>(def))
+    return traceToLocalAlloc(def->getOperand(0), depth + 1);
+
+  // TLE ops that source a shared-memory buffer (pointer views, pipe slots).
+  StringRef name = def->getName().getStringRef();
+  if (name == "tle.local_pointers" || name == "tle.remote_pointers" ||
+      name == "tle.pipe.reader_wait" || name == "tle.pipe.writer_acquire")
+    return traceToLocalAlloc(def->getOperand(0), depth + 1);
+
+  return Value();
+}
+
+/// Mark the SMEM allocations feeding a dot as cluster-shared: left operand on
+/// the cluster y axis, right operand on the cluster x axis.
+static void markClusterSharedDotOperands(gpu::GPUModuleOp module,
+                                         unsigned clusterDimX,
+                                         unsigned clusterDimY) {
+  if (clusterDimX <= 1 && clusterDimY <= 1)
+    return;
+  MLIRContext *ctx = module.getContext();
+  module.walk([&](triton::DotOp dot) {
+    Value lhsRoot = traceToLocalAlloc(dot.getA());
+    Value rhsRoot = traceToLocalAlloc(dot.getB());
+    // Both operands must be SMEM-backed, and must not share one allocation.
+    if (!lhsRoot || !rhsRoot || lhsRoot == rhsRoot)
+      return;
+    auto mark = [&](Value root, StringRef axis) {
+      Operation *alloc = root.getDefiningOp();
+      if (!alloc || alloc->hasAttr("ttg.local_alloc.mesh_share"))
+        return;
+      LLVM_DEBUG(llvm::dbgs()
+                 << "[tle-to-triton-gcu] cluster-shared dot operand " << axis
+                 << " on " << *alloc << "\n");
+      alloc->setAttr("ttg.local_alloc.mesh_share", BoolAttr::get(ctx, true));
+      alloc->setAttr("ttg.local_alloc.mesh_axis", StringAttr::get(ctx, axis));
+    };
+    mark(lhsRoot, "cluster_y");
+    mark(rhsRoot, "cluster_x");
+  });
 }
 
 /// Collect all tle.local_pointers result values and their derived values
@@ -130,6 +235,7 @@ static BarrierGroupMaps collectLocalPointerGroups(gpu::GPUModuleOp module) {
       memdesc = src;
     else
       return;
+    memdesc = traceToRootAlloc(memdesc);
     getOrCreateGroup(maps.memdescToGroup, memdesc, nextGroupId);
   });
 
@@ -158,17 +264,27 @@ static BarrierGroupMaps collectLocalPointerGroups(gpu::GPUModuleOp module) {
 }
 
 static void processBlockForBarriers(Block &block, const BarrierGroupMaps &maps,
-                                    llvm::DenseMap<int64_t, bool> &dirty);
+                                    llvm::DenseMap<int64_t, bool> &dirty,
+                                    int kernelNumWarps);
 
 static void processRegionForBarriers(Region &region,
                                      const BarrierGroupMaps &maps,
-                                     llvm::DenseMap<int64_t, bool> &dirty) {
+                                     llvm::DenseMap<int64_t, bool> &dirty,
+                                     int kernelNumWarps) {
+  // A barrier in a single-warp region synchronizes one sub-thread with itself;
+  // it can neither order anything nor be observed. The region walk itself
+  // (ttg.warp_specialize vs gcu.warp_specialize partitions, WS default region,
+  // kernel default) lives in getNumWarpsForRegion, shared with the lowerings
+  // that synthesize a barrier after this pass.
+  if (getNumWarpsForRegion(&region, kernelNumWarps) <= 1)
+    return;
   for (Block &block : region)
-    processBlockForBarriers(block, maps, dirty);
+    processBlockForBarriers(block, maps, dirty, kernelNumWarps);
 }
 
 static void processBlockForBarriers(Block &block, const BarrierGroupMaps &maps,
-                                    llvm::DenseMap<int64_t, bool> &dirty) {
+                                    llvm::DenseMap<int64_t, bool> &dirty,
+                                    int kernelNumWarps) {
   for (Operation &op : block) {
     if (auto store = dyn_cast<triton::StoreOp>(&op)) {
       auto it = maps.ptrToGroup.find(store.getPtr());
@@ -205,7 +321,7 @@ static void processBlockForBarriers(Block &block, const BarrierGroupMaps &maps,
     }
 
     for (Region &nested : op.getRegions())
-      processRegionForBarriers(nested, maps, dirty);
+      processRegionForBarriers(nested, maps, dirty, kernelNumWarps);
   }
 }
 
@@ -217,10 +333,31 @@ static void insertLocalPointerBarriers(gpu::GPUModuleOp module) {
   if (maps.ptrToGroup.empty() && maps.memdescToGroup.empty())
     return;
 
+  int kernelNumWarps = mlir::triton::gcu::getTotalNumWarps(module);
   llvm::DenseMap<int64_t, bool> dirty;
   for (Operation &op : module.getBody()->getOperations())
     for (Region &region : op.getRegions())
-      processRegionForBarriers(region, maps, dirty);
+      processRegionForBarriers(region, maps, dirty, kernelNumWarps);
+}
+
+static void elideSingleWarpBarriers(Region &region, int kernelNumWarps) {
+  int numWarps = getNumWarpsForRegion(&region, kernelNumWarps);
+  for (Block &block : region)
+    for (Operation &op : llvm::make_early_inc_range(block)) {
+      if (isa<gpu::BarrierOp>(&op) && numWarps <= 1) {
+        op.erase();
+        continue;
+      }
+      for (Region &nested : op.getRegions())
+        elideSingleWarpBarriers(nested, kernelNumWarps);
+    }
+}
+
+static void elideSingleWarpBarriers(gpu::GPUModuleOp module) {
+  int kernelNumWarps = mlir::triton::gcu::getTotalNumWarps(module);
+  for (Operation &op : module.getBody()->getOperations())
+    for (Region &region : op.getRegions())
+      elideSingleWarpBarriers(region, kernelNumWarps);
 }
 
 /// Trace a value back to the `tle.local_pointers` op that produced it, looking
@@ -553,6 +690,23 @@ static bool hasNonTriviallyMaskedLoadUser(Operation *op) {
     }
   }
   return false;
+}
+
+/// Whether the memdesc has a non-power-of-two shape dimension. The
+/// ttg.memdesc_subslice / memdesc_trans / memdesc_reshape verifiers call
+/// TritonGPU::toLinearLayout, which asserts that every shape dimension is a
+/// power of two. Physical TLE buffers keep their exact (possibly
+/// non-power-of-two) leading extent, so Cases B/C/D must not materialize view
+/// ops on them; leave the offset-carrying indices for Path B, which computes
+/// pointer arithmetic from the root base and row-major strides.
+static bool hasNonPowerOfTwoMemDescDim(Operation *op) {
+  auto memDescTy =
+      dyn_cast<triton::gpu::MemDescType>(op->getOperand(0).getType());
+  if (!memDescTy)
+    return false;
+  return llvm::any_of(memDescTy.getShape(), [](int64_t dim) {
+    return dim > 0 && (dim & (dim - 1)) != 0;
+  });
 }
 
 // ===----------------------------------------------------------------------===
@@ -1159,8 +1313,12 @@ static void canonicalizeLocalPointers(gpu::GPUModuleOp module) {
     // would read out of bounds from a mid-buffer view base (see
     // hasNonTriviallyMaskedLoadUser). The original offset-carrying
     // indices keep Path B on the root base, which is safe.
+    // They are also skipped for non-power-of-two physical buffers: the
+    // memdesc view verifiers call toLinearLayout, which requires power-of-two
+    // shapes, so keep Path B on the root base instead.
     Operation *next = nullptr;
-    bool viewCasesAllowed = !hasNonTriviallyMaskedLoadUser(op);
+    bool viewCasesAllowed =
+        !hasNonTriviallyMaskedLoadUser(op) && !hasNonPowerOfTwoMemDescDim(op);
     if ((next = canonicalizeDim0Index(op, builder)) ||
         (viewCasesAllowed && (next = canonicalizeSubslice(op, builder))) ||
         (viewCasesAllowed && (next = canonicalizeTranspose(op, builder))) ||
@@ -1563,6 +1721,75 @@ static LogicalResult lowerViaMemDescToPtr(Operation *op, Value memDescVal,
         rewriter.create<triton::AddPtrOp>(loc, splatPtrTy, splatBase, idx);
     rewriter.replaceOp(op, result);
     return success();
+  }
+
+  // Element-wise gather: every index operand is a tensor with the result
+  // shape, but the result rank differs from the buffer rank. e.g.
+  //   %p = tle.local_pointers %md[%i0, %i1]
+  //       : (!ttg.memdesc<32x32xf32>, tensor<32xi32>, tensor<32xi32>)
+  //       -> tensor<32x!tt.ptr<f32, 3>>
+  // (tle.gpu.local_ptr(smem, (row, col)) with 1D row/col gather indices.)
+  //   addr[i] = base + i0[i]*stride0 + i1[i]*stride1
+  // Lowering: memdesc_to_ptr + per-dim mul/add + splat + addptr.
+  if (numIndices == bufferRank && resultRank != bufferRank) {
+    bool isElementwiseGather = true;
+    for (unsigned i = 0; i < numIndices; ++i) {
+      auto idxTy = dyn_cast<RankedTensorType>(op->getOperand(i + 1).getType());
+      if (!idxTy || idxTy.getShape() != resultShape) {
+        isElementwiseGather = false;
+        break;
+      }
+    }
+
+    if (isElementwiseGather) {
+      auto ptrElemTy = dyn_cast<triton::PointerType>(resultTy.getElementType());
+      if (!ptrElemTy)
+        return rewriter.notifyMatchFailure(op,
+                                           "result element type is not tt.ptr");
+      auto basePtr = createMemDescToPtr(rewriter, loc, memDescVal, elemTy);
+      auto strides = getPointerArithStrides(memDescVal, bufferShape);
+      auto i32Ty = rewriter.getI32Type();
+
+      Value linearOffset;
+      for (unsigned dim = 0; dim < bufferRank; ++dim) {
+        Value idx = op->getOperand(dim + 1);
+        auto idxTy = cast<RankedTensorType>(idx.getType());
+        // Normalize to <resultShape x i32, resultEncoding> so all the index
+        // arithmetic stays in the result layout.
+        if (idxTy.getEncoding() != encoding) {
+          auto cvtTy = RankedTensorType::get(resultShape,
+                                             idxTy.getElementType(), encoding);
+          idx = rewriter.create<triton::gpu::ConvertLayoutOp>(loc, cvtTy, idx);
+        }
+        if (idxTy.getElementType() != i32Ty) {
+          auto i32IdxTy = RankedTensorType::get(resultShape, i32Ty, encoding);
+          idx = rewriter.create<arith::TruncIOp>(loc, i32IdxTy, idx);
+        }
+
+        int64_t strideVal = strides[dim];
+        if (strideVal != 1) {
+          auto idxTy32 = RankedTensorType::get(resultShape, i32Ty, encoding);
+          auto strideCst = rewriter.create<arith::ConstantOp>(
+              loc, i32Ty,
+              rewriter.getI32IntegerAttr(static_cast<int32_t>(strideVal)));
+          auto strideSplat =
+              rewriter.create<triton::SplatOp>(loc, idxTy32, strideCst);
+          idx = rewriter.create<arith::MulIOp>(loc, idx, strideSplat);
+        }
+        linearOffset =
+            linearOffset
+                ? rewriter.create<arith::AddIOp>(loc, linearOffset, idx)
+                      .getResult()
+                : idx;
+      }
+
+      auto ptrTy = RankedTensorType::get(resultShape, ptrElemTy, encoding);
+      Value splatBase = rewriter.create<triton::SplatOp>(loc, ptrTy, basePtr);
+      Value result = rewriter.create<triton::AddPtrOp>(loc, ptrTy, splatBase,
+                                                       linearOffset);
+      rewriter.replaceOp(op, result);
+      return success();
+    }
   }
 
   if (numIndices != 0 && resultRank != bufferRank)
@@ -2458,6 +2685,11 @@ struct TleToTritonGCUPass
     auto module = getOperation();
     MLIRContext *ctx = &getContext();
 
+    // Step 0: Mark the SMEM buffers feeding a dot as cluster-shared. Runs on
+    // the original IR so the operand chain (local_pointers / pipe slots) is
+    // still traceable back to ttg.local_alloc.
+    markClusterSharedDotOperands(module, clusterDimX, clusterDimY);
+
     // Step 1: Canonicalize tle.local_pointers - extract memdesc view ops
     // (memdesc_index, memdesc_subslice, memdesc_trans, memdesc_reshape).
     // Runs before barrier insertion so barrier groups track simplified ops.
@@ -2471,6 +2703,9 @@ struct TleToTritonGCUPass
     // so the DTE lowering gives the producer its own async tags instead of
     // serializing every copy on the shared sync tag.
     markPipeFillLoadsAsync(module);
+
+    // Step 2c: Erase barriers that executed by a single sub-thread.
+    elideSingleWarpBarriers(module);
 
     // Step 3: Lower tle.local_pointers via patterns.
     // Path A: structured -> ttg.local_load / ttg.local_store

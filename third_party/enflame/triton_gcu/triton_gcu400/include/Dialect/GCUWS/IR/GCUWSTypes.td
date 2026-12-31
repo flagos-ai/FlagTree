@@ -32,20 +32,22 @@ def GCUWS_PipelineType : GCUWS_TypeDef<"Pipeline", "pipeline", []> {
     "unsigned":$stage_count,
     "unsigned":$producer_count,
     "unsigned":$consumer_count,
+    "AddressSpaceAttr":$address_space,
     "bool":$inner_barrier
   );
   let builders = [
     TypeBuilder<(ins
       "unsigned":$stage_count,
       "unsigned":$producer_count,
-      "unsigned":$consumer_count
+      "unsigned":$consumer_count,
+      "AddressSpaceAttr":$address_space
     ), [{
       return $_get($_ctxt, stage_count, producer_count, consumer_count,
-                   /*inner_barrier=*/true);
+                   address_space, /*inner_barrier=*/true);
     }]>
   ];
   let assemblyFormat = [{
-    `<` $stage_count `,` $producer_count `,` $consumer_count `,` $inner_barrier `>`
+    `<` $stage_count `,` $producer_count `,` $consumer_count  `,` $address_space `,` $inner_barrier `>`
   }];
 }
 

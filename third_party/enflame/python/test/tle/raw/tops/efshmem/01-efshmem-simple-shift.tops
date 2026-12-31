@@ -1,0 +1,21 @@
+// Copyright 2026 Enflame. All Rights Reserved.
+// TLE-Raw TOPS Backend: efshmem simple shift -- device side.
+//
+// Device code for 04-efshmem-simple-shift.py. `topscc --device-only -emit-llvm`
+// turns this into a region of LLVM IR; the `efshmem_*` device functions are
+// declared here and resolved by `libefshmem_device.bc`, which the backend
+// attaches because the EDSL is declared with `library="efshmem"`.
+//
+// Mirrors tutorials/tle/raw/nvshmem/01-simple-shift/simple-shift-device.cu.
+
+extern "C" __device__ int efshmem_my_pe();
+extern "C" __device__ int efshmem_n_pes();
+extern "C" __device__ void efshmem_int_p(int *dest, int value, int pe);
+
+extern "C" __device__ __attribute__((always_inline)) void
+simple_shift(__attribute__((address_space(1))) int *destination) {
+  int mype = efshmem_my_pe();
+  int npes = efshmem_n_pes();
+  int peer = (mype + 1) % npes;
+  efshmem_int_p(destination, mype, peer);
+}

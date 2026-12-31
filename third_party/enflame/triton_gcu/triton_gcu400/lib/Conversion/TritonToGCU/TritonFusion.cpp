@@ -18,6 +18,7 @@
 #include <optional>
 #include <utility>
 
+#include "Conversion/TritonToGCU/ReduceScanCommon.h"
 #include "Conversion/TritonToGCU/TritonToGCUPass.h"
 #include "Dialect/TritonGCU/IR/TritonGCUDialect.h"
 #include "Utility.h"
@@ -52,7 +53,7 @@ using namespace mlir::triton::gcu;
 
 namespace {
 
-static bool hasSideEffectBetween(Operation *from, Operation *to) {
+bool hasSideEffectBetween(Operation *from, Operation *to) {
   assert(from && to && from->getBlock() == to->getBlock() &&
          "from and to must be in the same block");
   return llvm::any_of(
@@ -60,7 +61,7 @@ static bool hasSideEffectBetween(Operation *from, Operation *to) {
       [](auto &op) { return !isMemoryEffectFree(&op); });
 }
 
-static bool mightHaveWriteEffectBetween(Operation *from, Operation *to) {
+bool mightHaveWriteEffectBetween(Operation *from, Operation *to) {
   assert(from && to && from->getBlock() == to->getBlock() &&
          "from and to must be in the same block");
   return llvm::any_of(
@@ -317,8 +318,8 @@ struct PtrDecomposeResult {
   Value offset;
 };
 
-static Value accumulateOffset(OpBuilder &builder, Location loc,
-                              Value baseOffset, Value offsetToAdd) {
+Value accumulateOffset(OpBuilder &builder, Location loc, Value baseOffset,
+                       Value offsetToAdd) {
   auto rankedTensorType = cast<RankedTensorType>(baseOffset.getType());
   auto elementType = getElementTypeOrSelf(offsetToAdd.getType());
   if (!isa<RankedTensorType>(offsetToAdd.getType())) {
@@ -344,8 +345,31 @@ static Value accumulateOffset(OpBuilder &builder, Location loc,
   return builder.create<arith::AddIOp>(loc, baseOffset, offsetToAdd);
 }
 
-static FailureOr<PtrDecomposeResult>
+FailureOr<PtrDecomposeResult>
 tryDecomposeLoadStorePtr(OpBuilder &builder, Location loc, Value ptr) {
+#if TRITON_VERSION >= 38
+  // A distribution change on an address tensor is layout-invariant: at every
+  // logical position the base address is the same scalar, so we can look
+  // through a ttg.convert_layout and instead convert the *integer* offset to
+  // the new distribution. Without this, a load whose address base comes from a
+  // per-row computation that changes layout (e.g. the row id produced by a
+  // cu_seqlens binary search) fails to decompose, so the load keeps a full
+  // 2-D address tensor and is lowered to gcu.tar_gather with materialised
+  // per-element i64 addresses — which can blow the DSM (shared-memory) budget.
+  // Looking through the convert lets it fuse into maskedload(base, i32_offset).
+  if (auto convertOp = ptr.getDefiningOp<triton::gpu::ConvertLayoutOp>()) {
+    auto inner = tryDecomposeLoadStorePtr(builder, loc, convertOp.getSrc());
+    if (failed(inner))
+      return failure();
+    Value offset = inner->offset;
+    auto dstPtrTy = cast<RankedTensorType>(convertOp.getType());
+    auto dstOffsetTy = dstPtrTy.clone(getElementTypeOrSelf(offset.getType()));
+    if (offset.getType() != dstOffsetTy)
+      offset = builder.create<triton::gpu::ConvertLayoutOp>(loc, dstOffsetTy,
+                                                            offset);
+    return PtrDecomposeResult{inner->basePtr, offset};
+  }
+#endif
   auto bitcastOp = ptr.getDefiningOp<triton::BitcastOp>();
   if (bitcastOp)
     ptr = bitcastOp.getSrc();
@@ -545,25 +569,63 @@ struct ConvertClampFOp : public OpRewritePattern<triton::ClampFOp> {
   }
 };
 
+// Map the Triton rounding mode onto arith's floating-point rounding mode.
+// Triton defines RTNE and RTZ only; RTNE is arith's default for truncf, so it
+// needs no attribute.  Any mode triton gains later needs an entry here.
+std::optional<arith::RoundingMode>
+mapRoundingMode(std::optional<RoundingMode> mode) {
+  if (!mode)
+    return std::nullopt;
+  switch (*mode) {
+  case RoundingMode::RTZ:
+    return arith::RoundingMode::toward_zero;
+  case RoundingMode::RTNE:
+    return arith::RoundingMode::to_nearest_even;
+  }
+  llvm_unreachable("unhandled triton rounding mode");
+}
+
 struct ConvertFpToFpOp : public OpRewritePattern<triton::FpToFpOp> {
   using OpRewritePattern::OpRewritePattern;
 
   LogicalResult matchAndRewrite(triton::FpToFpOp op,
                                 PatternRewriter &rewriter) const override {
     auto loc = op.getLoc();
-    Operation *newOp = nullptr;
     auto srcType = getElementTypeOrSelf(op.getSrc().getType());
     auto resType = getElementTypeOrSelf(op.getResult().getType());
+    unsigned srcBits = srcType.getIntOrFloatBitWidth();
+    unsigned resBits = resType.getIntOrFloatBitWidth();
 
-    if (resType.getIntOrFloatBitWidth() > srcType.getIntOrFloatBitWidth()) {
-      // Cast from floating-point to wider floating-point, fp8->fp32
-      newOp = rewriter.create<arith::ExtFOp>(loc, op.getType(), op.getSrc());
-    } else {
-      // Cast from floating-point to narrower floating-point, fp32->fp8
-      newOp = rewriter.create<arith::TruncFOp>(loc, op.getType(), op.getSrc());
+    if (resBits > srcBits) {
+      // Widening is exact, so a (meaningless) rounding mode is dropped.
+      auto extOp =
+          rewriter.create<arith::ExtFOp>(loc, op.getType(), op.getSrc());
+      rewriter.replaceOp(op, extOp.getResult());
+      return success();
     }
-    rewriter.replaceOp(op, newOp);
-    return success();
+
+    if (resBits < srcBits) {
+      // Narrowing: arith.truncf carries the optional roundingmode attribute;
+      // the GCU lowering maps toward_zero onto the truncating builtin
+      // (tops_truncf_*_rz).  RTNE is arith's default and needs no attribute.
+      auto truncOp =
+          rewriter.create<arith::TruncFOp>(loc, op.getType(), op.getSrc());
+      if (auto arithRounding = mapRoundingMode(op.getRounding());
+          arithRounding &&
+          *arithRounding != arith::RoundingMode::to_nearest_even) {
+        truncOp.setRoundingmode(*arithRounding);
+      }
+      rewriter.replaceOp(op, truncOp.getResult());
+      return success();
+    }
+
+    // Equal width (e.g. fp8e4nv <-> fp8e5m2): arith.truncf requires a strictly
+    // narrower destination, and there is no arith op for a same-width format
+    // change.  Leave the op for a dedicated lowering instead of emitting an
+    // invalid truncf that will be support in feature if needed.
+    op.emitWarning("equal-width floating-point conversion has no arith "
+                   "lowering; leaving tt.fp_to_fp in place");
+    return failure();
   }
 };
 
@@ -615,7 +677,7 @@ struct RestoreDotOperandSplatConstantPattern
   }
 };
 
-static bool isSupportedElementType(Type elementType) {
+bool isSupportedElementType(Type elementType) {
   return isa<Float8E5M2Type>(elementType) ||
          isa<Float8E4M3FNType>(elementType) || elementType.isBF16() ||
          elementType.isF16() || elementType.isF32() ||
@@ -624,7 +686,7 @@ static bool isSupportedElementType(Type elementType) {
          elementType.isInteger(64);
 }
 
-static std::optional<unsigned> getUniqueBroadcastAxis(triton::BroadcastOp op) {
+std::optional<unsigned> getUniqueBroadcastAxis(triton::BroadcastOp op) {
   auto srcType = op.getSrc().getType();
   auto resultType = op.getType();
   auto rank = srcType.getRank();
@@ -640,19 +702,19 @@ static std::optional<unsigned> getUniqueBroadcastAxis(triton::BroadcastOp op) {
   return broadcastAxis;
 }
 
-static inline bool isValidOaccCount(unsigned numOacc) {
+inline bool isValidOaccCount(unsigned numOacc) {
   return numOacc >= 1 && numOacc <= 4 * kLoopUnrollTimes;
 }
 
-static bool canFuseReshapeOp(triton::ReshapeOp op) {
+bool canFuseReshapeOp(triton::ReshapeOp op) {
   return !triton::gcu::isExpensiveView(op);
 }
 
-static bool canFuseConvertLayout(triton::gpu::ConvertLayoutOp op) {
+bool canFuseConvertLayout(triton::gpu::ConvertLayoutOp op) {
   return triton::gcu::isZeroCopy(op);
 }
 
-static bool canFuseBroadcast(triton::BroadcastOp op) {
+bool canFuseBroadcast(triton::BroadcastOp op) {
   auto srcType = op.getSrc().getType();
   auto resultType = op.getType();
   auto rank = srcType.getRank();
@@ -678,7 +740,7 @@ static bool canFuseBroadcast(triton::BroadcastOp op) {
   return isValidOaccCount(numOacc);
 }
 
-static bool canFuse(Operation *op) {
+bool canFuse(Operation *op) {
   if (!op || !llvm::all_of(op->getResultTypes(), [](auto type) {
         auto tensorType = dyn_cast<RankedTensorType>(type);
         return tensorType &&
@@ -771,8 +833,8 @@ struct MaskedLoadStoreFusionContext {
   IRMapping mapping;
 };
 
-static Operation *findEarliestSafeMovePoint(Value value,
-                                            DominanceInfo &dominanceInfo) {
+Operation *findEarliestSafeMovePoint(Value value,
+                                     DominanceInfo &dominanceInfo) {
   auto *defOp = value.getDefiningOp();
   Operation *movePoint = nullptr;
   for (auto user : value.getUsers()) {
@@ -798,8 +860,8 @@ static Operation *findEarliestSafeMovePoint(Value value,
   return movePoint;
 }
 
-static void gatherOpDepsForFusion(Operation *op, ArrayRef<Value> depsToCollect,
-                                  DominanceInfo &dominanceInfo) {
+void gatherOpDepsForFusion(Operation *op, ArrayRef<Value> depsToCollect,
+                           DominanceInfo &dominanceInfo) {
   MaskedLoadStoreFusionContext ctx(op, dominanceInfo);
   ctx.collectDepsFromOperands(depsToCollect);
   ctx.sinkDepsToUserOp();
@@ -814,8 +876,8 @@ static void gatherOpDepsForFusion(Operation *op, ArrayRef<Value> depsToCollect,
 // This increases the chance that masked memory ops and their elementwise
 // dependencies are fused together later. Any temporary redundancy is left to
 // standard cleanup passes (e.g. CSE/DCE/canonicalization).
-static void preProcessMaskedLoadStore(triton::FuncOp func,
-                                      DominanceInfo &dominanceInfo) {
+void preProcessMaskedLoadStore(triton::FuncOp func,
+                               DominanceInfo &dominanceInfo) {
   SmallVector<Operation *> worklist;
   func.walk([&](Operation *op) {
     if (isa<triton::gcu::MaskedLoadOp, triton::gcu::MaskedStoreOp>(op)) {
@@ -842,8 +904,8 @@ static void preProcessMaskedLoadStore(triton::FuncOp func,
   }
 }
 
-static void sinkFusibleProducersToUses(triton::FuncOp func,
-                                       DominanceInfo &dominanceInfo) {
+void sinkFusibleProducersToUses(triton::FuncOp func,
+                                DominanceInfo &dominanceInfo) {
   func.walk([&](Block *block) {
     for (auto &op : llvm::make_early_inc_range(block->getOperations())) {
       if (!canFuse(&op)) {
@@ -889,7 +951,7 @@ struct FusionTensorDesc {
   }
 };
 
-static FusionTensorDesc getFusionTensorDesc(RankedTensorType type) {
+FusionTensorDesc getFusionTensorDesc(RankedTensorType type) {
   FusionTensorDesc desc;
   desc.shape = llvm::to_vector(type.getShape());
   desc.elemsPerThread = getElemsPerThread(type);
@@ -1138,7 +1200,7 @@ SmallVector<Operation *> FusionGroup::scheduleFusionRegion() {
   return ordered;
 }
 
-static bool isConstantFusion(Operation *op) {
+bool isConstantFusion(Operation *op) {
   auto fusion = dyn_cast<triton::gcu::ElementwiseFusionRegionOp>(op);
   if (!fusion)
     return false;
@@ -1191,7 +1253,7 @@ bool canUseAllocaForValue(Value val) {
 }
 
 // Match a splat i32 constant and return its value.
-static bool matchSplatConstantI32(Value value, int64_t &out) {
+bool matchSplatConstantI32(Value value, int64_t &out) {
   auto cst = value.getDefiningOp<arith::ConstantOp>();
   if (!cst)
     return false;
@@ -1218,11 +1280,11 @@ struct PrefixMaskMatch {
   ScalarI32 offset;
   bool unsignedPredicate = false;
 };
-static std::optional<PrefixMaskMatch> matchPrefixMask(Value mask);
+std::optional<PrefixMaskMatch> matchPrefixMask(Value mask);
 
 // Extract the scalar shift from the `tt.splat` (or splat constant) that feeds
 // the digit `shrui`.
-static Value matchShiftScalar(Value value, IRRewriter &rewriter) {
+Value matchShiftScalar(Value value, IRRewriter &rewriter) {
   if (auto splat = value.getDefiningOp<triton::SplatOp>()) {
     if (splat.getSrc().getType().isInteger(32))
       return splat.getSrc();
@@ -1242,7 +1304,7 @@ static Value matchShiftScalar(Value value, IRRewriter &rewriter) {
 // The histogram count loop reads one 32-bit key per lane.  Reject any other
 // buffer element type here so an unsupported memdesc never reaches the
 // lowering (an f32 buffer is fine: the region bitcasts it to i32 first).
-static bool isHistogramKeyElement(Type type) {
+bool isHistogramKeyElement(Type type) {
   return type.isIntOrFloat() && type.getIntOrFloatBitWidth() == 32;
 }
 
@@ -1252,8 +1314,8 @@ static bool isHistogramKeyElement(Type type) {
 // is a prefix range, so the backend can count directly from `%memdesc` and
 // skip both the load and the digit tile.  Look through a bitcast between the
 // load and the shift.
-static Value traceHistogramKeyBuffer(Value keyValue, RankedTensorType srcType,
-                                     Value *loadMask = nullptr) {
+Value traceHistogramKeyBuffer(Value keyValue, RankedTensorType srcType,
+                              Value *loadMask = nullptr) {
   if (!srcType || !isHistogramKeyElement(srcType.getElementType()))
     return Value();
   // Peel bitcasts and layout-only ops inserted by earlier passes.
@@ -1330,7 +1392,7 @@ static Value traceHistogramKeyBuffer(Value keyValue, RankedTensorType srcType,
 // Match an i32 scalar, a splat of it, or a splat constant.  The constant form
 // is common for compile-time tile bounds (`dense<127> : tensor<128xi32>`) and
 // folding it is what keeps those masks on the `size_in` path.
-static ScalarI32 matchScalarI32(Value value) {
+ScalarI32 matchScalarI32(Value value) {
   if (!value)
     return {};
   if (value.getType().isInteger(32))
@@ -1346,16 +1408,18 @@ static ScalarI32 matchScalarI32(Value value) {
 }
 
 // The compile-time value of a matched scalar, when it is one.
-static std::optional<int64_t> constantScalarI32(const ScalarI32 &scalar) {
+std::optional<int64_t> constantScalarI32(const ScalarI32 &scalar) {
   if (scalar.constant)
     return scalar.constant;
+  if (!scalar.value)
+    return std::nullopt;
   if (auto cst = scalar.value.getDefiningOp<arith::ConstantOp>())
     if (auto intAttr = dyn_cast<IntegerAttr>(cst.getValue()))
       return intAttr.getInt();
   return std::nullopt;
 }
 
-static bool sameScalarI32(const ScalarI32 &lhs, const ScalarI32 &rhs) {
+bool sameScalarI32(const ScalarI32 &lhs, const ScalarI32 &rhs) {
   if (lhs.value && lhs.value == rhs.value)
     return true;
   std::optional<int64_t> lhsConstant = constantScalarI32(lhs);
@@ -1373,7 +1437,7 @@ static bool sameScalarI32(const ScalarI32 &lhs, const ScalarI32 &rhs) {
 // `ult` is only folded without an offset.  `lane <u n` is still a prefix, but
 // `(lane + offset) <u n` stops being one as soon as the add wraps (the true
 // lanes are no longer a prefix of [0, BLOCK)); such masks keep the i8 buffer.
-static std::optional<PrefixMaskMatch> matchPrefixMask(Value mask) {
+std::optional<PrefixMaskMatch> matchPrefixMask(Value mask) {
   auto cmp = mask.getDefiningOp<arith::CmpIOp>();
   if (!cmp)
     return std::nullopt;
@@ -1423,9 +1487,8 @@ static std::optional<PrefixMaskMatch> matchPrefixMask(Value mask) {
 // `bufferLen` elements, i.e. `|{i in [0, bufferLen) : i + offset < n}|`.
 // `n` is a tile-relative length and `offset` a tile base, so both are assumed
 // not to wrap the add.
-static Value materializePrefixSize(IRRewriter &rewriter, Location loc,
-                                   const PrefixMaskMatch &match,
-                                   int64_t bufferLen) {
+Value materializePrefixSize(IRRewriter &rewriter, Location loc,
+                            const PrefixMaskMatch &match, int64_t bufferLen) {
   auto materialize = [&](const ScalarI32 &scalar) -> Value {
     if (scalar.value)
       return scalar.value;
@@ -1471,8 +1534,7 @@ static Value materializePrefixSize(IRRewriter &rewriter, Location loc,
 // so no digit tile is materialised either.  That is what keeps the fusion
 // general instead of a fixed list of digit shapes.
 
-static void eraseDeadChain(IRRewriter &rewriter, Value value,
-                           bool allowLoads = false);
+void eraseDeadChain(IRRewriter &rewriter, Value value, bool allowLoads = false);
 
 // Ops the scalar digit region can absorb.  `tt.splat` / `tt.broadcast` /
 // `tt.expand_dims` are pure shape plumbing and are dropped, so only real
@@ -1483,7 +1545,7 @@ static void eraseDeadChain(IRRewriter &rewriter, Value value,
 // `trunci` / `extui` / `extsi` are deliberately absent, so a chain that first
 // narrows the key (top-k's `.to(uint16)`) is rejected as a whole instead of
 // reaching the vectoriser half-supported.
-static bool isScalarizableDigitOp(Operation *op) {
+bool isScalarizableDigitOp(Operation *op) {
   return isa<arith::AndIOp, arith::OrIOp, arith::XOrIOp, arith::AddIOp,
              arith::SubIOp, arith::MulIOp, arith::ShRUIOp, arith::ShRSIOp,
              arith::ShLIOp, arith::CmpIOp, arith::SelectOp, arith::BitcastOp,
@@ -1493,8 +1555,8 @@ static bool isScalarizableDigitOp(Operation *op) {
 }
 
 // Emit one tensor-level digit op as its scalar counterpart in the region.
-static void scalarizeDigitOp(OpBuilder &builder, Location loc, Operation *op,
-                             IRMapping &mapping) {
+void scalarizeDigitOp(OpBuilder &builder, Location loc, Operation *op,
+                      IRMapping &mapping) {
   if (isa<triton::SplatOp, triton::BroadcastOp, triton::ExpandDimsOp>(op)) {
     mapping.map(op->getResult(0), mapping.lookupOrDefault(op->getOperand(0)));
     return;
@@ -1526,8 +1588,8 @@ static void scalarizeDigitOp(OpBuilder &builder, Location loc, Operation *op,
 // load it is rooted at.  Only chains that read one key buffer are accepted: a
 // second root, a block argument or an unsupported op rejects the chain so the
 // generic histogram lowering still handles it.
-static bool collectDigitChain(Value value, SmallVectorImpl<Operation *> &chain,
-                              Value &root, llvm::DenseSet<Operation *> &seen) {
+bool collectDigitChain(Value value, SmallVectorImpl<Operation *> &chain,
+                       Value &root, llvm::DenseSet<Operation *> &seen) {
   auto tensorType = dyn_cast<RankedTensorType>(value.getType());
   if (!tensorType)
     return false;
@@ -1570,9 +1632,8 @@ static bool collectDigitChain(Value value, SmallVectorImpl<Operation *> &chain,
 // and the remaining per-lane predicate (which becomes the mask buffer).  This
 // is what turns top-k's `mask_n & matches` into `size_in = n_cols` plus a
 // `matches` byte mask, instead of counting the whole tile.
-static void collectMaskLeaves(Value mask,
-                              SmallVectorImpl<PrefixMaskMatch> &prefixes,
-                              SmallVectorImpl<Value> &residual) {
+void collectMaskLeaves(Value mask, SmallVectorImpl<PrefixMaskMatch> &prefixes,
+                       SmallVectorImpl<Value> &residual) {
   if (auto andOp = mask.getDefiningOp<arith::AndIOp>()) {
     collectMaskLeaves(andOp.getLhs(), prefixes, residual);
     collectMaskLeaves(andOp.getRhs(), prefixes, residual);
@@ -1587,10 +1648,9 @@ static void collectMaskLeaves(Value mask,
 
 // Native `tl.histogram` mask semantics: prefix ranges (`lane < N`) collapse
 // into `size_in`; any other mask is widened to i8 and forwarded as a buffer.
-static bool buildHistogramCountOperands(triton::HistogramOp hist,
-                                        IRRewriter &rewriter,
-                                        RankedTensorType srcType, Value &sizeIn,
-                                        Value &mask) {
+bool buildHistogramCountOperands(triton::HistogramOp hist, IRRewriter &rewriter,
+                                 RankedTensorType srcType, Value &sizeIn,
+                                 Value &mask) {
   Value histMask = hist.getMask();
   if (!histMask) {
     sizeIn = arith::ConstantOp::create(
@@ -1637,8 +1697,7 @@ static bool buildHistogramCountOperands(triton::HistogramOp hist,
 // load.  A masked key load can only be counted in place when the same prefix
 // removes its tail lanes from the count; a different (even wider) histogram
 // prefix would let the load's `other` tail values reach the bins.
-static bool histogramMaskCoversLoadPrefix(triton::HistogramOp hist,
-                                          Value loadMask) {
+bool histogramMaskCoversLoadPrefix(triton::HistogramOp hist, Value loadMask) {
   if (!loadMask)
     return true;
   std::optional<PrefixMaskMatch> loadPrefix = matchPrefixMask(loadMask);
@@ -1663,8 +1722,8 @@ static bool histogramMaskCoversLoadPrefix(triton::HistogramOp hist,
 
 // Fuse a general elementwise digit chain into `triton_gcu.histogram`, keeping
 // the chain as a scalar region.
-static LogicalResult fuseGeneralHistogramDigit(triton::HistogramOp hist,
-                                               IRRewriter &rewriter) {
+LogicalResult fuseGeneralHistogramDigit(triton::HistogramOp hist,
+                                        IRRewriter &rewriter) {
   auto srcType = dyn_cast<RankedTensorType>(hist.getSrc().getType());
   if (!srcType || srcType.getRank() != 1 ||
       !srcType.getElementType().isInteger(32))
@@ -1765,7 +1824,7 @@ static LogicalResult fuseGeneralHistogramDigit(triton::HistogramOp hist,
 // ops are always removed; a dead local/global load is removed only when
 // `allowLoads` is set: its result is unused, so dropping the read cannot change
 // the result, but the greedy rewriter keeps it because loads are not pure.
-static void eraseDeadChain(IRRewriter &rewriter, Value value, bool allowLoads) {
+void eraseDeadChain(IRRewriter &rewriter, Value value, bool allowLoads) {
   SmallVector<Operation *> worklist;
   llvm::DenseSet<Operation *> erased;
   if (Operation *def = value.getDefiningOp())
@@ -1796,8 +1855,8 @@ static void eraseDeadChain(IRRewriter &rewriter, Value value, bool allowLoads) {
 // carries that buffer directly, so the elementwise digit tile and its store
 // loop never exist.  The digit chain is rebuilt as a scalar region and the
 // mask is forwarded as an op operand.
-static LogicalResult fuseHistogramInputs(::mlir::gpu::GPUModuleOp module,
-                                         MLIRContext *ctx) {
+LogicalResult fuseHistogramInputs(::mlir::gpu::GPUModuleOp module,
+                                  MLIRContext *ctx) {
   SmallVector<triton::HistogramOp> histograms;
   module.walk([&](triton::HistogramOp op) { histograms.push_back(op); });
   if (histograms.empty())
@@ -2008,164 +2067,218 @@ private:
   void privatizeSharedConstantInits(triton::FuncOp func);
 };
 
-llvm::DenseSet<Operation *>
-GCUTritonFusionPass::collectFusibleI1Broadcast(FuncOp funcOp) {
-  llvm::DenseSet<Operation *> fusibleOps;
-  llvm::DenseSet<Operation *> visitedI1BroadcastOp;
+enum class BroadcastAxis {
+  Dim0,
+  LastDim,
+};
+
+std::optional<BroadcastAxis>
+getSupportedBroadcastAxis(triton::BroadcastOp broadcast) {
+  auto axis = getUniqueBroadcastAxis(broadcast);
+  if (!axis)
+    return std::nullopt;
+  if (*axis == 0)
+    return BroadcastAxis::Dim0;
+  if (*axis == broadcast.getSrc().getType().getRank() - 1)
+    return BroadcastAxis::LastDim;
+  return std::nullopt;
+}
+
+struct I1BroadcastGroup {
+  SmallVector<triton::BroadcastOp> broadcasts;
+  bool canFuse = true;
+};
+
+I1BroadcastGroup analyzeI1BroadcastGroup(
+    triton::BroadcastOp root,
+    const llvm::DenseMap<Operation *, BroadcastAxis> &broadcastAxisMap) {
   llvm::SmallVector<Operation *> worklist;
   llvm::DenseSet<Operation *> visited;
-  DenseSet<Operation *> broadcastOnDim0;
-  DenseSet<Operation *> broadcastOnLastDim;
-  auto hasFusibleBroadcastAxis = [&](triton::BroadcastOp op) {
-    auto srcType = op.getSrc().getType();
-    auto rank = srcType.getRank();
-    auto broadcastAxis = getUniqueBroadcastAxis(op);
-    if (!broadcastAxis)
-      return false;
-    if (*broadcastAxis == 0) {
-      visitedI1BroadcastOp.insert(op);
-      broadcastOnDim0.insert(op);
-      return true;
-    }
-    if (*broadcastAxis == rank - 1) {
-      visitedI1BroadcastOp.insert(op);
-      broadcastOnLastDim.insert(op);
-      return true;
-    }
-    return false;
+  I1BroadcastGroup group;
+  worklist.push_back(root);
+  visited.insert(root);
+  unsigned producerMinBpe = 8;
+  unsigned consumerMinBpe = 8;
+  auto isChainOp = [&](Operation *operation) {
+    return isa<arith::AndIOp, arith::XOrIOp, arith::OrIOp>(operation) ||
+           triton::gcu::isZeroCopyOp(operation) ||
+           broadcastAxisMap.contains(operation);
   };
-  auto isChainOp = [&](Operation *op) {
-    return isa<arith::AndIOp, arith::XOrIOp, arith::OrIOp>(op) ||
-           (isa<triton::BroadcastOp>(op) &&
-            hasFusibleBroadcastAxis(cast<triton::BroadcastOp>(op))) ||
-           triton::gcu::isZeroCopyOp(op);
-  };
-  funcOp->walk([&](triton::BroadcastOp op) {
-    auto srcType = op.getSrc().getType();
-    auto elementType = srcType.getElementType();
-    if (!elementType.isInteger(1) || visitedI1BroadcastOp.contains(op)) {
-      return WalkResult::advance();
-    }
-    if (!hasFusibleBroadcastAxis(op)) {
-      return WalkResult::advance();
-    }
-    worklist.push_back(op);
-    visited.insert(op);
-    bool fusible = true;
-    unsigned producerMinBpe = 8;
-    unsigned consumerMinBpe = 8;
-    while (!worklist.empty()) {
-      auto cur = worklist.pop_back_val();
-      if (isa<arith::AndIOp, arith::XOrIOp, arith::OrIOp>(cur) ||
-          broadcastOnDim0.contains(cur) || triton::gcu::isZeroCopyOp(cur)) {
-        for (auto operand : cur->getOperands()) {
-          auto defOp = operand.getDefiningOp();
-          if (isChainOp(defOp)) {
-            if (!visited.contains(defOp)) {
-              visited.insert(defOp);
-              worklist.push_back(defOp);
-            }
-          } else if (isa<arith::CmpIOp, arith::CmpFOp>(defOp)) {
+  while (!worklist.empty()) {
+    auto currentOp = worklist.pop_back_val();
+    auto iter = broadcastAxisMap.find(currentOp);
+    if (iter != broadcastAxisMap.end())
+      group.broadcasts.push_back(cast<triton::BroadcastOp>(currentOp));
+
+    bool shouldVisitProducers =
+        isa<arith::AndIOp, arith::XOrIOp, arith::OrIOp>(currentOp) ||
+        triton::gcu::isZeroCopyOp(currentOp) ||
+        (iter != broadcastAxisMap.end() && iter->second == BroadcastAxis::Dim0);
+    if (shouldVisitProducers) {
+      for (auto operand : currentOp->getOperands()) {
+        auto definingOp = operand.getDefiningOp();
+        if (!definingOp) {
+          group.canFuse = false;
+          continue;
+        }
+
+        if (isChainOp(definingOp)) {
+          if (visited.insert(definingOp).second)
+            worklist.push_back(definingOp);
+          continue;
+        }
+
+        if (isa<arith::CmpIOp, arith::CmpFOp>(definingOp)) {
+          if (visited.insert(definingOp).second) {
             producerMinBpe = std::min(producerMinBpe,
                                       triton::gcu::getBpe(getElementTypeOrSelf(
-                                          defOp->getOperandTypes()[0])));
+                                          definingOp->getOperandTypes()[0])));
+            worklist.push_back(definingOp);
+          }
+          continue;
+        }
+        group.canFuse = false;
+      }
+    }
+    for (Operation *user : currentOp->getUsers()) {
+      if (isChainOp(user)) {
+        if (visited.insert(user).second)
+          worklist.push_back(user);
+        continue;
+      }
+      if (auto maskedStoreOp = dyn_cast<triton::gcu::MaskedStoreOp>(user)) {
+        consumerMinBpe =
+            std::min(consumerMinBpe,
+                     triton::gcu::getBpe(
+                         maskedStoreOp.getValue().getType().getElementType()));
+        continue;
+      }
+      if (user->getNumResults() == 0 || !canFuse(user)) {
+        group.canFuse = false;
+        continue;
+      }
+      auto elementType =
+          cast<RankedTensorType>(user->getResultTypes()[0]).getElementType();
+      if (elementType.isInteger(1)) {
+        group.canFuse = false;
+        continue;
+      }
+      consumerMinBpe =
+          std::min(consumerMinBpe, triton::gcu::getBpe(elementType));
+    }
+  }
+  if (group.canFuse) {
+    group.canFuse =
+        llvm::all_of(group.broadcasts, [&](triton::BroadcastOp broadcast) {
+          auto iter = broadcastAxisMap.find(broadcast);
+          assert(iter != broadcastAxisMap.end());
+          int64_t sizeInBytes = 0;
+          if (iter->second == BroadcastAxis::Dim0) {
+            auto elemsPerThread =
+                triton::gcu::getElemsPerThread(broadcast.getSrc().getType());
+            sizeInBytes =
+                std::accumulate(elemsPerThread.begin(), elemsPerThread.end(), 1,
+                                std::multiplies<int64_t>()) *
+                producerMinBpe;
           } else {
-            fusible = false;
+            auto elemsPerThread =
+                triton::gcu::getElemsPerThread(broadcast.getType());
+            sizeInBytes = elemsPerThread.back() * consumerMinBpe;
           }
-        }
-      }
-      for (auto user : cur->getUsers()) {
-        if (isChainOp(user)) {
-          if (!visited.contains(user)) {
-            visited.insert(user);
-            worklist.push_back(user);
-          }
-        } else if (auto maskedStoreOp =
-                       dyn_cast<triton::gcu::MaskedStoreOp>(user)) {
-          consumerMinBpe = std::min(
-              consumerMinBpe,
-              triton::gcu::getBpe(
-                  maskedStoreOp.getValue().getType().getElementType()));
-        } else if (canFuse(user) &&
-                   !cast<RankedTensorType>(user->getResultTypes()[0])
-                        .getElementType()
-                        .isInteger(1)) {
-          consumerMinBpe =
-              std::min(consumerMinBpe,
-                       triton::gcu::getBpe(
-                           cast<RankedTensorType>(user->getResultTypes()[0])
-                               .getElementType()));
-          continue;
-        } else {
-          fusible = false;
-        }
-      }
-    }
-    if (fusible) {
-      for (auto op : broadcastOnDim0) {
-        auto srcType = cast<triton::BroadcastOp>(op).getSrc().getType();
-        auto elemsPerThread = triton::gcu::getElemsPerThread(srcType);
-        auto sizeInBytes =
-            std::accumulate(elemsPerThread.begin(), elemsPerThread.end(), 1,
-                            std::multiplies<int64_t>()) *
-            producerMinBpe;
-        auto numOacc = sizeInBytes / kOaccSizeInBytes;
-        if (isValidOaccCount(numOacc)) {
-          continue;
-        }
-        fusible = false;
-        break;
-      }
-    }
-    if (fusible) {
-      for (auto op : broadcastOnLastDim) {
-        auto resultType = cast<triton::BroadcastOp>(op).getType();
-        auto elemsPerThread = triton::gcu::getElemsPerThread(resultType);
-        auto sizeInBytes = elemsPerThread.back() * consumerMinBpe;
-        auto numOacc = sizeInBytes / kOaccSizeInBytes;
-        if (isValidOaccCount(numOacc)) {
-          continue;
-        }
-        fusible = false;
-        break;
-      }
-    }
-    if (fusible) {
-      fusibleOps.insert_range(broadcastOnDim0);
-      fusibleOps.insert_range(broadcastOnLastDim);
-    }
-    visited.clear();
-    broadcastOnDim0.clear();
-    broadcastOnLastDim.clear();
-    return WalkResult::advance();
+          return isValidOaccCount(sizeInBytes / kOaccSizeInBytes);
+        });
+  }
+  return group;
+}
+
+llvm::DenseSet<Operation *>
+GCUTritonFusionPass::collectFusibleI1Broadcast(FuncOp funcOp) {
+  llvm::DenseMap<Operation *, BroadcastAxis> broadcastAxisMap;
+  llvm::SmallVector<Operation *> candidates;
+  funcOp.walk([&](triton::BroadcastOp op) {
+    if (!op.getSrc().getType().getElementType().isInteger(1))
+      return;
+    auto axis = getSupportedBroadcastAxis(op);
+    if (!axis)
+      return;
+    broadcastAxisMap.insert({op, *axis});
+    candidates.push_back(op);
   });
+
+  llvm::DenseSet<Operation *> processedBroadcasts;
+  llvm::DenseSet<Operation *> fusibleOps;
+
+  for (auto candidate : candidates) {
+    if (processedBroadcasts.contains(candidate))
+      continue;
+    I1BroadcastGroup group = analyzeI1BroadcastGroup(
+        cast<triton::BroadcastOp>(candidate), broadcastAxisMap);
+    for (triton::BroadcastOp componentBroadcast : group.broadcasts)
+      processedBroadcasts.insert(componentBroadcast);
+    if (!group.canFuse)
+      continue;
+    for (auto broadcast : group.broadcasts)
+      fusibleOps.insert(broadcast);
+  }
   return fusibleOps;
 }
 
 void GCUTritonFusionPass::fuseReduceOps(Block *block) {
   for (auto &op : block->getOperations()) {
     auto fusionOp = dyn_cast<mlir::triton::gcu::ElementwiseFusionRegionOp>(op);
-    if (!fusionOp || fusionOp.getNumResults() != 1 ||
-        !fusionOp.getResult(0).hasOneUse()) {
+    if (!fusionOp || fusionOp->getNumResults() == 0)
       continue;
+    OpBuilder builder(fusionOp->getContext());
+    SmallVector<std::pair<unsigned, triton::ReduceOp>> reductions;
+    for (auto [idx, result] : llvm::enumerate(fusionOp.getResults())) {
+      if (!result.hasOneUse())
+        continue;
+      auto reduceOp = dyn_cast<triton::ReduceOp>(*result.getUsers().begin());
+      if (!reduceOp || reduceOp.getNumOperands() != 1)
+        continue;
+      auto combineDesc = triton::gcu::CombineOpDesc(reduceOp);
+      if (failed(combineDesc.inferIdentityAttrs(builder))) {
+        continue;
+      }
+      auto inputType = reduceOp.getInputTypes()[0];
+      auto axis = reduceOp.getAxis();
+      auto slicedAxies = getSlicedAxies(inputType);
+      if (slicedAxies.contains(axis))
+        continue;
+      auto elementNumPerThread = triton::gcu::getElemsPerThread(inputType);
+      auto [reduceInputDims, reduceAxis] =
+          triton::gcu::foldTo3D(elementNumPerThread, axis);
+      if (kOaccSizeInBytes / triton::gcu::getBpe(inputType.getElementType()) >
+          reduceInputDims[2])
+        continue;
+      if (reduceInputDims[0] == 1 && reduceInputDims[1] == 1 &&
+          reduceAxis == 2) {
+        reductions.emplace_back(static_cast<unsigned>(idx), reduceOp);
+      }
     }
-    auto reduceOp = dyn_cast<mlir::triton::ReduceOp>(
-        *fusionOp.getResult(0).getUsers().begin());
-    if (!reduceOp || reduceOp.getNumOperands() != 1) {
-      continue;
-    }
-    ReduceGenerator reduceGenerator(reduceOp,
-                                    fusionOp.getBody()->getArguments(),
-                                    fusionOp.getBody()->without_terminator());
-    if (!reduceGenerator.hasVectorizeImpl()) {
-      continue;
+
+    if (reductions.empty() && fusionOp->getNumResults() == 1 &&
+        fusionOp->getResult(0).hasOneUse()) {
+      auto reduceOp = dyn_cast<mlir::triton::ReduceOp>(
+          *fusionOp.getResult(0).getUsers().begin());
+      if (!reduceOp || reduceOp.getNumOperands() != 1) {
+        continue;
+      }
+      ReduceGenerator reduceGenerator(reduceOp,
+                                      fusionOp.getBody()->getArguments(),
+                                      fusionOp.getBody()->without_terminator());
+      if (reduceGenerator.hasVectorizeImpl()) {
+        reductions.emplace_back(0, reduceOp);
+      }
     }
     auto terminator = fusionOp.getBody()->getTerminator();
-    fusionOp->getResult(0).setType(reduceOp->getResult(0).getType());
-    reduceOp->getResult(0).replaceAllUsesWith(fusionOp->getResult(0));
-    reduceOp->setOperand(0, terminator->getOperand(0));
-    reduceOp->moveBefore(terminator);
-    terminator->setOperand(0, reduceOp->getResult(0));
+    for (auto [idx, reduceOp] : reductions) {
+      fusionOp->getResult(idx).setType(reduceOp->getResult(0).getType());
+      reduceOp->getResult(0).replaceAllUsesWith(fusionOp->getResult(idx));
+      reduceOp->setOperand(0, terminator->getOperand(idx));
+      reduceOp->moveBefore(terminator);
+      terminator->setOperand(idx, reduceOp->getResult(0));
+    }
   }
 }
 

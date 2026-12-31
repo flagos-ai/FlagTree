@@ -207,6 +207,51 @@ def _ssa_defs(body):
     return defs
 
 
+def _strip_zero_shape_fill_branch(body):
+    """Drop the unexecuted zero-shape fill branch from the copy body.
+
+    ``TTSmemLowerToGCU`` wraps the copy lowering in an ``scf.if`` that checks
+    every shape dim is greater than zero. Its else branch fills the whole
+    destination tile with the default value, so a fully masked copy (TCC-3001)
+    does not leave stale shared data behind. The copies under test have a
+    non-zero shape, so that branch never runs, but its ``memset_start`` /
+    ``dma_wait`` still sit in the IR text next to the real lowering. Stripping
+    it keeps the op counts about the path that actually executes.
+    """
+
+    def strip(lines):
+        out = []
+        i = 0
+        while i < len(lines):
+            line = lines[i]
+            if not re.search(r'"scf\.if"\(%[\w.-]+\) \(\{', line):
+                out.append(line)
+                i += 1
+                continue
+            depth = line.count("{") - line.count("}")
+            j = i + 1
+            else_at = None
+            while j < len(lines) and depth > 0:
+                if (else_at is None and depth == 1 and lines[j].strip().startswith("}, {")):
+                    else_at = j
+                depth += lines[j].count("{") - lines[j].count("}")
+                j += 1
+            block = lines[i:j]
+            out.append(line)
+            if (else_at is not None and "-> index" in block[-1]
+                    and '"memref_ext.memset_start"' in "\n".join(lines[else_at:j])):
+                out.extend(strip(lines[i + 1:else_at]))
+                out.append(lines[else_at])
+            else:
+                out.extend(strip(lines[i + 1:j - 1]))
+            if len(block) > 1:
+                out.append(block[-1])
+            i = j
+        return out
+
+    return "\n".join(strip(body.splitlines()))
+
+
 def _enclosing_if_conds(lines, index):
     """SSA conditions of the `scf.if` blocks that enclose `lines[index]`."""
     conds, stack, depth = [], [], 0
@@ -456,7 +501,7 @@ def _copy_wait_placement(ir):
     """
     enter, leave = _copy_border_body(ir)
     first_use = ir.index('enter = "ttg.local_load"', leave)
-    body = ir[enter:leave]
+    body = _strip_zero_shape_fill_branch(ir[enter:leave])
     between = ir[leave:first_use]
     defs = _ssa_defs(ir[ir.rindex("func.func", 0, enter):first_use])
     return (_lines_with(body, "dma_wait", dialect="memref"), _lines_with(between, "dma_wait",
@@ -526,7 +571,7 @@ class TestCopyOther:
         _check_tail(out, capacity, row_len, float("-inf"))
         ir = _get_ir(compiled)
         enter, leave = _copy_border_body(ir)
-        body = ir[enter:leave]
+        body = _strip_zero_shape_fill_branch(ir[enter:leave])
         neg_inf = re.search(r'(%[\w.]+) = "arith\.constant"\(\) <\{value = 0xFF800000 : f32\}>', ir)
         assert neg_inf, "the -inf fill value was folded away or never created"
         # The 3584-element tail takes memset + deslice; slice_pad_start is the

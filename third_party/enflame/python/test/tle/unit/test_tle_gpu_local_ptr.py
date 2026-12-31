@@ -369,6 +369,31 @@ def _trivially_true_mask_kernel(x_ptr, out_ptr, BLOCK: tl.constexpr):
 
 
 # ---------------------------------------------------------------------------
+# Regression (constant-offset smem access, see cluster-launch.md 4.3):
+# a compile-time offset into a shared buffer takes the strided base-pointer
+# path in `getMemRefBasePtr`. `gcu.memref2ptr` only accepts an identity
+# layout, so the offset view is opened with
+# `memref.extract_strided_metadata` (rank-0 base_buffer -> 64-bit address)
+# and the element offset is folded in 64-bit arithmetic. The IndexType on
+# GCU is 32 bits, so going through
+# `memref.extract_aligned_pointer_as_index` truncates the address and drops
+# the view offset.
+# ---------------------------------------------------------------------------
+
+
+@triton.jit
+def _const_offset_kernel(x_ptr, out_ptr, BLOCK: tl.constexpr, OFF: tl.constexpr):
+    smem = tle.gpu.alloc((2 * BLOCK, ), dtype=tl.float32, layout=None, scope=tle.gpu.smem, nv_mma_shared_layout=False)
+    offs = tl.arange(0, BLOCK)
+    x_vals = tl.load(x_ptr + offs)
+    # OFF is a compile-time constant, so the local_ptr address is a constant
+    # offset into the buffer.
+    tl.store(tle.gpu.local_ptr(smem, (OFF + offs, )), x_vals)
+    out_vals = tl.load(tle.gpu.local_ptr(smem, (OFF + offs, )))
+    tl.store(out_ptr + offs, out_vals)
+
+
+# ---------------------------------------------------------------------------
 # Path B: gather reshape (non-iota flat index) -> fallback
 # ---------------------------------------------------------------------------
 
@@ -711,6 +736,36 @@ class TestTLELocalPointers:
         ir = _get_ir(compiled)
         # Non-iota gather should fall to Path B (gcu.memref2ptr).
         assert "gcu.memref2ptr" in ir, ("Gather reshape should use Path B (gcu.memref2ptr)")
+
+    # -- constant offset into smem (getMemRefBasePtr strided path) ---------
+
+    def test_const_offset_smem_correctness(self):
+        """A compile-time smem offset must address the right elements."""
+        BLOCK = 32
+        for nw in (1, 2, 4):
+            for off in (0, BLOCK):
+                x = torch.randn(BLOCK, device="cuda", dtype=torch.float32)
+                out = torch.empty_like(x)
+                _const_offset_kernel[(1, )](x, out, BLOCK=BLOCK, OFF=off, num_warps=nw)
+                torch.testing.assert_close(out, x, atol=1e-6, rtol=1e-6)
+
+    def test_const_offset_smem_ir_folds_view_offset(self):
+        """Offset 0 stays identity; a non-zero constant offset must fold the
+        view offset through extract_strided_metadata instead of the 32-bit
+        extract_aligned_pointer_as_index path."""
+        BLOCK = 32
+        x = torch.randn(BLOCK, device="cuda", dtype=torch.float32)
+        out = torch.empty_like(x)
+        c0 = _const_offset_kernel.warmup(x, out, BLOCK=BLOCK, OFF=0, grid=(1, ))
+        c1 = _const_offset_kernel.warmup(x, out, BLOCK=BLOCK, OFF=BLOCK, grid=(1, ))
+        ir0 = _get_ir(c0)
+        ir1 = _get_ir(c1)
+        assert "extract_strided_metadata" not in ir0
+        assert "extract_strided_metadata" in ir1, ("a constant smem offset must fold the view offset via "
+                                                   "extract_strided_metadata")
+        assert "extract_aligned_pointer_as_index" not in ir1, (
+            "GCU IndexType is 32 bits: the aligned-pointer path truncates "
+            "the address and drops the view offset")
 
 
 if __name__ == "__main__":

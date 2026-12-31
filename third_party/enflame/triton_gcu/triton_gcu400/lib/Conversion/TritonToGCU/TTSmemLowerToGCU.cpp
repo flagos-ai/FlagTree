@@ -35,6 +35,7 @@
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Attributes.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
@@ -71,16 +72,29 @@ struct TTSmemLocalAllocOpLowering
         IntegerAttr::get(IntegerType::get(alloc.getContext(), 64),
                          /*addressSpace=*/2));
 
+    // An explicit alignment (tle.gpu.alloc(alignment_bytes=...)) lands on the
+    // ttg.local_alloc as an "alignment" attribute. Forward only an explicit
+    // value: the encoding default (16) would downgrade the GCU400 pool
+    // alignment for every alloc.
+    int64_t memoryAlignment = INVALID_ALIGNMENT;
+    if (auto alignment = alloc.getAlignment())
+      memoryAlignment = *alignment;
+
     Value output;
     auto waspAllocAttr = alloc->getAttrOfType<BoolAttr>("ttg.WASP_alloc");
     if (waspAllocAttr && waspAllocAttr.getValue()) {
-      output = rewriter.create<memref::AllocOp>(alloc.getLoc(), memrefType);
+      auto allocOp =
+          rewriter.create<memref::AllocOp>(alloc.getLoc(), memrefType);
+      if (memoryAlignment != INVALID_ALIGNMENT)
+        allocOp->setAttr(kAlignment,
+                         rewriter.getI64IntegerAttr(memoryAlignment));
+      output = allocOp.getResult();
     } else {
       auto loc = alloc.getLoc();
       auto lastUser =
           userAnalysis.getLastUser(alloc.getOperation()->getResults()[0]);
       output = syncAllocOp(rewriter, loc, lastUser, userAnalysis,
-                           replaced2Origin, memrefType);
+                           replaced2Origin, memrefType, memoryAlignment);
     }
     if (Operation *defOp = output.getDefiningOp()) {
       if (auto meshShareAttr =
@@ -271,9 +285,16 @@ unwrapContiguousMemRef(Value v, ConversionPatternRewriter &rewriter,
   return real;
 }
 
-// Lower triton_gcu.copy_global_to_local following the IsShareOutput path
-// from GCULoadOpLowering. The output buffer comes from adaptor.getDstMem()
-// (the already-lowered memref from TTSmemLocalAllocOpLowering).
+// Pipeline stage slot a pipelined copy writes into, from the copy's optional
+// `stage` operand (attached by TritonGCUInsertProducerFences from the acquire's
+// memdesc_index, before conversion). Falls back to 0 when absent.
+static Value getDstStageIndex(triton::gcu::CopyGlobalToLocalOp copyOp,
+                              Value stageOperand, OpBuilder &builder) {
+  if (stageOperand)
+    return stageOperand;
+  return builder.create<arith::ConstantIndexOp>(copyOp.getLoc(), 0);
+}
+
 struct TTSmemCopyGlobalToLocalOpLowering
     : SharedConversionPattern<triton::gcu::CopyGlobalToLocalOp> {
   using SharedConversionPattern::SharedConversionPattern;
@@ -330,17 +351,54 @@ struct TTSmemCopyGlobalToLocalOpLowering
     auto elemType = outputType.getElementType();
     int64_t rank = outputType.getRank();
 
-    auto asyncAttr =
-        llvm::cast_if_present<BoolAttr>(loadOp->getAttr(kLoadAsync));
-    triton::gcu::TagInfo tag;
-    if (!asyncAttr || !asyncAttr.getValue() || firstUse == nullptr) {
-      tag = pTagPool.getSharedSyncTagInfo(loadOp.getOperation());
-    } else {
-      tag = pTagPool.tryGetSharedAsyncTagInfo(loadOp.getOperation());
+    int32_t pipeCapacity = 0;
+    bool pipeNotifies = false;
+    if (auto p = loadOp.getPipeline()) {
+      auto pipelineType = cast<triton::gcuws::PipelineType>(p.getType());
+      pipeCapacity = static_cast<int32_t>(pipelineType.getStageCount());
+      // Only a cluster-scoped (workgroup) pipe is advanced by the DTE
+      // completion itself: the copy fills a peer CTA's slot, so an explicit
+      // DTE wait would be wrong. A local, single-CTA pipe keeps the classic
+      // explicit-wait path below (its runtime entry points are the legacy
+      // local_pipeline ones, and there is no local DTE-notify twin).
+      pipeNotifies = pipelineType.getAddressSpace().getValue() ==
+                     triton::gcuws::AddressSpace::Workgroup;
     }
 
-    if (tag.isAsync()) {
-      pTagPool.setMap(firstUse, tag);
+    triton::gcu::TagInfo tag;
+    if (pipeCapacity != 0 && pipeNotifies) {
+      int32_t copyId = -1;
+      if (auto idAttr =
+              loadOp->getAttrOfType<IntegerAttr>(kCopyGlobalToLocalId))
+        copyId = idAttr.getInt();
+      if (copyId == -1)
+        return rewriter.notifyMatchFailure(
+            loadOp, Twine("invalid pipeline copy global to local"));
+      int32_t base = pTagPool.reserveSharedTagRunForId(copyId, pipeCapacity);
+      if (base < 0)
+        return rewriter.notifyMatchFailure(
+            loadOp, Twine("insufficient contiguous shared-tag slots for the ") +
+                        Twine(pipeCapacity) + "-stage pipelined DTE copy");
+      // These DTE slots notify their pipe on completion; record them so the
+      // shared-tag alloc carries the indices for the backend.
+      pTagPool.markNotifyTagRun(base, pipeCapacity);
+      Value stageIdx = getDstStageIndex(loadOp, adaptor.getStage(), rewriter);
+      auto baseCst = rewriter.create<arith::ConstantIndexOp>(loc, base);
+      Value dteIdx = rewriter.create<arith::AddIOp>(loc, baseCst, stageIdx);
+      tag = triton::gcu::TagInfo(
+          pTagPool.getSharedTagsValue(loadOp.getOperation()), dteIdx,
+          /*isShared=*/true, /*notifyPipeline=*/true);
+    } else {
+      // Single-DTE path: the pool hands out one tag; it may be async (wait
+      // relocated to the first use) and registered for release.
+      auto asyncAttr =
+          llvm::cast_if_present<BoolAttr>(loadOp->getAttr(kLoadAsync));
+      if (!asyncAttr || !asyncAttr.getValue() || firstUse == nullptr)
+        tag = pTagPool.getSharedSyncTagInfo(loadOp.getOperation());
+      else
+        tag = pTagPool.tryGetSharedAsyncTagInfo(loadOp.getOperation());
+      if (tag.isAsync() && firstUse)
+        pTagPool.setMap(firstUse, tag);
     }
 
     auto defaultValue =
@@ -367,32 +425,56 @@ struct TTSmemCopyGlobalToLocalOpLowering
                       builder, loc, *output, loadOp, outputType,
                       adaptor.getPtr(), adaptor.getStrides(),
                       adaptor.getShape(), defaultValue, tag,
-                      /*IsShareOutput=*/true, adaptor.getOffsets());
+                      /*IsShareOutput=*/true, adaptor.getOffsets(), &pTagPool,
+                      adaptor.getPipeline());
                   builder.create<scf::YieldOp>(loc, ValueRange{load_size});
                 },
                 [&](OpBuilder &builder, Location loc) {
+                  // No valid element in the source rect: the tile still has to
+                  // hold the default value. ConfigGcuLoad never runs here, so
+                  // fill the destination explicitly (same as the non-shared
+                  // LoadOp path).
+                  int64_t totalNumElems = 1;
+                  for (int64_t s : outputType.getShape())
+                    totalNumElems *= s;
+                  if (totalNumElems > 0) {
+                    auto masterWarpId =
+                        getMasterThreadId(loadOp.getOperation());
+                    auto isMasterThread = builder.create<arith::CmpIOp>(
+                        loc, arith::CmpIPredicate::eq,
+                        builder.create<gpu::ThreadIdOp>(loc, gpu::Dimension::x),
+                        builder.create<arith::ConstantIndexOp>(loc,
+                                                               masterWarpId));
+                    builder.create<scf::IfOp>(
+                        loc, isMasterThread, [&](OpBuilder &b, Location l) {
+                          doMemset(b, tag, loadOp, *output, defaultValue,
+                                   totalNumElems);
+                          b.create<scf::YieldOp>(l);
+                        });
+                  }
                   builder.create<scf::YieldOp>(loc, ValueRange{zero});
                 })
             .getResult(0);
 
     auto ip = rewriter.saveInsertionPoint();
-    if (tag.isAsync()) {
+    if (!tag.notifiesPipeline() && tag.isAsync() && firstUse) {
       rewriter.setInsertionPoint(firstUse);
     }
 
-    // IsShareOutput wait: only thread0 waits, then barrier
-    auto masterWarpId = getMasterThreadId(loadOp.getOperation());
-    auto isMasterThread = rewriter.create<arith::CmpIOp>(
-        loc, arith::CmpIPredicate::eq,
-        rewriter.create<gpu::ThreadIdOp>(loc, gpu::Dimension::x),
-        rewriter.create<arith::ConstantIndexOp>(loc, masterWarpId));
-    auto isAll =
-        rewriter.create<arith::AndIOp>(loc, isMasterThread, shapeCheck);
-    rewriter.create<scf::IfOp>(
-        loc, isAll, [&](OpBuilder builder, Location loc) {
-          WaitGcuLoadStore(builder, loc, tag, total_size);
-          builder.create<scf::YieldOp>(loc);
-        });
+    if (!tag.notifiesPipeline()) {
+      auto masterWarpId = getMasterThreadId(loadOp.getOperation());
+      auto isMasterThread = rewriter.create<arith::CmpIOp>(
+          loc, arith::CmpIPredicate::eq,
+          rewriter.create<gpu::ThreadIdOp>(loc, gpu::Dimension::x),
+          rewriter.create<arith::ConstantIndexOp>(loc, masterWarpId));
+      auto isAll =
+          rewriter.create<arith::AndIOp>(loc, isMasterThread, shapeCheck);
+      rewriter.create<scf::IfOp>(
+          loc, isAll, [&](OpBuilder builder, Location loc) {
+            WaitGcuLoadStore(builder, loc, tag, total_size);
+            builder.create<scf::YieldOp>(loc);
+          });
+    }
     if (!loadOp->getParentOfType<gcu::WarpSpecializeOp>() &&
         triton::gcu::getNumWarps(loadOp.getOperation()) > 1)
       rewriter.create<gpu::BarrierOp>(loc);
@@ -413,8 +495,11 @@ struct TTSmemCopyGlobalToLocalOpLowering
 //   3D+                -> error
 //
 // Read ops:
-//   Full VL chunks -> tarGather (safe: always reads exactly VL from TAR)
-//   Tail chunks    -> vector::GatherOp (tarGather would OOB on partial VL)
+//   1D path:     every chunk (full or tail) -> tarGather. tarGather honors the
+//                per-slot `num` (lane count) AND reads the source mask from the
+//                mask pointer, so partial tails are safe without a separate op.
+//   2D-col path: full VL chunks -> tarGather; tail -> vector::GatherOp (per-row
+//                non-contiguous gather, see emit2DColLargeK).
 //
 // Store ops:
 //   Full VL without mask -> maskedstore (with all-true mask)
@@ -723,11 +808,14 @@ private:
   // ========================= 1D path (flat contiguous) =======================
   // Handles: pure 1D, and 2D-row-split (flattened to 1D).
   //
-  // fullChunks: tarGather + maskedstore  (compile-time known count)
-  // tailChunk:  vector::GatherOp + maskedstore (if tailSize != 0)
-  //
-  // Tail is handled inline: the last unrolled iteration uses vector::GatherOp
-  // when we know at compile time that it corresponds to the tail.
+  // Every chunk (full or tail) is fetched with tarGather + maskedstore.
+  // tarGather honors the per-slot `num` (lane count) and reads the SOURCE mask
+  // (e.g. n < in_n) from the mask pointer, so out-of-range lanes are never
+  // gathered. This matters for the tail chunk in particular: when K < VL the
+  // whole tile is a single tail chunk, and the old tail path used a
+  // vector::GatherOp whose mask was only CreateMask(actualNum) with no source
+  // mask, so it gathered lanes at out-of-range addresses (reading garbage/NaN
+  // into the operand).
   void emit1DGatherToLocal(ConversionPatternRewriter &rewriter, Location loc,
                            OpAdaptor adaptor, const G2LEmitContext &ctx) const {
     const unsigned fullChunks = ctx.K / ctx.VL;
@@ -773,22 +861,12 @@ private:
                 remaining);
             actualNums.push_back(actualNum);
 
-            bool isTailSlot = (tailSize != 0) && (u == unrollFactor - 1);
-
-            if (isTailSlot) {
-              // Tail: use vector::GatherOp to avoid tarGather OOB
-              Value tailMask = builder.create<vector::CreateMaskOp>(
-                  loc, ctx.maskVecType, ValueRange{actualNum});
-              Value v = emitVectorGather(builder, loc, ctx, iter, tailMask);
-              gathered.push_back(v);
-            } else {
-              Value curMask = args.size() > 1 ? args[1] : ctx.masksPtr;
-              Value numI32 = builder.create<arith::IndexCastOp>(
-                  loc, builder.getI32Type(), actualNum);
-              Value v = tb.tarGather(ctx.vtType, args[0], numI32, ctx.vtOther,
-                                     curMask);
-              gathered.push_back(v);
-            }
+            Value curMask = args.size() > 1 ? args[1] : ctx.masksPtr;
+            Value numI32 = builder.create<arith::IndexCastOp>(
+                loc, builder.getI32Type(), actualNum);
+            Value v =
+                tb.tarGather(ctx.vtType, args[0], numI32, ctx.vtOther, curMask);
+            gathered.push_back(v);
 
             if (args.size() > 1)
               args[1] = advanceMaskPtr(builder, loc, args[1], ctx.VL);
@@ -1267,9 +1345,35 @@ struct TTLocalLoadOpLowering
         srcMemRef = cast<MemRefType>(srcVal.getType());
       }
 
-      auto output = loadFromSharedMem(rewriter, tag, op.getResult().getType(),
-                                      srcVal, false, lastUser, firstUser,
-                                      userAnalysis, replaced2Origin, true);
+      auto dstWarpsPerCTA = triton::gcu::getWarpsPerCTA(dstLayout);
+      bool onlyHighestDimSplit = isOnlyHighestDimSplit(dstWarpsPerCTA);
+
+      Value output;
+      // dst no split is same as onlyHighestDimSplit
+      if (onlyHighestDimSplit) {
+        // dst splits warps only along the highest dim: each warp's tile is a
+        // contiguous region of the shared buffer, so expose it as a per-warp
+        // view instead of a DTE round-trip.
+        output = createPerWarpView(rewriter, op.getLoc(), srcVal,
+                                   op.getResult().getType());
+        leaveTritionOp(rewriter, op.getOperation());
+        rewriter.replaceOp(op, output);
+        return success();
+      }
+      auto dstTensorTy = cast<RankedTensorType>(op.getResult().getType());
+      if (bestUseSipLoadStore(dstTensorTy)) {
+        // Small per-thread footprint: vector-load from shared via the Sip
+        // engine (the helper allocates the private dst buffer itself).
+        auto dstResTy = cast<MemRefType>(
+            getTypeConverter()->convertType(op.getResult().getType()));
+        output =
+            loadFromSharedMemVector(rewriter, srcVal, dstTensorTy, dstResTy,
+                                    lastUser, userAnalysis, replaced2Origin);
+      } else {
+        output = loadFromSharedMem(rewriter, tag, op.getResult().getType(),
+                                   srcVal, false, lastUser, firstUser,
+                                   userAnalysis, replaced2Origin);
+      }
       leaveTritionOp(rewriter, op.getOperation());
       rewriter.replaceOp(op, output);
       return success();
@@ -1295,28 +1399,11 @@ struct TTLocalLoadOpLowering
         srcVal = *staged;
       }
 
-      auto numElems = triton::gcu::getElemsPerThread(op.getType());
-      auto warpIds = getWarpIds(rewriter, loc, op.getType());
-      unsigned rank = cast<MemRefType>(srcVal.getType()).getRank();
-
-      SmallVector<OpFoldResult> offsets, sizes, strides;
-      for (unsigned i = 0; i < rank; ++i) {
-        Value offset = rewriter.create<arith::MulIOp>(
-            loc, rewriter.create<arith::ConstantIndexOp>(loc, numElems[i]),
-            warpIds[i]);
-        offsets.push_back(offset);
-        sizes.push_back(rewriter.getIndexAttr(numElems[i]));
-        strides.push_back(rewriter.getIndexAttr(1));
-      }
-
-      auto resultType =
-          cast<MemRefType>(getTypeConverter()->convertType(op.getType()));
-      auto subview = rewriter.create<memref::SubViewOp>(
-          loc, resultType, srcVal, offsets, sizes, strides);
+      auto output = loadFromSharedMemForDotOperand(
+          rewriter, op.getResult().getType(), srcVal);
 
       leaveTritionOp(rewriter, op.getOperation());
-      rewriter.replaceOp(op, subview.getResult());
-      return success();
+      rewriter.replaceOp(op, output);
     } else {
       op.dump();
       llvm::report_fatal_error(
@@ -1897,13 +1984,29 @@ struct TTMemDescIndexOpLowering
 
     auto indexValue = adaptor.getIndex();
 
-    auto strideValue = rewriter.create<arith::ConstantIntOp>(
-        loc, indexValue.getType(), strides[0]);
-    auto finalOffsetValue =
-        rewriter.create<arith::MulIOp>(loc, indexValue, strideValue);
-
     auto elemType = resultType.getElementType();
     auto bpe = elemType.getIntOrFloatBitWidth() / 8;
+
+    // A ping-pong slot index is usually a constant that never went through
+    // canonicalisation, e.g. `arith.subi %c1, %c1` or a folded `select`. Ask
+    // the resolver for the byte offset and let the view carry it statically
+    // instead of emitting the index -> stride -> byte arithmetic per view.
+    Value viewOffset;
+    if (auto constIndex = getConstantIndexValue(op.getIndex())) {
+      viewOffset = rewriter.create<arith::ConstantIndexOp>(
+          loc, *constIndex * strides[0] * bpe);
+    } else {
+      auto strideValue = rewriter.create<arith::ConstantIntOp>(
+          loc, indexValue.getType(), strides[0]);
+      auto finalOffsetValue =
+          rewriter.create<arith::MulIOp>(loc, indexValue, strideValue);
+      auto I8Offset =
+          rewriter.create<arith::MulIOp>(loc, finalOffsetValue,
+                                         rewriter.create<arith::ConstantIntOp>(
+                                             loc, indexValue.getType(), bpe));
+      viewOffset = rewriter.create<arith::IndexCastOp>(
+          loc, rewriter.getIndexType(), I8Offset);
+    }
 
     // Base pointer of the view's element 0: for a strided view source this
     // folds the view offset into the root allocation pointer
@@ -1914,19 +2017,13 @@ struct TTMemDescIndexOpLowering
         MemRefType::get({ShapedType::kDynamic}, rewriter.getI8Type());
     auto buffer1D = rewriter.create<gcu::PtrToMemRefOp>(loc, memType1D, ptr);
 
-    auto I8Offset = rewriter.create<arith::MulIOp>(
-        loc, finalOffsetValue,
-        rewriter.create<arith::ConstantIntOp>(loc, indexValue.getType(), bpe));
     auto bufferWithSpace = rewriter.create<memref::MemorySpaceCastOp>(
         loc,
         MemRefType::get({ShapedType::kDynamic}, rewriter.getI8Type(),
                         AffineMap{}, resultType.getMemorySpace()),
         buffer1D);
     auto output = rewriter.create<memref::ViewOp>(
-        loc, resultType, bufferWithSpace,
-        rewriter.create<arith::IndexCastOp>(loc, rewriter.getIndexType(),
-                                            I8Offset),
-        ValueRange{});
+        loc, resultType, bufferWithSpace, viewOffset, ValueRange{});
     leaveTritionOp(rewriter, op.getOperation());
     rewriter.replaceOp(op, output);
     return success();
@@ -1943,6 +2040,69 @@ static FailureOr<MemRefType> convertResultToMemRef(const TypeConverter &tc,
     return failure();
   return ty;
 }
+
+// tle.memdesc_alias %src {offset_bytes = N} : memdesc<...> -> memdesc<...>
+//   =>  ptr  = getMemRefBasePtr(src)            // source view base, folded
+//       buf  = gcu.ptr2memref(ptr) : memref<?xi8>
+//       out  = memref.view buf[N][] : <converted result memref>
+// The alias owns no storage: it is a descriptor-only view into the source
+// shared allocation at a static byte offset, so the result is re-based by
+// KernelMemAlloc together with the source.
+struct TleMemDescAliasLowering : SharedGenericConversionPattern {
+  TleMemDescAliasLowering(const TypeConverter &converter, MLIRContext *ctx,
+                          triton::gcu::FirstLastUserAnalysis &userAnalysis,
+                          std::map<Operation *, Operation *> &replaced2Origin,
+                          triton::gcu::DTETagPool &pTagPool)
+      : SharedGenericConversionPattern("tle.memdesc_alias", converter, ctx,
+                                       userAnalysis, replaced2Origin,
+                                       pTagPool) {}
+
+  LogicalResult
+  matchAndRewrite(Operation *op, ArrayRef<Value> operands,
+                  ConversionPatternRewriter &rewriter) const override {
+    if (op->getNumOperands() != 1 || op->getNumResults() != 1)
+      return failure();
+
+    enterTritionOp(rewriter, op);
+    if (pTagPool.isExistInMap(op)) {
+      pTagPool.releaseMap(op);
+    }
+
+    auto resultType = dyn_cast<MemRefType>(
+        getTypeConverter()->convertType(op->getResult(0).getType()));
+    if (!resultType)
+      return failure();
+    auto offsetAttr = op->getAttrOfType<IntegerAttr>("offset_bytes");
+    if (!offsetAttr)
+      return failure();
+
+    Value src = stripUnrealizedConversionCastOp(operands[0]);
+    if (!dyn_cast<MemRefType>(src.getType()))
+      return failure();
+
+    auto loc = op->getLoc();
+    // Element 0 of the source view. getMemRefBasePtr folds a source view's own
+    // offset into the root allocation pointer, so alias chains compose and the
+    // static byte offset below is added on top of them.
+    Value ptr = getMemRefBasePtr(rewriter, src);
+    auto i8Ty = rewriter.getI8Type();
+    auto buffer1D = rewriter.create<gcu::PtrToMemRefOp>(
+        loc, MemRefType::get({ShapedType::kDynamic}, i8Ty), ptr);
+    auto bufferWithSpace = rewriter.create<memref::MemorySpaceCastOp>(
+        loc,
+        MemRefType::get({ShapedType::kDynamic}, i8Ty, AffineMap{},
+                        resultType.getMemorySpace()),
+        buffer1D);
+    Value viewOffset =
+        rewriter.create<arith::ConstantIndexOp>(loc, offsetAttr.getInt());
+    Value output = rewriter.create<memref::ViewOp>(
+        loc, resultType, bufferWithSpace, viewOffset, ValueRange{});
+
+    leaveTritionOp(rewriter, op);
+    rewriter.replaceOp(op, output);
+    return success();
+  }
+};
 
 struct TTMemDescSubsliceOpLowering
     : SharedConversionPattern<triton::gpu::MemDescSubsliceOp> {
@@ -2200,7 +2360,8 @@ void mlir::triton::populateTTSmemOpToGCUPatterns(
                DesliceToLocalOpLowering>(converter, patterns.getContext(),
                                          userAnalysis, replaced2Origin,
                                          pTagPool);
-  patterns.add<TleExtractTileLowering, TleInsertTileLowering>(
-      converter, patterns.getContext(), userAnalysis, replaced2Origin,
-      pTagPool);
+  patterns.add<TleExtractTileLowering, TleInsertTileLowering,
+               TleMemDescAliasLowering>(converter, patterns.getContext(),
+                                        userAnalysis, replaced2Origin,
+                                        pTagPool);
 }

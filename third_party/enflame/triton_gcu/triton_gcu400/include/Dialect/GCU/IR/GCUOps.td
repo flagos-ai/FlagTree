@@ -484,15 +484,22 @@ def GCU_AllocDTEOp : GCU_Op<"alloc_dte", [MemoryEffects<[MemAlloc]>]> {
 
     An optional `masterThreadId` attribute specifies the master thread that owns
     this DTE context in a warp-specialized setting.
+
+    An optional `notifyPipeline` attribute marks a context whose async transfers
+    advance a pipeline on completion instead of being waited on. Such a context
+    is initialized connected to the pipeline's task node -- init(true) rather
+    than init() -- so the registered DTE notify reaches the pipe barrier.
   }];
   let arguments = (ins
-    OptionalAttr<I32Attr>:$masterThreadId
+    OptionalAttr<I32Attr>:$masterThreadId,
+    OptionalAttr<UnitAttr>:$notifyPipeline
   );
   let results = (outs GCU_DTEType:$dte);
   let assemblyFormat = "attr-dict `:` type($dte)";
   let builders = [
     OpBuilder<(ins "mlir::Type":$dte), [{
-      return build($_builder, $_state, dte, {});
+      return build($_builder, $_state, dte, ::mlir::IntegerAttr(),
+                   ::mlir::UnitAttr());
     }]>
   ];
 }
@@ -850,9 +857,17 @@ def GCU_MemsetAsyncOp : GCU_Op<"memset_async", [MemoryEffectsOpInterface]> {
   let description = [{
     `gcu.memset_async` set a value to a buffer.
   }];
-  let arguments = (ins GCU_DTEType:$dte, AnyMemRef:$dst, GCU_FpInt:$value);
-  let assemblyFormat = "$dte `,` $dst `,` $value attr-dict `:` type($dte) `,` type($dst) `,` type($value)";
+  let arguments = (ins GCU_DTEType:$dte, AnyMemRef:$dst, GCU_FpInt:$value, Optional<AnyType>:$pipeline);
+  let assemblyFormat = "$dte `,` $dst `,` $value (`,` `pipeline_` `=` $pipeline^)? attr-dict `:` type($dte) `,` type($dst) `,` type($value) (`,` type($pipeline)^)?";
   let hasVerifier = 1;
+  let builders = [
+    // Legacy signature without the optional `pipeline` operand (attached later
+    // when the DTE notifies its pipe).
+    OpBuilder<(ins "::mlir::Value":$dte, "::mlir::Value":$dst,
+                   "::mlir::Value":$value), [{
+      build($_builder, $_state, dte, dst, value, /*pipeline=*/::mlir::Value());
+    }]>
+  ];
   let extraClassDeclaration = [{
     void getEffects(
         SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>> &
@@ -897,14 +912,24 @@ def GCU_MemcpyAsyncOp : GCU_Op<"memcpy_async", [MemoryEffectsOpInterface]> {
 //
 // Slice Op
 //
-def GCU_SliceAsyncOp : GCU_Op<"slice_async", [MemoryEffectsOpInterface]> {
+def GCU_SliceAsyncOp : GCU_Op<"slice_async", [AttrSizedOperandSegments, MemoryEffectsOpInterface]> {
   let summary = "Slice";
   let description = [{
     `gcu.slice_async` slice a data from source to dst.
   }];
-  let arguments = (ins GCU_DTEType:$dte, AnyMemRef:$dst, AnyMemRef:$src, Variadic<I32>:$offsets, AnyType:$default_value);
-  let assemblyFormat = "$dte `,` $dst `,` $src `[` $offsets `]` `,` $default_value attr-dict `:` type($dte) `,` type($dst) `,` type($src) `,` type($default_value)";
+  let arguments = (ins GCU_DTEType:$dte, AnyMemRef:$dst, AnyMemRef:$src, Variadic<I32>:$offsets, AnyType:$default_value, Optional<AnyType>:$pipeline);
+  let assemblyFormat = "$dte `,` $dst `,` $src `[` $offsets `]` `,` $default_value (`,` `pipeline_` `=` $pipeline^)? attr-dict `:` type($dte) `,` type($dst) `,` type($src) `,` type($default_value) (`,` type($pipeline)^)?";
   let hasVerifier = 1;
+  let builders = [
+    // Legacy signature without the optional `pipeline` operand (attached later
+    // when the DTE notifies its pipe).
+    OpBuilder<(ins "::mlir::Value":$dte, "::mlir::Value":$dst,
+                   "::mlir::Value":$src, "::mlir::ValueRange":$offsets,
+                   "::mlir::Value":$default_value), [{
+      build($_builder, $_state, dte, dst, src, offsets, default_value,
+            /*pipeline=*/::mlir::Value());
+    }]>
+  ];
   let extraClassDeclaration = [{
     void getEffects(
         SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>> &
@@ -929,9 +954,20 @@ def GCU_SlicePadAsyncOp : GCU_Op<"slice_pad_async", [AttrSizedOperandSegments, M
   let description = [{
     `gcu.slice_pad_async` slice a data from source to dst with pad value.
   }];
-  let arguments = (ins GCU_DTEType:$dte, AnyMemRef:$dst, AnyMemRef:$src, Variadic<I32>:$offsets, Variadic<I32>:$slice_shape, AnyType:$pad_value);
-  let assemblyFormat = "$dte `,` $dst `,` $src `[` $offsets `]` `[` $slice_shape `]` `,` $pad_value attr-dict `:` type($dte) `,` type($dst) `,` type($src) `,` type($pad_value)";
+  let arguments = (ins GCU_DTEType:$dte, AnyMemRef:$dst, AnyMemRef:$src, Variadic<I32>:$offsets, Variadic<I32>:$slice_shape, AnyType:$pad_value, Optional<AnyType>:$pipeline);
+  let assemblyFormat = "$dte `,` $dst `,` $src `[` $offsets `]` `[` $slice_shape `]` `,` $pad_value (`,` `pipeline_` `=` $pipeline^)? attr-dict `:` type($dte) `,` type($dst) `,` type($src) `,` type($pad_value) (`,` type($pipeline)^)?";
   let hasVerifier = 1;
+  let builders = [
+    // Legacy signature without the optional `pipeline` operand (attached later
+    // when the DTE notifies its pipe).
+    OpBuilder<(ins "::mlir::Value":$dte, "::mlir::Value":$dst,
+                   "::mlir::Value":$src, "::mlir::ValueRange":$offsets,
+                   "::mlir::ValueRange":$slice_shape,
+                   "::mlir::Value":$pad_value), [{
+      build($_builder, $_state, dte, dst, src, offsets, slice_shape, pad_value,
+            /*pipeline=*/::mlir::Value());
+    }]>
+  ];
   let extraClassDeclaration = [{
     void getEffects(
         SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>> &
@@ -983,9 +1019,20 @@ def GCU_SliceDesliceAsyncOp : GCU_Op<"slice_deslice_async", [AttrSizedOperandSeg
   let description = [{
     `gcu.slice_deslice_async` slice_deslice a data from source to dst.
   }];
-  let arguments = (ins GCU_DTEType:$dte, AnyMemRef:$dst, AnyMemRef:$src, Variadic<I32>:$offsets, Variadic<I32>:$slice_shape, Variadic<I32>:$dst_offsets);
-  let assemblyFormat = "$dte `,` $dst `[` $offsets `]` `[` $slice_shape `]` `[` $dst_offsets `]` `,` $src attr-dict `:` type($dte) `,` type($dst) `,` type($src)";
+  let arguments = (ins GCU_DTEType:$dte, AnyMemRef:$dst, AnyMemRef:$src, Variadic<I32>:$offsets, Variadic<I32>:$slice_shape, Variadic<I32>:$dst_offsets, Optional<AnyType>:$pipeline);
+  let assemblyFormat = "$dte `,` $dst `[` $offsets `]` `[` $slice_shape `]` `[` $dst_offsets `]` `,` $src (`,` `pipeline_` `=` $pipeline^)? attr-dict `:` type($dte) `,` type($dst) `,` type($src) (`,` type($pipeline)^)?";
   let hasVerifier = 1;
+  let builders = [
+    // Legacy signature without the optional `pipeline` operand (attached later
+    // when the DTE notifies its pipe).
+    OpBuilder<(ins "::mlir::Value":$dte, "::mlir::Value":$dst,
+                   "::mlir::Value":$src, "::mlir::ValueRange":$offsets,
+                   "::mlir::ValueRange":$slice_shape,
+                   "::mlir::ValueRange":$dst_offsets), [{
+      build($_builder, $_state, dte, dst, src, offsets, slice_shape, dst_offsets,
+            /*pipeline=*/::mlir::Value());
+    }]>
+  ];
   let extraClassDeclaration = [{
     void getEffects(
         SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>> &
@@ -1062,9 +1109,19 @@ def GCU_SliceBroadcastAsyncOp : GCU_Op<"slice_broadcast_async", [AttrSizedOperan
   let description = [{
     `gcu.slice_broadcast_async` slice_broadcast a data from source to dst.
   }];
-  let arguments = (ins GCU_DTEType:$dte, AnyMemRef:$dst, AnyMemRef:$src, Variadic<I32>:$offsets, Variadic<I32>:$slice_shape);
-  let assemblyFormat = "$dte `,` $dst `,` $src `[` $offsets `]` `[` $slice_shape `]` attr-dict `:` type($dte) `,` type($dst) `,` type($src)";
+  let arguments = (ins GCU_DTEType:$dte, AnyMemRef:$dst, AnyMemRef:$src, Variadic<I32>:$offsets, Variadic<I32>:$slice_shape, Optional<AnyType>:$pipeline);
+  let assemblyFormat = "$dte `,` $dst `,` $src `[` $offsets `]` `[` $slice_shape `]` (`,` `pipeline_` `=` $pipeline^)? attr-dict `:` type($dte) `,` type($dst) `,` type($src) (`,` type($pipeline)^)?";
   let hasVerifier = 1;
+  let builders = [
+    // Legacy signature without the optional `pipeline` operand (attached later
+    // when the DTE notifies its pipe).
+    OpBuilder<(ins "::mlir::Value":$dte, "::mlir::Value":$dst,
+                   "::mlir::Value":$src, "::mlir::ValueRange":$offsets,
+                   "::mlir::ValueRange":$slice_shape), [{
+      build($_builder, $_state, dte, dst, src, offsets, slice_shape,
+            /*pipeline=*/::mlir::Value());
+    }]>
+  ];
   let extraClassDeclaration = [{
     void getEffects(
         SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>> &
@@ -1089,9 +1146,20 @@ def GCU_SliceTransposeAsyncOp : GCU_Op<"slice_transpose_async", [AttrSizedOperan
   let description = [{
     `gcu.slice_transpose_async` slice_transpose a data from source to dst.
   }];
-  let arguments = (ins GCU_DTEType:$dte, AnyMemRef:$dst, AnyMemRef:$src, Variadic<I32>:$offsets, Variadic<I32>:$layout, GCU_FpInt:$value);
-  let assemblyFormat = "$dte `,` $dst `,` $src `[` $offsets `]` `[` $layout `]` `,` $value attr-dict `:` type($dte) `,` type($dst) `,` type($src) `,` type($value)";
+  let arguments = (ins GCU_DTEType:$dte, AnyMemRef:$dst, AnyMemRef:$src, Variadic<I32>:$offsets, Variadic<I32>:$layout, GCU_FpInt:$value, Optional<AnyType>:$pipeline);
+  let assemblyFormat = "$dte `,` $dst `,` $src `[` $offsets `]` `[` $layout `]` `,` $value (`,` `pipeline_` `=` $pipeline^)? attr-dict `:` type($dte) `,` type($dst) `,` type($src) `,` type($value) (`,` type($pipeline)^)?";
   let hasVerifier = 1;
+  let builders = [
+    // Legacy signature without the optional `pipeline` operand (attached later
+    // when the DTE notifies its pipe).
+    OpBuilder<(ins "::mlir::Value":$dte, "::mlir::Value":$dst,
+                   "::mlir::Value":$src, "::mlir::ValueRange":$offsets,
+                   "::mlir::ValueRange":$layout,
+                   "::mlir::Value":$value), [{
+      build($_builder, $_state, dte, dst, src, offsets, layout, value,
+            /*pipeline=*/::mlir::Value());
+    }]>
+  ];
   let extraClassDeclaration = [{
     void getEffects(
         SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>> &
@@ -1936,16 +2004,86 @@ def GCU_MatMulOp : GCU_Op<"matmul", [MemoryEffectsOpInterface,
       D = A * B + C
     When useBias is zero (or bias is absent):
       D = A * B
+
+    The optional (l0p5_buf_id_A, l0p5_buf_id_B, sched_base) triple is filled in
+    by the frontend (TritonToGCU) for the hardware-MLI-scheduled GEMM path: the
+    L0.5 slot pair for this K stage and the MLI footprint-order batch ordinal
+    (round * numWarps + subThreadId).  When absent, the consumer lowers to the
+    legacy builtin without scheduling.
+
+    == GCU300 epilogue fusion ==
+
+    On GCU300 the op may carry an ORDERED epilogue that the convgen operator
+    generator folds into the same device kernel:
+
+      Y = elemws1...( Activation( elemws0...( A*B [+ bias] ) ) )
+
+      `epilogues`                 ordered list of #gcu.matmul_epilogue entries
+      `epilogueOperandSegments`   how many dynamic operands each entry consumes
+      `epilogueOperands`          the flattened dynamic operands, in order
+
+    Invariants (enforced by MatMulOp::verify):
+      elems(epilogues).size == elems(epilogueOperandSegments).size
+      epilogueOperands.size == sum(epilogueOperandSegments)
+      each segment is 0 or 1
+      at most 4 entries in total (Add/Mul count plus the single Activation)
+      an Activation must use mode `none`; Add/Mul must not
+      a `cube` entry carries `scalar` and consumes no operand
+
+    The backend turns every Element/Channel/Tensor operand into one `float*`
+    slot of the generated kernel; `cube` and the parameterless activations stay
+    compile-time constants.  See LowerGpuOpsToGCUOps.cpp for the mapping.
   }];
   let arguments = (ins AnyMemRef:$out, AnyMemRef:$lhs, AnyMemRef:$rhs, Optional<AnyMemRef>:$bias,
       Optional<I1>:$useBias,
+      Optional<I32>:$l0p5_buf_id_A,
+      Optional<I32>:$l0p5_buf_id_B,
+      Optional<I32>:$sched_base,
+      Variadic<AnyMemRef>:$epilogueOperands,
+      OptionalAttr<ArrayAttr>:$epilogues,
+      OptionalAttr<DenseI32ArrayAttr>:$epilogueOperandSegments,
       DefaultValuedAttr<GCU_InputPrecisionAttr, "::mlir::gcu::InputPrecision::IEEE">:$inputPrecision,
       UnitAttr:$rhsColumnMajor);
   let assemblyFormat = [{
-    $out `,` $lhs `,` $rhs (`,` $bias^)? (`use_bias` $useBias^)?  attr-dict `:`
-    type($out) `,` type($lhs) `,` type($rhs) (`,` type($bias)^)?
+    $out `,` $lhs `,` $rhs (`,` $bias^)? (`use_bias` $useBias^)?
+    (`sched` $l0p5_buf_id_A^ `,` $l0p5_buf_id_B `,` $sched_base)?
+    (`epilogue` $epilogues^ `,` $epilogueOperandSegments)?
+    (`epilogue_operands` $epilogueOperands^)?
+    attr-dict `:` type($out) `,` type($lhs) `,` type($rhs) (`,` type($bias)^)?
+    (`,` type($epilogueOperands)^)?
   }];
   let extraClassDeclaration = [{
+    /// Backward-compatible builder for the pre-epilogue signature.
+    ///
+    /// `epilogueOperands` is a variadic operand with no ODS default, so it has
+    /// to be supplied positionally; that removes the "trailing optionals"
+    /// overload the TritonToGCU frontends were calling, and they build a plain
+    /// matmul with no fused epilogue.  Forward both shapes they use -- operands
+    /// only, and operands plus the two pre-existing attributes -- to the
+    /// generated builders.  Going through the enum overload materialises the
+    /// `inputPrecision` default, which the attribute overload would leave null.
+    static void build(::mlir::OpBuilder &builder, ::mlir::OperationState &state,
+                      ::mlir::Value out, ::mlir::Value lhs, ::mlir::Value rhs,
+                      ::mlir::Value bias = {}, ::mlir::Value useBias = {},
+                      ::mlir::Value l0p5BufIdA = {},
+                      ::mlir::Value l0p5BufIdB = {},
+                      ::mlir::Value schedBase = {},
+                      ::mlir::gcu::InputPrecisionAttr inputPrecision = nullptr,
+                      ::mlir::UnitAttr rhsColumnMajor = nullptr) {
+      build(builder, state, out, lhs, rhs, bias, useBias, l0p5BufIdA, l0p5BufIdB,
+            schedBase, ::mlir::ValueRange{}, ::mlir::ArrayAttr{},
+            ::mlir::DenseI32ArrayAttr{},
+            inputPrecision ? inputPrecision.getValue()
+                           : ::mlir::gcu::InputPrecision::IEEE,
+            rhsColumnMajor != nullptr);
+    }
+
+    /// Number of epilogue entries, 0 when no fused epilogue is attached.
+    unsigned getNumEpilogues() {
+      auto attrs = getEpilogues();
+      return attrs ? static_cast<unsigned>(attrs->size()) : 0u;
+    }
+
     void getEffects(
         SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>> &
         effects) {
@@ -1955,6 +2093,12 @@ def GCU_MatMulOp : GCU_Op<"matmul", [MemoryEffectsOpInterface,
                            SideEffects::DefaultResource::get());
       effects.emplace_back(MemoryEffects::Write::get(), &getOperation()->getOpOperand(0),
                            SideEffects::DefaultResource::get());
+      // Legacy bias is read when present; the fused epilogue operands are read
+      // as well.  Without these the op would look side-effect free on those
+      // buffers and DCE could drop a producer.
+      for (OpOperand &operand : getEpilogueOperandsMutable())
+        effects.emplace_back(MemoryEffects::Read::get(), &operand,
+                             SideEffects::DefaultResource::get());
     }
   }];
   let hasVerifier = 1;
@@ -2458,6 +2602,124 @@ def GCU_ExternDeviceCallOp : GCU_Op<"extern_device_call",
         effects.emplace_back(MemoryEffects::Write::get());
         effects.emplace_back(MemoryEffects::Read::get());
       }
+    }
+  }];
+}
+
+//
+// Hardware MLI scheduler / L0.5 slot ops.
+//
+// Produced by the GCU "plan-hw-sched" pass (shared_fast_pipeline GEMM path) and
+// lowered by -convert-gpu-to-gcu into calls to the GCU builtins.  They model
+// the software-managed L0.5 slot rotation and the HW MLI footprint-order
+// scheduler:
+//   gcu.l0p5_inv        -> tops_l0p5_inv(buf_id, count)
+//   gcu.l0p5_clear      -> tops_l0p5_clear(buf_id)
+//   gcu.enable_hw_sched -> tops_enable_hw_sched(threshold)
+//   gcu.reset_hw_sched  -> tops_reset_hw_sched()
+//
+def GCU_L0P5InvOp
+    : GCU_Op<"l0p5_inv", [MemoryEffectsOpInterface]> {
+  let summary = "Invalidate an L0.5 slot and declare its consumer count";
+
+  let description = [{
+    `gcu.l0p5_inv` invalidates the L0.5 operand buffer identified by `buf_id`
+    and records that `count` consumers will read it before it may be refilled.
+    Emitted once per K stage, before the matmul that consumes the new operands.
+
+    Example:
+    ```mlir
+    gcu.l0p5_inv %slot, %num_warps : i32
+    ```
+  }];
+
+  let arguments = (ins I32:$buf_id, I32:$count);
+  let assemblyFormat = "$buf_id `,` $count attr-dict `:` type($buf_id)";
+
+  let extraClassDeclaration = [{
+    void getEffects(
+        SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>> &
+        effects) {
+      effects.emplace_back(MemoryEffects::Write::get(),
+                           SideEffects::DefaultResource::get());
+    }
+  }];
+}
+
+def GCU_L0P5ClearOp : GCU_Op<"l0p5_clear", [MemoryEffectsOpInterface]> {
+  let summary = "Reset one L0.5 slot's residual consumer counter";
+
+  let description = [{
+    `gcu.l0p5_clear` resets the consumer counter of an L0.5 slot to zero so a
+    kernel does not inherit residual state from the previous launch.
+
+    Example:
+    ```mlir
+    gcu.l0p5_clear %slot : i32
+    ```
+  }];
+
+  let arguments = (ins I32:$buf_id);
+  let assemblyFormat = "$buf_id attr-dict `:` type($buf_id)";
+
+  let extraClassDeclaration = [{
+    void getEffects(
+        SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>> &
+        effects) {
+      effects.emplace_back(MemoryEffects::Write::get(),
+                           SideEffects::DefaultResource::get());
+    }
+  }];
+}
+
+def GCU_EnableHwSchedOp : GCU_Op<"enable_hw_sched", [MemoryEffectsOpInterface]> {
+  let summary = "Enable the hardware MLI footprint-order scheduler";
+
+  let description = [{
+    `gcu.enable_hw_sched` enables the HW MLI ring scheduler with the given
+    footprint-order threshold.  Must be executed by every sub-thread; emitted
+    after the shared pipeline initialization.
+
+    Example:
+    ```mlir
+    gcu.enable_hw_sched %threshold : i32
+    ```
+  }];
+
+  let arguments = (ins I32:$threshold);
+  let assemblyFormat = "$threshold attr-dict `:` type($threshold)";
+
+  let extraClassDeclaration = [{
+    void getEffects(
+        SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>> &
+        effects) {
+      effects.emplace_back(MemoryEffects::Write::get(),
+                           SideEffects::DefaultResource::get());
+    }
+  }];
+}
+
+def GCU_ResetHwSchedOp : GCU_Op<"reset_hw_sched", [MemoryEffectsOpInterface]> {
+  let summary = "Reset/drain the hardware MLI footprint-order scheduler";
+
+  let description = [{
+    `gcu.reset_hw_sched` clears the HW MLI footprint-order state before the
+    kernel returns, so the next launch starts from a quiescent scheduler.
+
+    Example:
+    ```mlir
+    gcu.reset_hw_sched
+    ```
+  }];
+
+  let assemblyFormat = "attr-dict";
+
+  let extraClassDeclaration = [{
+    void getEffects(
+        SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>> &
+        effects) {
+      effects.emplace_back(MemoryEffects::Write::get(),
+                           SideEffects::DefaultResource::get());
     }
   }];
 }

@@ -1,0 +1,58 @@
+// Copyright 2026 Enflame. All Rights Reserved.
+// TLE-Raw TOPS Backend: efshmem allgather-GEMM -- device side.
+//
+// Port of tutorials/tle/raw/nvshmem/02-allgather-gemm/ag-gemm-device.cu.
+// Only the nvshmem* -> efshmem* rename plus the enum values are needed; the
+// declarations are spelled out here (like the CUDA example does) because the
+// efshmem public headers do not expose the *_block variants even though the
+// symbols live in libefshmem_device.bc.
+
+#include <stddef.h>
+#include <stdint.h>
+
+extern "C" __device__ uint64_t efshmem_signal_wait_until(uint64_t *sig_addr,
+                                                         int cmp,
+                                                         uint64_t cmp_val);
+// __threadfence_system() is "not implemented" on gcu400 (it expands to
+// __tops_assert(0)). efshmem_fence() is the supported equivalent: it emits the
+// transport fence (IBGDA/RDMA) plus llvm.tcle.fence, so prior writes are
+// ordered before the ready flag a peer will read.
+extern "C" __device__ void efshmem_fence();
+extern "C" __device__ void
+efshmemx_putmem_signal_block(void *dest, const void *source, size_t bytes,
+                             uint64_t *sig_addr, uint64_t signal, int sig_op,
+                             int pe);
+
+enum {
+  EFSHMEM_CMP_GE = 5,     // device_host_transport/efshmem_constants.h
+  EFSHMEM_SIGNAL_SET = 9, // EFSHMEMI_AMO_SIGNAL_SET
+};
+
+extern "C" __device__ __attribute__((always_inline)) void
+ag_mark_local_ready(__attribute__((address_space(1))) uint64_t *ready,
+                    int rank) {
+  if (subThreadIdx.x == 0) {
+    efshmem_fence();
+    ready[rank] = 1;
+  }
+  __syncsubthreads();
+}
+
+extern "C" __device__ __attribute__((always_inline)) void
+ag_wait_ready(__attribute__((address_space(1))) uint64_t *ready,
+              int signal_index) {
+  if (subThreadIdx.x == 0) {
+    efshmem_signal_wait_until(ready + signal_index, EFSHMEM_CMP_GE, 1);
+  }
+  __syncsubthreads();
+}
+
+extern "C" __device__ __attribute__((always_inline)) void
+ag_putmem_signal_block(__attribute__((address_space(1))) void *dest,
+                       __attribute__((address_space(1))) const void *source,
+                       size_t bytes,
+                       __attribute__((address_space(1))) uint64_t *sig_addr,
+                       uint64_t signal, int peer) {
+  efshmemx_putmem_signal_block(dest, source, bytes, sig_addr, signal,
+                               EFSHMEM_SIGNAL_SET, peer);
+}

@@ -1,0 +1,55 @@
+// Copyright 2026 Enflame. All Rights Reserved.
+// TLE-Raw TOPS Backend: efshmem GEMM all-reduce -- device side.
+//
+// Port of tutorials/tle/raw/nvshmem/03-gemm-allreduce/gemm-ar-device.cu.
+//
+// CUDA-only pieces that are *not* carried over:
+//   * multimem.ld_reduce / multimem.st PTX  (the --use-multimem path)
+//   * cp.async.bulk.wait_group.read  (there is no cp.async here; the Triton
+//     producer finishes its stores before calling mark_tile_ready)
+//   * st.release.sys / ld.acquire.sys PTX  -> efshmem_fence() + volatile
+//     loads/stores. gcu400 has no __threadfence_system() (it asserts
+//     "not implemented"); efshmem_fence() is the supported fence and also
+//     covers the IBGDA transport when the peers are on another node.
+
+#include <stdint.h>
+
+extern "C" __device__ void efshmem_fence();
+
+extern "C" __device__ __attribute__((always_inline)) void
+ar_mark_tile_ready(__attribute__((address_space(1))) uint64_t *ready,
+                   int tile_id, int rank, int num_tiles, uint64_t epoch) {
+  __syncsubthreads();
+  if (subThreadIdx.x == 0) {
+    efshmem_fence();
+    int offset = rank * num_tiles + tile_id;
+    *((volatile __attribute__((address_space(1))) uint64_t *)(ready + offset)) =
+        epoch;
+  }
+}
+
+extern "C" __device__ __attribute__((always_inline)) void
+ar_wait_tile_ready(__attribute__((address_space(1)))
+                   const int32_t *peer_ready_ptrs,
+                   int world_size, int tile_id, int num_tiles, uint64_t epoch) {
+  // The table holds (lo, hi) int32 pairs per peer: GCU tensors cannot carry
+  // 64-bit integers, so the host packs the addresses and the device rebuilds
+  // them here.
+  // threadDim.x is num_warps on gcu400; stride so world_size > num_warps
+  // (up to 8 PEs on one node) still waits on every peer.
+  for (int peer = subThreadIdx.x; peer < world_size; peer += threadDim.x) {
+    uint32_t peer_hi = static_cast<uint32_t>(peer_ready_ptrs[2 * peer + 1]);
+    uint32_t peer_lo = static_cast<uint32_t>(peer_ready_ptrs[2 * peer]);
+    uint64_t peer_base_addr =
+        (static_cast<uint64_t>(peer_hi) << 32) | peer_lo;
+    __attribute__((address_space(1))) const uint64_t *peer_ready =
+        (__attribute__((address_space(1))) const uint64_t *)peer_base_addr;
+    __attribute__((address_space(1))) const uint64_t *slot =
+        peer_ready + peer * num_tiles + tile_id;
+    while (*((volatile __attribute__((address_space(1)))
+              const uint64_t *)slot) < epoch) {
+    }
+    efshmem_fence();
+  }
+  __syncsubthreads();
+}

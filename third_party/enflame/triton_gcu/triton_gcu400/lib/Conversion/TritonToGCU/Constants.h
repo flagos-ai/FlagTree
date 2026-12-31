@@ -37,8 +37,7 @@ const char *const kConstancy = "Constancy";
 constexpr static int64_t OACC_F32_LENGTH = 128; // 128 elements for float32
 constexpr static int64_t OACC_MAX_NUM = 192;
 constexpr static int64_t GEMM_MIN_M = 32; // minimum M for gemm instructions
-
-constexpr static char kGcuSinkImplicitDef[] = "gcu.sink_implicit_def";
+constexpr static unsigned kVectorLdStLimit = 4 * 1024;
 constexpr static char kTotalNumWarps[] = "ttg.total-num-warps";
 constexpr static char kNumWarps[] = "ttg.num-warps";
 constexpr static char kAccReuseCandidate[] = "acc_reuse_candidate";
@@ -87,6 +86,8 @@ constexpr static char kTleResultInSmemTile[] = "tle_use_smem_tile";
 // "This result must live in a memref.alloca": vector.load/vector.store path
 // instead of the memref.alloc tar_load/tar_store path.
 constexpr static char kTleResultInAlloca[] = "tle_use_alloca";
+
+constexpr static char kCopyGlobalToLocalId[] = "ttgcu.copy_id";
 
 // Set (DenseI32ArrayAttr) on the shared-tag memref alloc: the tag indices whose
 // DTE notifies its pipeline on completion, so the backend binds those DTE slots

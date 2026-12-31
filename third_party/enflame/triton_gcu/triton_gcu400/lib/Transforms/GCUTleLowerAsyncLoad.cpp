@@ -127,8 +127,9 @@ public:
     auto copyAsync = builder.create<ttgcu::CopyGlobalToLocalOp>(
         loadOp.getLoc(), loadOp.getPtr(), loadOp.getShape(),
         loadOp.getStrides(), loadOp.getOffsets(), localAllocOp,
-        loadOp.getDefaultValue(), loadOp.getOrderHint(),
-        loadOp.getBroadcastDims(), loadOp.getOffsetsAreDst());
+        loadOp.getDefaultValue(), /*pipeline=*/Value(), /*stage=*/Value(),
+        loadOp.getOrderHint(), loadOp.getBroadcastDims(),
+        loadOp.getOffsetsAreDst());
 
     copyAsync->setAttr(kLoadAsync, builder.getBoolAttr(true));
 

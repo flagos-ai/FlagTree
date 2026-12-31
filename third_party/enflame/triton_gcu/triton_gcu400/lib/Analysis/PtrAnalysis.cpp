@@ -26,6 +26,7 @@
 #include "Dialect/TritonGCU/IR/TritonGCUDialect.h"
 
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
+#include "mlir/IR/Dominance.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "llvm/ADT/DenseSet.h"
@@ -222,8 +223,10 @@ bool isZeroStride(OpBuilder &builder, Location loc, const OpFoldResult ofr) {
       assert(argIndex < forOp.getInitArgs().size());
 
       auto initArg = forOp.getInitArgs()[argIndex];
-      if (auto constOp =
-              dyn_cast<arith::ConstantIndexOp>(initArg.getDefiningOp())) {
+      // The init arg can be a block argument (e.g. a kernel argument), which
+      // has no defining op; treat that as a non-constant stride.
+      if (auto constOp = dyn_cast_or_null<arith::ConstantIndexOp>(
+              initArg.getDefiningOp())) {
         return constOp.value() == 0;
       }
     }
@@ -489,8 +492,13 @@ void PtrAnalysis::visitBlockArgument(
     PtrState &state, llvm::SmallDenseMap<Value, PtrState> &knownPtrs) {
   assert(state.isEmpty());
 
-  assert(!isa<scf::ForOp>(blockArg.getOwner()->getParentOp()));
-  assert(!isa<scf::WhileOp>(blockArg.getOwner()->getParentOp()));
+  // A scalar pointer carried by a loop is a valid opaque base: the DMA access
+  // is materialised inside the loop body, where the block argument already
+  // holds this iteration's pointer.  Pointer tiles (tensors) must be folded
+  // by rewriteForOp/rewriteWhileOp before reaching this point.
+  assert((!isa<scf::ForOp, scf::WhileOp>(blockArg.getOwner()->getParentOp()) ||
+          isa<triton::PointerType>(blockArg.getType())) &&
+         "unexpected pointer tile as a loop block argument");
 
   // Resolve redundant block arguments (single-predecessor blocks) to their
   // incoming values. This prevents dangling Value references when Region
@@ -2441,23 +2449,53 @@ static Value traceToBlockArg(Value v) {
   return nullptr;
 }
 
+// PtrState keeps offsets/strides as i64 since TR-69371 (4GB+ addressing), but
+// the stride-0 guard still compared them as i32.  Normalize every scalar
+// stride to i64 so the cmp/rem below never mix widths and never build an
+// `arith.index_cast` on a non-index operand (which fails the verifier).
+// Returns a null Value when the input is not a scalar integer - callers skip
+// such strides.
+static Value normalizeStrideToI64(OpBuilder &builder, Location loc, Value v) {
+  Type ty = v.getType();
+  if (auto intTy = dyn_cast<IntegerType>(ty)) {
+    unsigned width = intTy.getWidth();
+    if (width == 64)
+      return v;
+    if (width < 64)
+      return builder.create<arith::ExtSIOp>(loc, builder.getI64Type(), v);
+    return builder.create<arith::TruncIOp>(loc, builder.getI64Type(), v);
+  }
+  if (isa<IndexType>(ty))
+    return builder.create<arith::IndexCastOp>(loc, builder.getI64Type(), v);
+  return Value();
+}
+
 Value CheckStrideRatio(OpBuilder builder, Location loc,
-                       SmallVector<SmallVector<Operation *>> &strideRatioOps) {
+                       SmallVector<SmallVector<Operation *>> &strideRatioOps,
+                       DominanceInfo &dom, Operation *anchor) {
   Value CheckCondition = builder.create<arith::ConstantIntOp>(loc, 1, 1);
   for (auto ratioOps : strideRatioOps) {
     SmallVector<Value> strides;
     for (auto strideOp : ratioOps) {
+      Value stride;
       if (auto blockArg = traceToBlockArg(strideOp->getResult(0))) {
-        if (isa<IntegerType>(blockArg.getType())) {
-          strides.push_back(blockArg);
-        }
-      } else if (dyn_cast<arith::ConstantOp>(strideOp)) {
-        auto constStride = cast<arith::ConstantOp>(strideOp);
-        strides.push_back(builder.create<arith::IndexCastOp>(
-            loc, builder.getI32Type(), constStride.getResult()));
+        if (isa<IntegerType>(blockArg.getType()))
+          stride = blockArg;
+      } else if (auto constStride = dyn_cast<arith::ConstantOp>(strideOp)) {
+        stride = constStride.getResult();
       }
+      if (!stride)
+        continue;
+      // The guard is built at the function entry (after the temporary
+      // condition).  Strides carried by a nested region (e.g. an scf.for
+      // iter_arg) cannot be referenced there, so leave them out instead of
+      // building an op that does not dominate its use.
+      if (!dom.dominates(stride, anchor))
+        continue;
+      if (Value normalized = normalizeStrideToI64(builder, loc, stride))
+        strides.push_back(normalized);
     }
-    auto zero = builder.create<arith::ConstantIntOp>(loc, 0, 32);
+    auto zero = builder.create<arith::ConstantIntOp>(loc, 0, 64);
     for (size_t i = 0; i < strides.size(); ++i) {
       for (size_t j = i + 1; j < strides.size(); ++j) {
         // auto cmp = builder.create<arith::CmpIOp>(loc,
@@ -2505,10 +2543,18 @@ void PtrAnalysis::postProcessEntry(ModuleOp &moduleOp, Value &condition,
     Block &funcBlock = funcOp.getBody().front();
     OpBuilder builder(&funcBlock, funcBlock.begin());
     Location loc = funcOp.getLoc();
-    builder.setInsertionPointAfter(condition.getDefiningOp());
+    Operation *anchor = condition.getDefiningOp();
+    // preProcessEntry keeps only the last cloned function's condition; for a
+    // multi-function module the anchor lives in another function and cannot
+    // be extended from here.
+    if (!anchor ||
+        anchor->getParentOfType<triton::FuncOp>() != funcOp.getOperation())
+      return;
+    builder.setInsertionPointAfter(anchor);
+    DominanceInfo dom(funcOp);
     Value trueCondition = builder.create<arith::ConstantIntOp>(loc, 1, 1);
     Value falseCondition = builder.create<arith::ConstantIntOp>(loc, 0, 1);
-    auto zero = builder.create<arith::ConstantIntOp>(loc, 0, 32);
+    auto zero = builder.create<arith::ConstantIntOp>(loc, 0, 64);
     if (!bStaticCondition) {
       condition.replaceAllUsesWith(falseCondition);
     } else {
@@ -2537,11 +2583,11 @@ void PtrAnalysis::postProcessEntry(ModuleOp &moduleOp, Value &condition,
         for (auto ratioOps : strideRatioOps) {
           for (auto strideOp : ratioOps) {
             if (auto blockArg = traceToBlockArg(strideOp->getResult(0))) {
-              if (isa<IntegerType>(blockArg.getType())) {
-                auto castArg = blockArg;
-                if (blockArg.getType() != builder.getI32Type())
-                  castArg = builder.create<arith::IndexCastOp>(
-                      loc, builder.getI32Type(), blockArg);
+              if (isa<IntegerType>(blockArg.getType()) &&
+                  dom.dominates(blockArg, anchor)) {
+                auto castArg = normalizeStrideToI64(builder, loc, blockArg);
+                if (!castArg)
+                  continue;
                 auto curCondition = builder.create<arith::CmpIOp>(
                     loc, arith::CmpIPredicate::sgt, castArg, zero);
                 newCondition = builder.create<arith::AndIOp>(loc, newCondition,
@@ -2550,7 +2596,8 @@ void PtrAnalysis::postProcessEntry(ModuleOp &moduleOp, Value &condition,
             }
           }
         }
-        auto checkValue = CheckStrideRatio(builder, loc, strideRatioOps);
+        auto checkValue =
+            CheckStrideRatio(builder, loc, strideRatioOps, dom, anchor);
         newCondition =
             builder.create<arith::AndIOp>(loc, newCondition, checkValue);
       }

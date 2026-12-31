@@ -267,4 +267,86 @@ def GCU_ESLAtomicOpTypeAttr : I32EnumAttr<
     let cppNamespace = "::mlir::gcu";
 }
 
+//===----------------------------------------------------------------------===//
+// GCU300 MatMul epilogue.
+//
+// A GCU300 `gcu.matmul` may carry an ORDERED epilogue that the convgen
+// operator generator folds into the SAME device kernel (one instruction
+// stream, no extra kernel launch, no round-trip through memory):
+//
+//   Y = elemws1...( Activation( elemws0...( A*B [+ legacy bias] ) ) )
+//
+// Each entry of the ordered list is one of
+//   * an elementwise Add/Mul with a shape mode
+//       Element -> operand has exactly the output shape
+//       Channel -> operand has exactly N elements (output's last dim)
+//       Tensor  -> operand is a single element read at run time
+//       Cube    -> compile-time scalar, carried in `scalar`, NO operand
+//   * the single Activation, which must use mode `None`.
+//
+// `scalar` is meaningful for `Cube` and for the parameterised activations
+// LeakyRelu / PRelu (FP32 alpha).
+//===----------------------------------------------------------------------===//
+
+def GCU_MatmulEpilogueCode : I32EnumAttr<
+    "MatmulEpilogueCode",
+    "opcode of one entry in a GCU300 MatMul epilogue",
+    [
+      I32EnumAttrCase<"Add", 0, "add">,
+      I32EnumAttrCase<"Mul", 1, "mul">,
+      I32EnumAttrCase<"Relu", 2, "relu">,
+      I32EnumAttrCase<"Relu6", 3, "relu6">,
+      I32EnumAttrCase<"LeakyRelu", 4, "leaky_relu">,
+      I32EnumAttrCase<"PRelu", 5, "prelu">,
+      I32EnumAttrCase<"Softplus", 6, "softplus">,
+      I32EnumAttrCase<"Sigmoid", 7, "sigmoid">,
+      I32EnumAttrCase<"Gelu", 8, "gelu">,
+      I32EnumAttrCase<"Tanh", 9, "tanh">,
+      I32EnumAttrCase<"Swish", 10, "swish">,
+      I32EnumAttrCase<"Exp", 11, "exp">,
+      I32EnumAttrCase<"Lnx", 12, "lnx">,
+      I32EnumAttrCase<"Rec", 13, "rec">,
+      I32EnumAttrCase<"Rsqrt", 14, "rsqrt">,
+      I32EnumAttrCase<"Sinx", 15, "sinx">
+    ]> {
+  let cppNamespace = "::mlir::gcu";
+}
+
+def GCU_MatmulEpilogueMode : I32EnumAttr<
+    "MatmulEpilogueMode",
+    "shape mode of one entry in a GCU300 MatMul epilogue",
+    [
+      I32EnumAttrCase<"None", 0, "none">,
+      I32EnumAttrCase<"Element", 1, "element">,
+      I32EnumAttrCase<"Channel", 2, "channel">,
+      I32EnumAttrCase<"Tensor", 3, "tensor">,
+      I32EnumAttrCase<"Cube", 4, "cube">
+    ]> {
+  let cppNamespace = "::mlir::gcu";
+}
+
+def GCU_MatmulEpilogueAttr : GCU_Attr<"MatmulEpilogue", "matmul_epilogue"> {
+  let summary = "One ordered entry of a GCU300 MatMul epilogue";
+  let description = [{
+    `code`  : Add / Mul / an Activation.
+    `mode`  : how the operand shape is derived (None for an Activation).
+    `scalar`: FP32 value for Cube; FP32 alpha for LeakyRelu / PRelu.
+
+    Dynamic operands are NOT addressed here: they are consumed in order from
+    `gcu.matmul`'s `epilogueOperands`, one per entry whose mode is Element,
+    Channel or Tensor (see `epilogueOperandSegments`).
+  }];
+  let parameters = (ins
+    EnumParameter<GCU_MatmulEpilogueCode>:$code,
+    EnumParameter<GCU_MatmulEpilogueMode>:$mode,
+    OptionalParameter<"::mlir::FloatAttr">:$scalar
+  );
+  // Hand-written parser/printer (implemented in Dialect.cpp) instead of
+  // `struct(params)`: the generated parse() leaves its `FailureOr` locals for
+  // the required enum parameters looking uninitialised to GCC, which trips
+  // -Werror=maybe-uninitialized on the generated file.  The textual form is
+  // unchanged: <code = add, mode = element[, scalar = 5.0e-01 : f32]>.
+  let hasCustomAssemblyFormat = 1;
+}
+
 #endif // GCU_ATTR_DEFS

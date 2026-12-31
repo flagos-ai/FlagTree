@@ -29,6 +29,7 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/AffineMap.h"
 #include "mlir/IR/Builders.h"
@@ -48,6 +49,7 @@
 #include "mlir/Transforms/DialectConversion.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 
@@ -68,9 +70,24 @@ struct TagInfo {
   mlir::Value idx;
   bool isShared;
 
+  /// True when this tag's DTE transfer notifies the pipeline on completion (a
+  /// pipelined copy whose pipe is cluster-scoped / Workgroup) instead of being
+  /// waited on. A cluster-scoped pipe slot is filled by a DTE copy into a peer
+  /// CTA's buffer, and that copy's completion advances the pipe barrier itself,
+  /// so no explicit completion wait may be created for it -- the consumer's
+  /// pipeline wait is what orders the data.
+  ///
+  /// Carried on the tag rather than as a local bool at the one lowering that
+  /// happens to know the pipe, so that every wait site (WaitGcuLoadStore and
+  /// anything reachable from a tag handed to a helper) can suppress its wait
+  /// without re-deriving it from the op.
+  bool notifyPipeline = false;
+
   TagInfo() = default;
-  TagInfo(mlir::Value tag, mlir::Value idx, bool isShared)
-      : tag(tag), idx(idx), isShared(isShared) {}
+  TagInfo(mlir::Value tag, mlir::Value idx, bool isShared,
+          bool notifyPipeline = false)
+      : tag(tag), idx(idx), isShared(isShared), notifyPipeline(notifyPipeline) {
+  }
   TagInfo(const TagInfo &other) = default;
   TagInfo(TagInfo &&other) = default;
 
@@ -78,6 +95,10 @@ struct TagInfo {
   TagInfo &operator=(TagInfo &&other) = default;
 
   bool isSharedTag() const { return isShared; }
+
+  /// Whether a completion wait must be suppressed for this tag.
+  bool notifiesPipeline() const { return notifyPipeline; }
+  void setNotifyPipeline(bool value) { notifyPipeline = value; }
 
   bool isAsync() const {
     auto op = idx.getDefiningOp();
@@ -120,6 +141,16 @@ public:
   TagInfo getSharedSyncTagInfo(mlir::Operation *op);
   TagInfo tryGetSharedAsyncTagInfo(mlir::Operation *op);
 
+  /// reserveSharedTagRun keyed by the copy's unique id: the replicas of one
+  /// logical copy_global_to_local (split per producer_commit by
+  /// TritonGCUInsertProducerFences) share a single run. -1 if no run fits.
+  int32_t reserveSharedTagRunForId(int32_t id, int32_t count);
+
+  /// Mark the shared-tag run [base, base+count) as notify-pipeline DTEs (their
+  /// completion advances a pipe barrier). Baked into the shared-tag alloc's
+  /// kNotifyPipelineTags attribute by updateUsedSize.
+  void markNotifyTagRun(int32_t base, int32_t count);
+
   void setMap(Operation *op, TagInfo tagInfo);
   bool isExistInMap(Operation *op) const;
   void releaseMap(Operation *op);
@@ -136,6 +167,9 @@ public:
 
   void setPrivateFuncNameMap(Operation *op, int argNum);
   void setSharedFuncNameMap(Operation *op, int argNum);
+
+private:
+  int32_t reserveSharedTagRun(int32_t count);
 
 private:
   /// tt.load.async attribute is true, use async shared tag.
@@ -162,6 +196,12 @@ private:
   /// before the operation, we can release corresponding tag.
   llvm::DenseMap<Operation *, std::vector<TagInfo>> op2TagInfoMap;
 
+  /// copy id -> base of the shared-tag run reserved for its replicas.
+  llvm::DenseMap<int32_t, int32_t> copyIdToTagBase;
+
+  /// shared-tag indices whose DTE notifies its pipeline (kNotifyPipelineTags).
+  std::vector<int32_t> notifyTagIndices;
+
   /// All tags locate at callee func's argument.
   llvm::DenseMap<llvm::StringRef, int32_t> pTagsArgPosMap;
   llvm::DenseMap<llvm::StringRef, int32_t> sTagsArgPosMap;
@@ -180,12 +220,19 @@ bool isZeroCopyOp(Operation *op);
 
 int32_t getMasterThreadId(Operation *op, int32_t defaultWarpId = 0);
 int32_t getMasterThreadId(Region *region, int32_t defaultWarpId = 0);
+int32_t getNumWarpsForRegion(Region *region, int32_t kernelNumWarps);
 void captureValuesToWarpSpecializeOp(Operation *entryFunc, Value capture);
 Value getShareDTETag(OpBuilder &builder, Operation *op);
 DenseSet<unsigned> getSlicedAxies(Type type);
 SmallVector<Value, 4> getWarpIds(OpBuilder &builder, Location loc, Type type);
 SmallVector<Value, 4> getElemsPerThread(OpBuilder &builder, Location loc,
                                         Type type);
+bool isOnlyHighestDimSplit(ArrayRef<unsigned> warpsPerCTA);
+/// Returns true when the layout does not distribute the tensor across
+/// threads/warps: each thread's chunk covers the whole logical shape, so the
+/// lowered private buffer is one contiguous alias of the tensor regardless of
+/// the layout kind (blocked, slice, ...).
+bool isUndistributed(RankedTensorType type);
 bool isMustAliasOp(OpOperand &use);
 
 mlir::Operation *
@@ -211,7 +258,7 @@ void leaveTritionOp(ConversionPatternRewriter &rewriter, Operation *ttParent);
 void doMemFence(OpBuilder &rewriter, Operation *op);
 
 void doMemsetConfig(OpBuilder &rewriter, Location loc, Value output, Value v,
-                    triton::gcu::TagInfo tag);
+                    triton::gcu::TagInfo tag, Value pipeline = Value());
 
 void doMemset(OpBuilder &rewriter, triton::gcu::TagInfo tag, Operation *op,
               Value output, Value v, int totalNumElems);
@@ -223,8 +270,7 @@ Value loadFromSharedMem(OpBuilder &builder, triton::gcu::TagInfo tag, Type type,
                         std::pair<Operation *, int> lastTTUser,
                         std::pair<Operation *, int> firstTTUser,
                         triton::gcu::FirstLastUserAnalysis &userAnalysis,
-                        std::map<Operation *, Operation *> &replaced2Origin,
-                        bool useSubView = false);
+                        std::map<Operation *, Operation *> &replaced2Origin);
 Value CopyFromSharedMem(OpBuilder &builder, triton::gcu::TagInfo tag, Type type,
                         Value buffer, bool onlyThread0,
                         std::pair<Operation *, int> lastTTUser,
@@ -258,11 +304,29 @@ Value loadFromSharedMemVector(
     OpBuilder &builder, Value sharedBuf, RankedTensorType dstType,
     MemRefType dstResTy, std::pair<Operation *, int> lastUser,
     triton::gcu::FirstLastUserAnalysis &userAnalysis,
-    std::map<Operation *, Operation *> &replaced2Origin,
-    bool useSubView = false);
+    std::map<Operation *, Operation *> &replaced2Origin);
 
 MemRefType getMemRefTypeFromSharedMem(RankedTensorType tType, Type elemType);
+// Heuristic: prefer the Sip vector load/store engine for a tensor whose
+// per-thread footprint is small and whose outer dims span few rows/chunks.
+bool bestUseSipLoadStore(RankedTensorType tensorTy);
 
+// Build a per-warp view of `baseMemRef` (shared or distributed) typed as the
+// per-thread memref of `dstTensorTy`: fold the per-warp offset into the base
+// address and wrap it into a memref::ViewOp.
+Value createPerWarpView(OpBuilder &rewriter, Location loc, Value baseMemRef,
+                        RankedTensorType dstTensorTy);
+
+// Cast a shared buffer (addr 2) to a generic (addr 0) per-thread memref view
+// of the distributed `dstType` without data movement: reinterpret the buffer
+// at the per-thread shape within the shared space, then memory-space cast.
+Value castFromSharedMem(OpBuilder &rewriter, Location loc, Value sharedSrc,
+                        RankedTensorType dstType);
+
+// Return a per-warp subview of `sharedBuffer` typed for the distributed
+// `type` (used for dot operands loaded from shared memory).
+Value loadFromSharedMemForDotOperand(OpBuilder builder, Type type,
+                                     Value sharedBuffer);
 // ---------------------------------------------------------------------------
 // TLE memory-space hint helpers (tle.gpu.memory_space).
 // See Constants.h for the marker attributes.
@@ -287,6 +351,54 @@ Value getSharedTileWarpView(OpBuilder &builder, Type type, Value sharedTile);
 // shape, identity layout, address space 2. This is the type the type converter
 // gives a !ttg.memdesc, so local_alloc/local_load lower consistently.
 MemRefType getSharedTileType(RankedTensorType tensorType);
+
+// Constant element offset of a shared-memory descriptor view into its L1
+// allocation, i.e. the number of elements the view skips:
+//   ttg.local_alloc                  -> 0
+//   ttg.memdesc_index %src[const i]  -> offset(%src) + i * inner elems
+//   ttg.memdesc_reinterpret %src     -> offset(%src)
+// Returns nullopt for a dynamic index or an unrecognized producer, which is
+// exactly the set of destinations a direct store cannot address statically.
+std::optional<int64_t> getConstantMemDescOffset(Value v);
+
+// Prove that `v` is one specific integer constant. The defining op is asked to
+// fold itself first, which covers the arithmetic over constants which uses for
+// ping-pong slot (`arith.subi %c1, %c1`); index-typed expressions the folding
+// hook does not look through are handed to the value-bounds analysis.
+// Returns nullopt when the value is not provably constant.
+std::optional<int64_t> getConstantIndexValue(Value v);
+
+// Can a producer whose per-thread result is `resultType` write that result
+// straight into `dst` through the per-warp view built by
+// getSharedTileWarpView().
+// Requirements, all of which the store loop depends on:
+//   * `dst` is a shared-memory descriptor of the same rank as the result;
+//   * each warp's chunk is a contiguous subview of the tile (canUseSubView);
+//   * the warps tile every dim exactly (elemsPerThread[i] * warpsPerCTA[i] ==
+//     shape[i]), otherwise warps alias each other's view;
+//   * the view's constant offset keeps `vectorLength`-element stores aligned.
+bool canWriteResultInto(Value dst, Type resultType, unsigned vectorLength);
+
+// The `ttg.local_store` that publishes result `resultIdx` of `producer` into an
+// L1 smem tile, when the producer can write the result straight into that tile
+// instead of staging it:
+//   * the result has exactly one use, a store of the result itself;
+//   * the store is in the producer's block and after it, with no side effect in
+//     between (the write happens where the producer is lowered);
+//   * the destination is a tile the producer can address with per-warp views
+//     (canWriteResultInto), which excludes i1 results and dynamic slots;
+//   * the descriptors leading to the destination precede the producer, so the
+//     conversion can resolve them while it lowers it (gcu-normalize-local-store
+//     arranges that; the frontend shape, where the slot view follows the
+//     producer, is staged instead).
+// `vectorLength` is the width the producer's store loop will use; 0 means "any
+// width the result allows", for callers that only need to know whether some
+// width works. `requireReadyDst=false` drops the last condition: it is the pair
+// search gcu-normalize-local-store needs, because that pass is what puts the
+// destination in front of the producer.
+std::optional<triton::gpu::LocalStoreOp>
+getDirectStoreTarget(Operation *producer, unsigned resultIdx,
+                     unsigned vectorLength, bool requireReadyDst = true);
 
 // Last user of the local_load that consumes the ttg.local_alloc created for a
 // shared_memory hint on `producer`:
@@ -339,7 +451,9 @@ Value ConfigGcuLoad(OpBuilder &rewriter, Location loc, Value srcOut,
                     mlir::ValueRange configStrides,
                     mlir::ValueRange configShapes, Value defaultValue,
                     triton::gcu::TagInfo tag, bool IsShareOutput = false,
-                    mlir::ValueRange configOffsets = {});
+                    mlir::ValueRange configOffsets = {},
+                    triton::gcu::DTETagPool *pTagPool = nullptr,
+                    Value pipeline = Value());
 
 memref::AllocaOp getAllocaOp(Value val, triton::gcu::ValueRemapFn remap);
 
@@ -375,8 +489,19 @@ Operation *ConfigMatrixStoreLocal(OpBuilder &rewriter, Location loc,
                                   MemRefType resultType, Value out,
                                   Value adaptedResult);
 
-void removeRedundantZeroFill(ConversionPatternRewriter &rewriter,
+// Returns true when `v` is a splat-zero constant, looking through
+// single-region wrapper ops that yield it (e.g. elementwise_fusion_region).
+bool isSplatZeroConstant(Value v);
+
+// Returns true when a zero-fill chain was found and erased.
+bool removeRedundantZeroFill(ConversionPatternRewriter &rewriter,
                              memref::AllocOp allocOp);
+
+// Emit a zero fill of `buffer`, one OACC-sized vector per step: a
+// gcu.tar_store chain when `useTarStore`, else vector.store covering the
+// physical OACC alloca behind `buffer`'s view.
+void emitZeroFill(OpBuilder &builder, Location loc, Value buffer,
+                  bool useTarStore);
 
 void moveDeallocOp(ConversionPatternRewriter &rewriter, Value v, Operation *pos,
                    size_t depth);
@@ -474,31 +599,69 @@ int getTotalNumWarps(mlir::gpu::GPUModuleOp mod);
 /// single-warp program can reach both banks, so the maximum doubles.
 int64_t getOaccMaxNum(Operation *op);
 
-/// Peak simultaneously-live tensor values in one pass of an elementwise fusion
-/// body: body-defined values (live from def to last use) and tensor arguments
-/// (live from first use to last use).  `excluded` holds values charged
-/// elsewhere, e.g. published accumulators.
-unsigned computeFusionLivePerStep(triton::gcu::ElementwiseFusionRegionOp op,
-                                  const llvm::SmallPtrSetImpl<Value> &excluded);
-
 /// Per-region unroll decision for an elementwise fusion region, shared by the
 /// fusion lowering and by AnnotateDotFusion's OACC admission check.
 struct FusionUnrollPlan {
   unsigned loopCnt = 1;
-  unsigned livePerStep = 1;
+  /// Per-warp OACC budget after getOaccMaxNum's single-warp fold.
+  unsigned oaccBudget = 0;
+  /// Tensor values live across the region without being part of it (defined
+  /// before it, used after it, in the same block). Charged in the admission
+  /// and pack demand, deliberately not subtracted from the unroll fit.
+  unsigned externalLiveOacc = 0;
   unsigned oaccPerValue = 1;
-  unsigned publishedAccs = 0;
+  /// OACC slots this region's own accumulators occupy.
   unsigned reservedOacc = 0;
-  unsigned freeOacc = 0;
+  /// OACC slots accumulators of *other* dots hold while this region runs;
+  /// they are already allocated, so they do not shrink the unroll, but they do
+  /// leave less room for broadcast chunks.
+  unsigned enclosingOacc = 0;
+  /// OACC slices the chosen unroll is estimated to occupy, from the same cost
+  /// model that picked `loopCnt`. Callers that need the region's footprint
+  /// (dot admission) must use this instead of re-deriving it.
+  unsigned unrolledOacc = 0;
+  /// Lowering-aware copy cost with no cross-copy sharing: every value
+  /// materialised at its own width, block arguments born at entry.
+  unsigned oneCopy = 0;
+  /// Per-copy liveness peak the unroll adds, with dying-operand register reuse
+  /// credited where the lowering allows it.
+  unsigned perCopy = 0;
+  /// Copy count past which the allocator shares slices across copies:
+  /// kLoopUnrollTimes/2 copies (measured plateau on d_hidden / d_weight).
+  unsigned pressureCap = 0;
 };
+
+/// OACC slices `copies` unrolled copies are estimated to occupy under the same
+/// model computeFusionUnrollPlan used to pick the unroll.
+unsigned computeFusionUnrollOacc(const FusionUnrollPlan &plan, unsigned copies);
+
+/// Element types (min/max bpe) the fusion analysis uses to pick the vector
+/// length. `needCvtVboolDataLayout` reports whether an i1 input requests the
+/// vbool data-layout conversion. Shared by the admission plan and the lowering
+/// so the two agree.
+void collectFusionElementTypes(ElementwiseFusionRegionOp op, unsigned &minBpe,
+                               unsigned &maxBpe,
+                               bool *needCvtVboolDataLayout = nullptr);
+
+/// Mirrors ElementwiseFusionAnalysis::analyzeOutputs: will the fusion region
+/// store result `resultIdx` into a memref.alloca? Only an alloca buffer can be
+/// mapped to OACC; a syncAllocOp buffer or a shared tile stays in DSM.
+bool fusionOutputUsesAlloca(ElementwiseFusionRegionOp op, unsigned resultIdx,
+                            ValueRemapFn remap);
+
 FusionUnrollPlan computeFusionUnrollPlan(
     triton::gcu::ElementwiseFusionRegionOp op, unsigned vectorLength,
     unsigned maxBpe, unsigned tripCount,
-    // When set, this value (a dot result) is counted as a published
-    // accumulator even if its dot is not annotated `acc_store=none` yet.
-    // AnnotateDotFusion uses it to model the footprint the fusion will have
-    // after publishing the accumulator; the lowering passes nothing.
-    Value forcedPublishedValue = {});
+    // When set, this value is modelled as a published accumulator even before
+    // its dot is annotated `acc_store=none` (used by AnnotateDotFusion).
+    Value forcedPublishedValue = {},
+    // Mid-conversion a published accumulator's value may already be replaced;
+    // the lowering passes the rewriter's remap hook so it is resolved by
+    // identity instead of by shape matching.
+    llvm::function_ref<Value(Value)> remap = {},
+    // Admission keeps the accumulator it is about to publish inside the live
+    // count as a deliberate safety margin.
+    bool excludePublishedFromLive = true);
 
 /// Returns true when `v` is backed by a `memref.alloca`. `remap` is used to
 /// resolve values whose replacement is only registered so far.

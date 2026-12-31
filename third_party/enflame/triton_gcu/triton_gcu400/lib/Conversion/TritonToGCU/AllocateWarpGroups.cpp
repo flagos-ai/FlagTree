@@ -38,6 +38,23 @@ using namespace mlir::triton::gpu;
 
 namespace {
 
+// TLE warp_specialize with an empty default region (only a bare
+// ttg.warp_yield) marks in-place warp reuse: all worker partitions run on the
+// enclosing kernel's own warps, in declaration order from warp 0, instead of
+// allocating extra worker warps.
+static bool isInPlaceWarpReuseOp(ttg::WarpSpecializeOp op) {
+  if (!op->hasAttr("tle.warp_specialize"))
+    return false;
+  Region &defaultRegion = op.getDefaultRegion();
+  if (!defaultRegion.hasOneBlock())
+    return false;
+  Block &block = defaultRegion.front();
+  if (block.empty() || &block.front() != block.getTerminator())
+    return false;
+  auto yield = dyn_cast<ttg::WarpYieldOp>(block.getTerminator());
+  return yield && yield->getNumOperands() == 0 && yield->getNumResults() == 0;
+}
+
 // 1 Given a `ttg.warp_specialize` with a certain number of existing warps, pad
 // it with extra warps until it has the same number of full warp groups as the
 // largest partitioning. This ensures that all threads can be present to
@@ -114,12 +131,20 @@ public:
     int defaultNumWarps = 1;
     int partitionStartId = 0;
 
-    // First determine the maximum number of extra warps.
-    // Notice: AUTO WS currently only support one WarpSpecializeOp per function.
+    // First determine the maximum number of extra warps needed by default
+    // partition + work partition WS ops. In-place warp reuse WS ops do not
+    // allocate extra warps: their work partitions run on the kernel's own
+    // warps, so keep them out of this budget.
     int maxExtraWarps = 0;
+    bool hasInPlaceWarpReuse = false;
     bool isTleWarpSpecialize = false;
     mod.walk([&](ttg::WarpSpecializeOp op) {
-      maxExtraWarps = std::max<int>(maxExtraWarps, op.getTotalPartitionWarps());
+      if (isInPlaceWarpReuseOp(op)) {
+        hasInPlaceWarpReuse = true;
+      } else {
+        maxExtraWarps =
+            std::max<int>(maxExtraWarps, op.getTotalPartitionWarps());
+      }
       if (op->hasAttr("tle.warp_specialize")) {
         isTleWarpSpecialize = true;
       }
@@ -149,17 +174,20 @@ public:
       defaultNumWarps = numWarps;
     }
     LDBG() << "maxExtraWarps: " << maxExtraWarps;
-    if (maxExtraWarps == 0)
+    if (maxExtraWarps == 0 && !hasInPlaceWarpReuse)
       return;
 
     // Round this up to the nearest warpgroup (multiple of numWarps) and then
     // pad each `ttg.warp_specialize` to the nearest warpgroup.
     // For TLE WS, skip padding — the producer partition uses exactly the warps
     // specified by worker_num_warps, no need to round up to a full warp group.
+    // In-place reuse partitions intentionally divide the enclosing warps;
+    // padding them would break that invariant.
     int numExtraWarpGroups = llvm::divideCeil(maxExtraWarps, numWarps);
     if (!isTleWarpSpecialize) {
       mod.walk([&](ttg::WarpSpecializeOp op) {
-        padToMaxWarpGroups(op, numExtraWarpGroups, numWarps);
+        if (!isInPlaceWarpReuseOp(op))
+          padToMaxWarpGroups(op, numExtraWarpGroups, numWarps);
       });
     }
 
@@ -179,6 +207,55 @@ public:
     // Compute the total number of warps required at any given time.
     mod.walk([&](ttg::WarpSpecializeOp op) {
       ArrayRef<int32_t> arr = op.getPartitionNumWarps();
+
+      // In-place reuse mode: every partition runs on the enclosing kernel's
+      // own warps, in declaration order starting from warp 0. Partitions may
+      // cover all kernel warps or leave the remaining high warps to the empty
+      // default region (they fall through without work).
+      if (isInPlaceWarpReuseOp(op)) {
+        int totalPartitionWarps = op.getTotalPartitionWarps();
+        if (totalPartitionWarps > numWarps) {
+          op.emitError("in-place warp reuse partitions cover ")
+              << totalPartitionWarps << " warps, but the kernel has "
+              << numWarps << " warps";
+          signalPassFailure();
+          return;
+        }
+        SmallVector<int32_t> startIds(arr.size());
+        int startId = 0;
+        for (auto [i, size] : llvm::enumerate(arr)) {
+          if (size <= 0 || !llvm::isPowerOf2_32(size)) {
+            op.emitError("partition #") << i << " number of warps (" << size
+                                        << ") must be a positive power of 2";
+            signalPassFailure();
+            return;
+          }
+          startIds[i] = startId;
+          startId += size;
+        }
+        op.setWarpGroupStartIds(startIds);
+
+        // GCU's warp-specialize-to-SCF lowering requires actualRegisters even
+        // though it does not consume the values. In-place reuse ignores
+        // worker_num_regs; round any requested budgets like the default TLE
+        // path and otherwise record zeros.
+        SmallVector<int32_t> maxnregsPerPartition(arr.size() + 1, 0);
+        if (auto regsAttr = op.getRequestedRegisters()) {
+          if (regsAttr->size() != arr.size()) {
+            op.emitError("requestedRegisters size ")
+                << regsAttr->size() << " does not match partition count "
+                << arr.size();
+            signalPassFailure();
+            return;
+          }
+          for (auto [i, estRegs] : llvm::enumerate(*regsAttr)) {
+            maxnregsPerPartition[i] =
+                llvm::divideCeil(estRegs, minRegCount) * minRegCount;
+          }
+        }
+        op.setActualRegisters(maxnregsPerPartition);
+        return;
+      }
 
       // For TLE WS, compute partitionStartId per-WS-op since each WS op
       // may have different total partition warps.
@@ -288,6 +365,10 @@ public:
     int totalNumWarps = isTleWarpSpecialize
                             ? (defaultNumWarps + maxExtraWarps)
                             : (defaultNumWarps + numExtraWarpGroups * numWarps);
+    // In-place reuse partitions run on the kernel's own warps, so the launch
+    // never needs more than the kernel's num_warps for them.
+    if (hasInPlaceWarpReuse)
+      totalNumWarps = std::max(totalNumWarps, numWarps);
     mod->setAttr(kTotalNumWarps, b.getI32IntegerAttr(totalNumWarps));
   }
 };

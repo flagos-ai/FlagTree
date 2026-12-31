@@ -23,11 +23,12 @@
 
 #include "Analysis/FirstLastUserAnalysis.h"
 #include "Conversion/TritonToGCU/Constants.h"
+#include "Conversion/TritonToGCU/ReduceScanCommon.h"
 #include "Dialect/GCU/IR/Dialect.h"
 #include "Dialect/MemrefExt/IR/MemrefExt.h"
 #include "Dialect/TritonGCU/IR/TritonGCUDialect.h"
-#include "FusionOpUtils.h"
 #include "PatternTritonGPUOpToGCU.h"
+#include "TritonFusionUtils.h"
 #include "TritonGCUToGCU/TritionToGCUBase.h"
 #include "Utility.h"
 #include "Utils/TritonVersionCompat.h"
@@ -122,10 +123,16 @@ Value convertI1ToI8VectorForStore(OpBuilder &builder, Location loc, Value v,
       .getResult(0);
 }
 
-enum class InputKind {
+enum class ValueKind {
   MemRef,
   Ptr,
   Scalar,
+};
+
+enum class BufferStorage {
+  PrivateMem,
+  LocalMem,
+  Stack,
 };
 
 enum class BroadcastKind {
@@ -139,20 +146,16 @@ struct BroadcastDesc {
 };
 
 struct InputDesc {
-  InputKind kind;
-  bool isAllocaInput = false;
+  ValueKind kind;
+  std::optional<BufferStorage> storage = std::nullopt;
   std::optional<unsigned> preferredVectorLength = std::nullopt;
   std::optional<BroadcastDesc> broadcastDesc = std::nullopt;
 };
 
 struct OutputDesc {
-  bool useAlloca = false;
-  // tle.gpu.memory_space("shared_memory"): the producer writes directly into
-  // the shared-memory tile through a per-warp view instead of a private buffer
-  // that is later desliced into shared memory. The tile is written with the
-  // same vector.load/vector.store form as the alloca buffers, so this flag is
-  // always set together with useAlloca (see analyzeOutputs).
-  bool useSmemTile = false;
+  ValueKind kind;
+  std::optional<BufferStorage> storage = std::nullopt;
+  triton::gpu::LocalStoreOp localStoreOp;
   std::optional<unsigned> reuseInputIndex = std::nullopt;
   bool useLocalStore = false;
 };
@@ -169,10 +172,16 @@ struct ElementwiseFusionDesc {
 
   unsigned loopDepth;
   unsigned loopUnrollCount;
-  // OACC slots the unrolled live set leaves free; the broadcast chunks the
-  // lowering keeps resident across the loop have to fit in here.
-  unsigned oaccSlotsLeft = 0;
+  // Unified OACC budget for the packed lowering: oaccBaseDemand is what the
+  // region already costs; each accepted broadcast chunk adds its own charge.
+  unsigned oaccBudget = 0;
+  unsigned oaccBaseDemand = 0;
+  /// Slices one full-width value occupies in this region (vectorLength x bpe).
+  unsigned oaccPerValue = 1;
   bool unrollFull = false;
+
+  SmallVector<unsigned> reduceResultIndices;
+  SmallVector<triton::ReduceOp> reduceOps;
 };
 
 class ElementwiseFusionAnalysis {
@@ -187,17 +196,14 @@ private:
   LogicalResult populateBroadcastDescs(ElementwiseFusionDesc &desc);
   DenseSet<Type> analyzeInputs(ElementwiseFusionDesc &desc,
                                ArrayRef<Value> remappedOperands);
-  void collectResultElementTypes(ElementwiseFusionDesc &desc,
-                                 DenseSet<Type> &elementTypeSet);
   void analyzeOutputs(ElementwiseFusionDesc &desc,
-                      const DenseSet<Type> &elementTypeSet);
+                      DenseSet<Type> &elementTypeSet);
   bool needsFullUnroll(const ElementwiseFusionDesc &desc) const;
   Value remapValue(Value v) { return rewriter.getRemappedValue(v); }
 
 private:
   triton::gcu::ElementwiseFusionRegionOp op;
   ConversionPatternRewriter &rewriter;
-  bool useAllocaForVboolResult = true;
 };
 
 FailureOr<BroadcastKind> getBroadcastKind(triton::BroadcastOp op) {
@@ -224,35 +230,18 @@ FailureOr<BroadcastKind> getBroadcastKind(triton::BroadcastOp op) {
   }
 }
 
-std::optional<unsigned> inferPreferredVectorLength(Value value) {
-  for (auto user : value.getUsers()) {
-    if (auto storeOp = dyn_cast<vector::StoreOp>(user))
-      return storeOp.getVectorType().getDimSize(0);
-    if (isa<memref::ReinterpretCastOp>(user)) {
-      if (auto vectorLength = inferPreferredVectorLength(user->getResult(0)))
-        return vectorLength;
-    }
-  }
-  return std::nullopt;
-}
-
 unsigned getVectorLength(unsigned bpe) { return kOaccSizeInBytes / bpe; }
 
-#if TRITON_VERSION >= 38
 TensorType getFusionTensorType(triton::gcu::ElementwiseFusionRegionOp op) {
-  for (auto argument : op.getBody()->getArguments()) {
-    if (auto tensorType = dyn_cast<TensorType>(argument.getType()))
-      return tensorType;
-  }
-  for (auto &bodyOp : op.getBody()->without_terminator()) {
-    for (auto type : bodyOp.getResultTypes()) {
-      if (auto tensorType = dyn_cast<TensorType>(type))
-        return tensorType;
-    }
-  }
-  llvm_unreachable("elementwise fusion region must contain a tensor");
+  auto resultTypes = op.getBody()->front().getResultTypes();
+  if (!resultTypes.empty())
+    return cast<TensorType>(resultTypes.front());
+  for (Operation &bodyOp : *op.getBody())
+    if (auto storeOp = dyn_cast<triton::gcu::MaskedStoreOp>(&bodyOp))
+      return cast<TensorType>(storeOp.getValue().getType());
+  llvm_unreachable(
+      "no op in the fusion region provides the elementwise tensor type");
 }
-#endif
 
 unsigned computeVectorLength(const DenseSet<Type> &elementTypeSet,
                              ArrayRef<InputDesc> inputDescs) {
@@ -336,157 +325,141 @@ DenseSet<Type>
 ElementwiseFusionAnalysis::analyzeInputs(ElementwiseFusionDesc &desc,
                                          ArrayRef<Value> remappedOperands) {
   DenseSet<Type> elementTypeSet;
+  auto remapFn = [&](Value v) { return remapValue(v); };
   for (auto [i, remappedValue] : llvm::enumerate(remappedOperands)) {
+    auto &inputDesc = desc.inputDescs[i];
     auto type = remappedValue.getType();
     if (auto memrefType = dyn_cast<MemRefType>(type)) {
-      desc.inputDescs[i].kind = InputKind::MemRef;
-      auto allocaValue = triton::gcu::getAllocaInputValue(
-          remappedValue, [&](Value v) { return remapValue(v); });
-      if (allocaValue) {
-        desc.inputDescs[i].isAllocaInput = true;
-        desc.inputDescs[i].preferredVectorLength =
-            inferPreferredVectorLength(allocaValue);
+      inputDesc.kind = ValueKind::MemRef;
+      if (auto allocaValue =
+              triton::gcu::getAllocaInputValue(remappedValue, remapFn)) {
+        inputDesc.storage = BufferStorage::Stack;
+        inputDesc.preferredVectorLength =
+            triton::gcu::inferPreferredVectorLength(allocaValue);
+      } else {
+        inputDesc.storage = BufferStorage::PrivateMem;
       }
       auto elementType = memrefType.getElementType();
       if (elementType.isInteger(1)) {
-        if (desc.inputDescs[i].isAllocaInput)
-          continue;
-        if (desc.inputDescs[i].broadcastDesc &&
-            desc.inputDescs[i].broadcastDesc->kind ==
-                BroadcastKind::BroadcastOnLastDim)
+        bool usesStack = inputDesc.storage == BufferStorage::Stack;
+        bool broadcastsOnLastDim =
+            inputDesc.broadcastDesc &&
+            inputDesc.broadcastDesc->kind == BroadcastKind::BroadcastOnLastDim;
+        if (usesStack || broadcastsOnLastDim)
           continue;
         desc.needCvtVboolDataLayout = true;
       }
       elementTypeSet.insert(elementType);
     } else if (isa<gcu::PtrType>(type)) {
-      desc.inputDescs[i].kind = InputKind::Ptr;
+      inputDesc.kind = ValueKind::Ptr;
     } else {
-      desc.inputDescs[i].kind = InputKind::Scalar;
+      inputDesc.kind = ValueKind::Scalar;
     }
   }
   return elementTypeSet;
 }
 
-void ElementwiseFusionAnalysis::collectResultElementTypes(
-    ElementwiseFusionDesc &desc, DenseSet<Type> &elementTypeSet) {
+void ElementwiseFusionAnalysis::analyzeOutputs(ElementwiseFusionDesc &desc,
+                                               DenseSet<Type> &elementTypeSet) {
   for (auto &o : op.getBody()->without_terminator()) {
     for (auto type : o.getResultTypes()) {
-#if TRITON_VERSION >= 38
-      auto tensorType = dyn_cast<TensorType>(type);
-      if (!tensorType)
-        continue;
-      auto elementTy = tensorType.getElementType();
-#else
-      auto elementTy = cast<TensorType>(type).getElementType();
-#endif
-      if (!elementTy.isInteger(1)) {
-        elementTypeSet.insert(elementTy);
+      if (auto tensorType = dyn_cast<TensorType>(type)) {
+        auto elementTy = tensorType.getElementType();
+        if (!elementTy.isInteger(1)) {
+          elementTypeSet.insert(elementTy);
+        }
       }
     }
   }
-  useAllocaForVboolResult = !desc.needCvtVboolDataLayout;
-  for (auto result : op->getResults()) {
-    auto elementType =
-        cast<RankedTensorType>(result.getType()).getElementType();
+  bool hasI1TensorResult = false;
+  bool canStoreVboolOnStack = !desc.needCvtVboolDataLayout;
+  auto terminator = op.getBody()->getTerminator();
+  for (auto [i, result] : llvm::enumerate(op->getResults())) {
+    if (auto reduceOp =
+            terminator->getOperand(i).getDefiningOp<triton::ReduceOp>()) {
+      desc.reduceResultIndices.push_back(i);
+      desc.reduceOps.push_back(reduceOp);
+    }
+    auto tensorType = dyn_cast<RankedTensorType>(result.getType());
+    if (!tensorType) {
+      desc.outputDescs[i].kind = ValueKind::Scalar;
+      continue;
+    }
+    desc.outputDescs[i].kind = ValueKind::MemRef;
+    auto elementType = tensorType.getElementType();
     if (elementType.isInteger(1)) {
-      if (!useAllocaForVboolResult ||
-          triton::gcu::canUseAllocaForVboolValue(result))
+      hasI1TensorResult = true;
+      if (!canStoreVboolOnStack)
         continue;
-      useAllocaForVboolResult = false;
+      if (triton::gcu::canUseAllocaForVboolValue(result))
+        continue;
+      canStoreVboolOnStack = false;
     }
     elementTypeSet.insert(elementType);
   }
-}
+  if (!hasI1TensorResult)
+    canStoreVboolOnStack = false;
 
-void ElementwiseFusionAnalysis::analyzeOutputs(
-    ElementwiseFusionDesc &desc, const DenseSet<Type> &elementTypeSet) {
+  desc.vectorLength = computeVectorLength(elementTypeSet, desc.inputDescs);
+
   unsigned maxBpe = 1;
   for (auto elementTy : elementTypeSet)
     maxBpe = std::max(maxBpe, mlir::triton::gcu::getBpe(elementTy));
 #if TRITON_VERSION >= 38
   desc.maxBpe = maxBpe;
+#endif
   auto totalNumElems =
       triton::gcu::getTotalElemsPerThread(getFusionTensorType(op));
-#else
-  auto totalNumElems = triton::gcu::getTotalElemsPerThread(
-      op.getBody()->front().getResultTypes().front());
-#endif
   auto tripCount = ceil<unsigned>(totalNumElems, desc.vectorLength);
-  if (totalNumElems < desc.vectorLength || tripCount > kLoopUnrollTimes) {
-    if (!desc.needCvtVboolDataLayout &&
-        llvm::any_of(
-            op->getResultTypes(),
-            [](auto type) {
-              return cast<RankedTensorType>(type).getElementType().isInteger(1);
-            }) &&
-        desc.vectorLength < getVectorLength(1)) {
-      desc.vectorLength = getVectorLength(1);
-      tripCount = ceil<unsigned>(totalNumElems, desc.vectorLength);
-    }
-  } else {
-    for (auto [i, result] : llvm::enumerate(op->getResults())) {
-      auto elementType =
-          cast<RankedTensorType>(result.getType()).getElementType();
-      desc.outputDescs[i].useAlloca =
-          elementType.isInteger(1)
-              ? useAllocaForVboolResult
-              : triton::gcu::canUseAllocaForValue(
-                    result, [&](Value v) { return remapValue(v); });
-    }
+  if (canStoreVboolOnStack &&
+      (totalNumElems < desc.vectorLength || tripCount > kLoopUnrollTimes) &&
+      desc.vectorLength < getVectorLength(1)) {
+    desc.vectorLength = getVectorLength(1);
+    tripCount = ceil<unsigned>(totalNumElems, desc.vectorLength);
   }
-  // TLE memory-space hints (materialized by GCUTleAssignMemorySpace):
-  //   tle_use_alloca     -> memref.alloca + vector.load/vector.store
-  //   tle_use_smem_tile  -> the same vector.store form, through a per-warp
-  //                         view of the shared tile (see useSmemTile below)
-  //
-  // Unlike the default decision above they also apply on the long-loop path
-  // (tripCount > kLoopUnrollTimes): forcing the alloca form is precisely what
-  // `register` asks for, and the store loop already accounts for both forms
-  // (computeAllocaOffset). The restrictions the default decision relies on
-  // still apply:
-  //  * only the non-small path stores a full vectorLength vector per trip; the
-  //    small-size path narrows it instead (narrowToStoreVector), so an
-  //    alloca/tile holding fewer elements would be overflowed;
-  //  * a register result must stay a plain elementwise value
-  //    (canUseAllocaForValue: expand_dims/reshape/zero-copy convert_layout, a
-  //    last-axis reduce, ...), and i1 results only work when the i8 conversion
-  //    is not needed.
-  auto hintAllocaAllowed = [&](Value result) {
-    if (totalNumElems < desc.vectorLength)
-      return false;
+  bool canUseFullVectorStore = totalNumElems >= desc.vectorLength;
+  auto remapFn = [&](Value v) { return remapValue(v); };
+  auto canUseStackStorage = [&](Value result) {
+    auto elementType =
+        cast<RankedTensorType>(result.getType()).getElementType();
+    return elementType.isInteger(1)
+               ? canStoreVboolOnStack
+               : triton::gcu::canUseAllocaForValue(result, remapFn);
+  };
+  auto canUseLocalMemStorage = [&](Value result) {
     auto tensorType = cast<RankedTensorType>(result.getType());
     if (tensorType.getElementType().isInteger(1))
-      return useAllocaForVboolResult;
-    return triton::gcu::canUseAllocaForValue(
-        result, [&](Value v) { return remapValue(v); });
+      return false;
+    return triton::gcu::canUseSubView(
+        triton::gcu::getSharedTileType(tensorType), tensorType);
   };
-  for (unsigned idx : triton::gcu::getHintedResultIndices(op.getOperation(),
-                                                          kTleResultInAlloca)) {
-    if (idx < desc.outputDescs.size() && hintAllocaAllowed(op->getResult(idx)))
-      desc.outputDescs[idx].useAlloca = true;
-  }
-  for (unsigned idx : triton::gcu::getHintedResultIndices(
-           op.getOperation(), kTleResultInSmemTile)) {
-    if (idx >= desc.outputDescs.size())
+  const auto allocaHintIndices = triton::gcu::getHintedResultIndices(
+      op.getOperation(), kTleResultInAlloca);
+  const auto smemTileHintIndices = triton::gcu::getHintedResultIndices(
+      op.getOperation(), kTleResultInSmemTile);
+  for (auto [i, result] : llvm::enumerate(op->getResults())) {
+    auto &outputDesc = desc.outputDescs[i];
+    if (outputDesc.kind != ValueKind::MemRef)
       continue;
-    auto tensorType = cast<RankedTensorType>(op->getResult(idx).getType());
-    // The value is staged through a ttg.local_alloc/local_load pair created by
-    // the same pass, so the result's consumer here is that staging op rather
-    // than the original user; the consumer-based canUseAllocaForValue check
-    // above cannot apply. What matters instead is that the producer can store
-    // into the tile with full vectors (non-small path) and that each warp's
-    // chunk is a contiguous subview of the tile (warps only split dim 0, see
-    // canUseSubView). i1 results take the dedicated i8 conversion path.
-    if (tensorType.getElementType().isInteger(1) ||
-        totalNumElems < desc.vectorLength ||
-        !triton::gcu::canUseSubView(triton::gcu::getSharedTileType(tensorType),
-                                    tensorType))
-      continue;
-    desc.outputDescs[idx].useSmemTile = true;
-    // The tile is written with vector.store, i.e. the same store form as an
-    // alloca output (useAlloca); only the buffer differs.
-    desc.outputDescs[idx].useAlloca = true;
+    BufferStorage storage = BufferStorage::PrivateMem;
+
+    if (canUseFullVectorStore) {
+      if (llvm::is_contained(smemTileHintIndices, i) &&
+          canUseLocalMemStorage(result)) {
+        storage = BufferStorage::LocalMem;
+      } else if (auto localStoreOp =
+                     getDirectStoreTarget(op, i, desc.vectorLength)) {
+        storage = BufferStorage::LocalMem;
+        outputDesc.localStoreOp = *localStoreOp;
+      } else if ((llvm::is_contained(allocaHintIndices, i) ||
+                  tripCount <= kLoopUnrollTimes) &&
+                 canUseStackStorage(result)) {
+        storage = BufferStorage::Stack;
+      }
+    }
+    outputDesc.storage = storage;
   }
+
   auto getInplaceIndex = [](IntegerAttr attr) -> std::optional<unsigned> {
     if (!attr || attr.getInt() < 0)
       return std::nullopt;
@@ -504,7 +477,7 @@ void ElementwiseFusionAnalysis::analyzeOutputs(
       *reuseInputIndex < desc.inputDescs.size() &&
       *reuseOutputIndex < desc.outputDescs.size()) {
     auto &outputDesc = desc.outputDescs[*reuseOutputIndex];
-    outputDesc.useAlloca = true;
+    outputDesc.storage = BufferStorage::Stack;
     outputDesc.reuseInputIndex = *reuseInputIndex;
     if (useLocalStore() && !triton::gcu::canUseAllocaForValue(
                                op->getResult(*reuseOutputIndex),
@@ -513,7 +486,8 @@ void ElementwiseFusionAnalysis::analyzeOutputs(
     }
   }
   for (auto [idx, outputDesc] : llvm::enumerate(desc.outputDescs)) {
-    if (!outputDesc.useAlloca || outputDesc.reuseInputIndex)
+    if (outputDesc.storage != BufferStorage::Stack ||
+        outputDesc.reuseInputIndex)
       continue;
     auto result = op->getResult(idx);
     if (!result.hasOneUse())
@@ -534,18 +508,24 @@ void ElementwiseFusionAnalysis::analyzeOutputs(
           desc.vectorLength;
     }
   }
+
   // The per-region unroll is decided by the shared OACC-pressure plan so the
   // annotator's admission check (AnnotateDotFusion::exceedOaccLimit) uses the
-  // same numbers.
-  auto unrollPlan = triton::gcu::computeFusionUnrollPlan(op, desc.vectorLength,
-                                                         maxBpe, tripCount);
+  // same numbers. The remap hook lets the plan resolve a published
+  // accumulator whose loop this pass already rewrote.
+  auto unrollPlan = triton::gcu::computeFusionUnrollPlan(
+      op, desc.vectorLength, maxBpe, tripCount, /*forcedPublishedValue=*/{},
+      [&](Value v) { return remapValue(v); },
+      /*excludePublishedFromLive=*/true);
   desc.loopUnrollCount = unrollPlan.loopCnt;
-  const unsigned unrolledOacc = unrollPlan.loopCnt *
-                                std::max(1u, unrollPlan.livePerStep) *
-                                unrollPlan.oaccPerValue;
-  desc.oaccSlotsLeft = unrollPlan.freeOacc > unrolledOacc
-                           ? unrollPlan.freeOacc - unrolledOacc
-                           : 0;
+  // One budget for every OACC decision: the accumulators that stay resident,
+  // the auxiliary values live across the region, and the chosen unroll. A
+  // packed broadcast chunk has to fit in what is left of it -- evaluated per
+  // candidate in the lowering, where the chunk's own lowering is known.
+  desc.oaccBudget = unrollPlan.oaccBudget;
+  desc.oaccBaseDemand = unrollPlan.reservedOacc + unrollPlan.enclosingOacc +
+                        unrollPlan.externalLiveOacc + unrollPlan.unrolledOacc;
+  desc.oaccPerValue = unrollPlan.oaccPerValue;
 }
 
 bool ElementwiseFusionAnalysis::needsFullUnroll(
@@ -558,11 +538,12 @@ bool ElementwiseFusionAnalysis::needsFullUnroll(
     return accStoreAttr && accStoreAttr.getValue() == kAccStoreNone;
   };
   return llvm::any_of(op->getOperands(), isNoneAccStoreOperand) ||
-         llvm::any_of(
-             desc.inputDescs,
-             [](const InputDesc &input) { return input.isAllocaInput; }) ||
-         llvm::any_of(desc.outputDescs, [](const OutputDesc &output) {
-           return output.useAlloca;
+         llvm::any_of(desc.inputDescs,
+                      [](const InputDesc &input) {
+                        return input.storage == BufferStorage::Stack;
+                      }) ||
+         llvm::any_of(desc.outputDescs, [](const OutputDesc &outputDesc) {
+           return outputDesc.storage == BufferStorage::Stack;
          });
 }
 
@@ -575,8 +556,6 @@ ElementwiseFusionAnalysis::run(ArrayRef<Value> remappedOperands) {
   if (failed(populateBroadcastDescs(desc)))
     return failure();
   auto elementTypeSet = analyzeInputs(desc, remappedOperands);
-  collectResultElementTypes(desc, elementTypeSet);
-  desc.vectorLength = computeVectorLength(elementTypeSet, desc.inputDescs);
   analyzeOutputs(desc, elementTypeSet);
   desc.unrollFull = needsFullUnroll(desc);
   return desc;
@@ -640,23 +619,30 @@ struct GCUElementwiseFusionOpLowering
     }
 
     if (reduceOpIter != op.getBody()->end()) {
-      mlir::triton::gcu::ReduceGenerator reduceGenerator(
-          cast<triton::ReduceOp>(*reduceOpIter), op.getBody()->getArguments(),
-          llvm::make_range(op.getBody()->begin(), reduceOpIter));
-      auto results =
-          llvm::to_vector(llvm::map_range(op.getResults(), [&](auto result) {
-            auto memrefType = dyn_cast<MemRefType>(
-                getTypeConverter()->convertType(result.getType()));
-            auto lastUser = userAnalysis.getLastUser(result);
-            return syncAllocOp(rewriter, loc, lastUser, userAnalysis,
-                               replaced2Origin, memrefType);
-          }));
-      auto inputs =
-          reduceGenerator.normalizeInputs(rewriter, loc, remappedOperands);
-      auto outputs = reduceGenerator.normalizeOutputs(rewriter, loc, results);
-      reduceGenerator.applyReduce(rewriter, loc, outputs, inputs);
-      rewriter.replaceOp(op, results);
-      return success();
+      auto elementNumPerThread =
+          triton::gcu::getElemsPerThread(reduceOpIter->getOperandTypes()[0]);
+      auto [reduceInputDims, reduceAxis] = triton::gcu::foldTo3D(
+          elementNumPerThread, cast<triton::ReduceOp>(*reduceOpIter).getAxis());
+      if (reduceInputDims[0] != 1 || reduceInputDims[1] != 1 ||
+          reduceAxis != 2) {
+        mlir::triton::gcu::ReduceGenerator reduceGenerator(
+            cast<triton::ReduceOp>(*reduceOpIter), op.getBody()->getArguments(),
+            llvm::make_range(op.getBody()->begin(), reduceOpIter));
+        auto results =
+            llvm::to_vector(llvm::map_range(op.getResults(), [&](auto result) {
+              auto memrefType = dyn_cast<MemRefType>(
+                  getTypeConverter()->convertType(result.getType()));
+              auto lastUser = userAnalysis.getLastUser(result);
+              return syncAllocOp(rewriter, loc, lastUser, userAnalysis,
+                                 replaced2Origin, memrefType);
+            }));
+        auto inputs =
+            reduceGenerator.normalizeInputs(rewriter, loc, remappedOperands);
+        auto outputs = reduceGenerator.normalizeOutputs(rewriter, loc, results);
+        reduceGenerator.applyReduce(rewriter, loc, outputs, inputs);
+        rewriter.replaceOp(op, results);
+        return success();
+      }
     }
 
     ElementwiseFusionAnalysis analysis(op, rewriter);
@@ -667,13 +653,8 @@ struct GCUElementwiseFusionOpLowering
 
     auto needCvtDataLayout = fusionDesc->needCvtVboolDataLayout;
 
-#if TRITON_VERSION >= 38
     auto totalNumElems =
         triton::gcu::getTotalElemsPerThread(getFusionTensorType(op));
-#else
-    auto totalNumElems = triton::gcu::getTotalElemsPerThread(
-        op.getBody()->front().getResultTypes().front());
-#endif
     bool isSmallSize = totalNumElems < fusionDesc->vectorLength;
 
     auto convertI1MemrefToI8Memref = [&](Value memref) {
@@ -693,52 +674,84 @@ struct GCUElementwiseFusionOpLowering
     const auto vectorLength = fusionDesc->vectorLength;
     const auto loopUnrollCount = fusionDesc->loopUnrollCount;
 
-    SmallVector<Value> results;
-    SmallVector<Value> outputs;
+    SmallVector<Value> results(op.getNumResults());
+    SmallVector<Value> outputs(op.getNumResults());
+    // Stores whose destination already holds the result (see smemTileStore).
+    SmallVector<Operation *> consumedStores;
     for (auto [i, result] : llvm::enumerate(op.getResults())) {
       const auto &desc = outputDescs[i];
-      auto resultType = dyn_cast<MemRefType>(
-          getTypeConverter()->convertType(result.getType()));
+      if (desc.kind != ValueKind::MemRef)
+        continue;
+      auto resultType =
+          cast<MemRefType>(getTypeConverter()->convertType(result.getType()));
       auto elementTy = resultType.getElementType();
       auto outputElemTy = elementTy;
-      // TLE shared_memory fast path: allocate the shared tile itself and write
-      // through a per-warp view of it, so each subthread writes its own
-      // subview. The view is the store target; the tile is exposed as the op
-      // result below so that TTSmemLocalAllocOpLowering::lowerWithSrc can
-      // replace the staging ttg.local_alloc with this tile instead of
-      // deslicing a private copy.
+      // L1 smem tile output: write through the tile's per-warp view instead of
+      // a private buffer. The tile already exists when the result is published
+      // by its own `ttg.local_store` (smemTileStore), otherwise it is allocated
+      // for the result. Either way the tile is exposed as the op result below,
+      // so consumers see the whole buffer. When the destination cannot be
+      // resolved (see `buffer` below), the result is staged and the store keeps
+      // copying it, so `smemTile` stays null.
       Value smemTile;
       Value buffer;
-      if (desc.useSmemTile) {
-        auto tensorType = cast<RankedTensorType>(result.getType());
-        auto tileType = triton::gcu::getSharedTileType(tensorType);
-        // analyzeOutputs only sets useSmemTile on a viewable tile.
-        assert(triton::gcu::canUseSubView(tileType, tensorType) &&
-               "useSmemTile set for a tile without a per-warp view");
-        auto tileLastUser =
-            triton::gcu::getSharedTileLastUser(result, userAnalysis);
-        smemTile = syncAllocOp(rewriter, loc, tileLastUser, userAnalysis,
-                               replaced2Origin, tileType);
-        buffer = triton::gcu::getSharedTileWarpView(rewriter, result.getType(),
-                                                    smemTile);
-        assert(buffer && "canUseSubView() guarantees a per-warp view");
-      } else if (desc.useAlloca) {
-        if (desc.reuseInputIndex) {
-          buffer = remappedOperands[*desc.reuseInputIndex];
+      // The publishing store is left without anything to copy when the tile is
+      // written directly.
+      Operation *consumedStore = nullptr;
+      if (desc.storage == BufferStorage::LocalMem) {
+        triton::gpu::LocalStoreOp publishStore = desc.localStoreOp;
+        Value tile;
+        if (publishStore) {
+          // The destination is mapped only when its view chain dominates the
+          // producer. The normalization pass arranges exactly that, but the
+          // conversion also runs on its own, and it then sees the frontend
+          // shape, where the slot view is emitted right before its store. The
+          // result then falls back to the private buffer below and the publish
+          // store copies it into the tile - correct, just not the direct write.
+          tile = stripUnrealizedConversionCastOp(
+              rewriter.getRemappedValue(publishStore.getDst()));
         } else {
-          auto allocaOp = rewriter.create<memref::AllocaOp>(loc, resultType);
-          allocaOp.setAlignment(kOaccSizeInBytes);
-          buffer = allocaOp.getResult();
+          auto tensorType = cast<RankedTensorType>(result.getType());
+          auto tileType = triton::gcu::getSharedTileType(tensorType);
+          // analyzeOutputs only sets useSmemTile on a viewable tile.
+          assert(triton::gcu::canUseSubView(tileType, tensorType) &&
+                 "useSmemTile set for a tile without a per-warp view");
+          auto tileLastUser =
+              triton::gcu::getSharedTileLastUser(result, userAnalysis);
+          tile = syncAllocOp(rewriter, loc, tileLastUser, userAnalysis,
+                             replaced2Origin, tileType);
         }
-      } else {
-        auto lastUser = userAnalysis.getLastUser(result);
-        buffer = syncAllocOp(rewriter, loc, lastUser, userAnalysis,
-                             replaced2Origin, resultType);
+        // A memref only once the destination is converted, and a per-warp view
+        // only when the converted layout still allows one (canUseSubView is
+        // checked again on the converted type): otherwise the result is staged
+        // and the publish store copies it into the tile.
+        if (tile && isa<MemRefType>(tile.getType()))
+          buffer = triton::gcu::getSharedTileWarpView(rewriter,
+                                                      result.getType(), tile);
+        if (buffer) {
+          smemTile = tile;
+          consumedStore = publishStore ? publishStore.getOperation() : nullptr;
+        }
+      }
+      if (!buffer) {
+        if (desc.storage == BufferStorage::Stack) {
+          if (desc.reuseInputIndex) {
+            buffer = remappedOperands[*desc.reuseInputIndex];
+          } else {
+            auto allocaOp = rewriter.create<memref::AllocaOp>(loc, resultType);
+            allocaOp.setAlignment(kOaccSizeInBytes);
+            buffer = allocaOp.getResult();
+          }
+        } else {
+          auto lastUser = userAnalysis.getLastUser(result);
+          buffer = syncAllocOp(rewriter, loc, lastUser, userAnalysis,
+                               replaced2Origin, resultType);
+        }
       }
       // `output` is what the loop body stores into (possibly an i1->i8 view or
       // a 1-D reinterpret cast); the region result keeps the original buffer.
       Value output = buffer;
-      if (elementTy.isInteger(1) && !desc.useAlloca) {
+      if (elementTy.isInteger(1) && desc.storage != BufferStorage::Stack) {
         output = convertI1MemrefToI8Memref(buffer);
         outputElemTy = rewriter.getI8Type();
         if (fusionDesc->loopDepth != 1) {
@@ -754,21 +767,21 @@ struct GCUElementwiseFusionOpLowering
             MemRefType::get(ArrayRef<int64_t>{totalNumElems}, outputElemTy),
             output, 0, ArrayRef<int64_t>{totalNumElems}, ArrayRef<int64_t>{1});
       }
-      outputs.push_back(output);
-      // The stores above target the per-warp view; consumers of the fused
-      // region's result must see the tile itself.
-      results.push_back(smemTile ? smemTile : buffer);
+      outputs[i] = output;
+      results[i] = smemTile ? smemTile : buffer;
+      if (consumedStore)
+        consumedStores.push_back(consumedStore);
     }
 
     SmallVector<Value> inputs;
     for (auto [i, operand] : llvm::enumerate(op.getOperands())) {
       const auto &desc = inputDescs[i];
       Value input = remappedOperands[i];
-      if (desc.kind == InputKind::MemRef) {
+      if (desc.kind == ValueKind::MemRef) {
         auto memrefTy = cast<MemRefType>(input.getType());
         auto elementType = memrefTy.getElementType();
         auto inputElementTy = elementType;
-        if (elementType.isInteger(1) && !desc.isAllocaInput &&
+        if (elementType.isInteger(1) && desc.storage != BufferStorage::Stack &&
             !(desc.broadcastDesc &&
               desc.broadcastDesc->kind == BroadcastKind::BroadcastOnLastDim)) {
           input = convertI1MemrefToI8Memref(input);
@@ -900,7 +913,7 @@ struct GCUElementwiseFusionOpLowering
             }
           }
         }
-      } else if (desc.kind == InputKind::Ptr) {
+      } else if (desc.kind == ValueKind::Ptr) {
         Value memref = rewriter.create<mlir::gcu::PtrToMemRefOp>(
             loc,
             MemRefType::get(
@@ -910,14 +923,16 @@ struct GCUElementwiseFusionOpLowering
         for (unsigned j = 0; j < loopUnrollCount; ++j) {
           operandMaps[j].map(op.getRegion().getArgument(argNum), memref);
         }
-      } else if (desc.kind == InputKind::MemRef && !desc.isAllocaInput) {
+      } else if (desc.kind == ValueKind::MemRef &&
+                 desc.storage != BufferStorage::Stack) {
         initValues.emplace_back(b.tarAddr(input));
       }
     }
 
     unsigned numInputTarAddrs = initValues.size();
     for (auto [idx, output] : llvm::enumerate(outputs)) {
-      if (!outputDescs[idx].useAlloca)
+      if (outputDescs[idx].storage &&
+          outputDescs[idx].storage != BufferStorage::Stack)
         initValues.emplace_back(b.tarAddr(output));
     }
     auto tarStride = b.tarValue(kOaccSizeInBytes);
@@ -1026,7 +1041,9 @@ struct GCUElementwiseFusionOpLowering
     };
     SmallVector<BcastChunk> bcastChunks;
     if (packBcast && useLoadStoreInstrOps.empty()) {
-      unsigned chunkSlotsLeft = fusionDesc->oaccSlotsLeft;
+      // Running demand of the packed lowering: what the region already costs
+      // plus every chunk accepted so far (per-chunk charge below).
+      unsigned demand = fusionDesc->oaccBaseDemand;
       for (unsigned j = 0; j < inputs.size(); ++j) {
         const auto &desc = inputDescs[j];
         if (!desc.broadcastDesc ||
@@ -1074,13 +1091,20 @@ struct GCUElementwiseFusionOpLowering
         if (chunkLanes % cnt != 0 ||
             (chunkLanes < rowLanes && rowLanes % chunkLanes != 0))
           continue;
-        // A carried chunk stays resident across the whole loop, so it has to
-        // fit the OACC budget the unroll plan left free.
+        // A carried chunk stays resident across the loop and each lane
+        // broadcast per trip re-materialises a full-width vector. One chunk
+        // costs ~one value (d_weight/d_hidden: +8 slices, 0 spills); a second
+        // measured catastrophic (dv_local idx2: 743us, 9 OACC spills, 18.9KB
+        // stack), so allow one packed input per region.
         const unsigned chunkSlots =
             (chunkLanes * bpe + kOaccSizeInBytes - 1) / kOaccSizeInBytes;
-        if (chunkSlots > chunkSlotsLeft)
+        const unsigned packExtra =
+            chunkSlots + std::max(1u, fusionDesc->oaccPerValue);
+        if (!bcastChunks.empty())
           continue;
-        chunkSlotsLeft -= chunkSlots;
+        if (demand + packExtra > fusionDesc->oaccBudget)
+          continue;
+        demand += packExtra;
         auto chunkTy =
             VectorType::get(ArrayRef<int64_t>{chunkLanes}, elementTy);
         Value init = rewriter.create<vector::LoadOp>(
@@ -1095,6 +1119,22 @@ struct GCUElementwiseFusionOpLowering
           chunk.iterArgIdx = initValues.size();
           initValues.push_back(chunk.init);
         }
+    }
+
+    llvm::SmallDenseMap<Operation *, unsigned> reduceAccIndices;
+    for (auto reduceOp : fusionDesc->reduceOps) {
+      auto combineOpDesc = triton::gcu::CombineOpDesc(reduceOp);
+      auto identityAttrs = combineOpDesc.inferIdentityAttrs(rewriter);
+      if (failed(identityAttrs)) {
+        reduceOp->emitError("failed to infer reduction identity attributes");
+        return failure();
+      }
+      auto accVecType = VectorType::get(ArrayRef<int64_t>{vectorLength},
+                                        (*identityAttrs)[0].getType());
+      Value initValue = rewriter.create<arith::ConstantOp>(
+          loc, DenseElementsAttr::get(accVecType, (*identityAttrs)[0]));
+      reduceAccIndices[reduceOp] = initValues.size();
+      initValues.push_back(initValue);
     }
 
     auto loopBody = [&](OpBuilder &builder, Location loc, Value loopIter,
@@ -1246,7 +1286,7 @@ struct GCUElementwiseFusionOpLowering
                 }
               }
             }
-          } else if (desc.isAllocaInput) {
+          } else if (desc.storage == BufferStorage::Stack) {
             auto memrefType = cast<MemRefType>(inputs[j].getType());
             auto elementTy = memrefType.getElementType();
             Value offset = computeAllocaOffset(i);
@@ -1303,7 +1343,7 @@ struct GCUElementwiseFusionOpLowering
                               subVectors)
                           ->getResult(0);
             operandMaps[i].map(op.getRegion().getArgument(j), loadedVector);
-          } else if (desc.kind == InputKind::MemRef) {
+          } else if (desc.kind == ValueKind::MemRef) {
             auto elementTy =
                 cast<MemRefType>(inputs[j].getType()).getElementType();
             Value inputTarAddr = iterArgValues[k];
@@ -1316,7 +1356,7 @@ struct GCUElementwiseFusionOpLowering
             operandMaps[i].map(op.getRegion().getArgument(j), loadedVector);
             iterArgValues[k] = inputTarAddr;
             ++k;
-          } else if (desc.kind == InputKind::Ptr) {
+          } else if (desc.kind == ValueKind::Ptr) {
             continue;
           } else {
             operandMaps[i].map(op.getRegion().getArgument(j), inputs[j]);
@@ -1641,6 +1681,26 @@ struct GCUElementwiseFusionOpLowering
               iterArgValues[iterArgIndexMap[&o]] =
                   rewriter.create<arith::AddIOp>(
                       loc, iterArgValues[iterArgIndexMap[&o]], step);
+            } else if (auto reduceOp = dyn_cast<triton::ReduceOp>(o)) {
+              auto iterArgIndex = reduceAccIndices[reduceOp];
+              Value acc = iterArgValues[iterArgIndex];
+              Value operand = operandMaps[i].lookup(reduceOp.getOperand(0));
+              if (cast<VectorType>(operand.getType())
+                      .getElementType()
+                      .isInteger(1)) {
+                operand =
+                    builder
+                        .create<gcu::VectorConvertOp>(
+                            loc,
+                            VectorType::get(ArrayRef<int64_t>{vectorLength},
+                                            builder.getIntegerType(8)),
+                            operand)
+                        .getResult(0);
+              }
+              auto combineOpDesc = triton::gcu::CombineOpDesc(reduceOp);
+              iterArgValues[iterArgIndex] =
+                  combineOpDesc.applyVectorizedCombine(
+                      builder, loc, ValueRange{acc, operand}, vectorLength)[0];
             } else {
               handleCommonOp(o, builder, operandMaps[i], vectorLength,
                              needCvtDataLayout);
@@ -1657,8 +1717,12 @@ struct GCUElementwiseFusionOpLowering
               op.getRegion().back().getTerminator())) {
         for (unsigned i = 0; i < loopUnrollCount; ++i) {
           for (unsigned j = 0, k = 0; j < yieldOp.getNumOperands(); ++j) {
+            if (!outputDescs[j].storage)
+              continue;
+            if (llvm::is_contained(fusionDesc->reduceResultIndices, j))
+              continue;
             auto v = operandMaps[i].lookup(yieldOp.getOperand(j));
-            if (outputDescs[j].useAlloca) {
+            if (outputDescs[j].storage == BufferStorage::Stack) {
               Value offset = computeAllocaOffset(i);
               builder.create<vector::StoreOp>(loc, v, outputs[j],
                                               ValueRange{offset});
@@ -1696,6 +1760,45 @@ struct GCUElementwiseFusionOpLowering
           loopAnnotation);
     };
 
+    auto getReduceAccValues = [&](ValueRange loopResults) {
+      SmallVector<Value> accValues;
+      accValues.reserve(fusionDesc->reduceOps.size());
+
+      for (auto reduceOp : fusionDesc->reduceOps) {
+        unsigned accIdx = reduceAccIndices[reduceOp];
+        accValues.push_back(loopResults[accIdx]);
+      }
+      return accValues;
+    };
+    auto processReduceResults = [&](ValueRange accValues) {
+      assert(accValues.size() == fusionDesc->reduceOps.size());
+      for (auto [idx, reduceOp] : llvm::enumerate(fusionDesc->reduceOps)) {
+        triton::gcu::CombineOpDesc combineDesc(reduceOp);
+        Value accValue = accValues[idx];
+        if (totalNumElems < vectorLength) {
+          auto accElementType =
+              cast<VectorType>(accValue.getType()).getElementType();
+          SmallVector<Type> vectorTypes(
+              vectorLength / totalNumElems,
+              VectorType::get(ArrayRef<int64_t>{totalNumElems},
+                              accElementType));
+          accValue =
+              rewriter.create<gcu::VectorConvertOp>(loc, vectorTypes, accValue)
+                  .getResult(0);
+        }
+        Value result = triton::gcu::reduceVectorLanes(rewriter, loc,
+                                                      combineDesc, accValue)[0];
+        if (outputDescs[fusionDesc->reduceResultIndices[idx]].kind ==
+            ValueKind::Scalar) {
+          results[fusionDesc->reduceResultIndices[idx]] = result;
+        } else {
+          rewriter.create<memref::StoreOp>(
+              loc, result, outputs[fusionDesc->reduceResultIndices[idx]],
+              ValueRange{rewriter.create<arith::ConstantIndexOp>(loc, 0)});
+        }
+      }
+    };
+
     if (!useLoadStoreInstrOps.empty()) {
       auto step = rewriter.create<arith::ConstantIndexOp>(
           loc, vectorLength * loopUnrollCount);
@@ -1704,25 +1807,29 @@ struct GCUElementwiseFusionOpLowering
           rewriter.create<arith::ConstantIndexOp>(loc, totalNumElems);
 
       if (mask) {
-        rewriter.create<scf::IfOp>(
+        auto ifOp = rewriter.create<scf::IfOp>(
             loc, mask,
-            [&](OpBuilder &builder, Location loc) {
-              auto forOp = builder.create<scf::ForOp>(
-                  loc, lowerBound, upperBound, step, initValues, loopBody);
+            [&](OpBuilder &b, Location loc) {
+              auto forOp = b.create<scf::ForOp>(loc, lowerBound, upperBound,
+                                                step, initValues, loopBody);
               setUnrollFullAttr(forOp);
-              builder.create<scf::YieldOp>(loc);
+              b.create<scf::YieldOp>(loc,
+                                     getReduceAccValues(forOp.getResults()));
             },
-            [&](OpBuilder &builder, Location loc) {
+            [&](OpBuilder &b, Location loc) {
               disableLoadStroreInstrOptimize = true;
-              auto forOp = builder.create<scf::ForOp>(
-                  loc, lowerBound, upperBound, step, initValues, loopBody);
+              auto forOp = b.create<scf::ForOp>(loc, lowerBound, upperBound,
+                                                step, initValues, loopBody);
               setUnrollFullAttr(forOp);
-              builder.create<scf::YieldOp>(loc);
+              b.create<scf::YieldOp>(loc,
+                                     getReduceAccValues(forOp.getResults()));
             });
+        processReduceResults(ifOp.getResults());
       } else {
         auto forOp = rewriter.create<scf::ForOp>(loc, lowerBound, upperBound,
                                                  step, initValues, loopBody);
         setUnrollFullAttr(forOp);
+        processReduceResults(getReduceAccValues(forOp.getResults()));
       }
     } else {
       auto forOp = rewriter.create<scf::ForOp>(
@@ -1733,6 +1840,7 @@ struct GCUElementwiseFusionOpLowering
           rewriter.create<arith::ConstantIndexOp>(loc, 1), initValues,
           loopBody);
       setUnrollFullAttr(forOp);
+      processReduceResults(getReduceAccValues(forOp.getResults()));
     }
 
     for (unsigned i = 0; i < op->getNumResults(); ++i) {
@@ -1748,6 +1856,11 @@ struct GCUElementwiseFusionOpLowering
         results[i] = localMemory;
       }
     }
+
+    // Every erased store would only copy a tile onto itself: its source result
+    // is that tile now.
+    for (Operation *store : consumedStores)
+      rewriter.eraseOp(store);
 
     leaveTritionOp(rewriter, op);
     if (results.empty()) {
@@ -2668,53 +2781,6 @@ private:
     return;
   }
 
-  Operation *generateSplitSelectOp(arith::SelectOp op, OpBuilder &builder,
-                                   IRMapping &map, unsigned vectorLength,
-                                   unsigned maxVectorLength) const {
-    auto loc = op.getLoc();
-
-    Value condition = map.lookup(op.getCondition());
-    Value trueValue = map.lookup(op.getTrueValue());
-    Value falseValue = map.lookup(op.getFalseValue());
-
-    unsigned numSplits = (vectorLength + maxVectorLength - 1) / maxVectorLength;
-
-    SmallVector<Type> conditionTypes;
-    for (unsigned i = 0; i < numSplits; ++i) {
-      unsigned currentLen = getSplitLength(i, vectorLength, maxVectorLength);
-      conditionTypes.push_back(VectorType::get(ArrayRef<int64_t>{currentLen},
-                                               builder.getIntegerType(1)));
-    }
-    auto conditionSplits =
-        builder.create<gcu::VectorConvertOp>(loc, conditionTypes, condition);
-
-    SmallVector<Type> valueTypes;
-    auto valueElementType = getElementTypeOrSelf(op.getResult().getType());
-    for (unsigned i = 0; i < numSplits; ++i) {
-      unsigned currentLen = getSplitLength(i, vectorLength, maxVectorLength);
-      valueTypes.push_back(
-          VectorType::get(ArrayRef<int64_t>{currentLen}, valueElementType));
-    }
-    auto trueSplits =
-        builder.create<gcu::VectorConvertOp>(loc, valueTypes, trueValue);
-    auto falseSplits =
-        builder.create<gcu::VectorConvertOp>(loc, valueTypes, falseValue);
-
-    SmallVector<Value> resultSplits;
-    for (unsigned i = 0; i < numSplits; ++i) {
-      Value resultSplit = builder.create<arith::SelectOp>(
-          loc, conditionSplits.getResult(i), trueSplits.getResult(i),
-          falseSplits.getResult(i));
-      resultSplits.push_back(resultSplit);
-    }
-
-    auto mergedResult = builder.create<gcu::VectorConvertOp>(
-        loc, VectorType::get(ArrayRef<int64_t>{vectorLength}, valueElementType),
-        resultSplits);
-    map.map(op.getResult(), mergedResult.getResult(0));
-    return mergedResult;
-  }
-
   Operation *generateSplitExtUIOp(arith::ExtUIOp op, OpBuilder &builder,
                                   IRMapping &map, unsigned vectorLength,
                                   unsigned maxVectorLength) const {
@@ -3035,37 +3101,49 @@ private:
     Operation *newOp;
     if (auto selectOp = dyn_cast<arith::SelectOp>(op)) {
       auto condition = selectOp.getCondition();
-      auto mapValue = map.lookup(condition);
-      if (getElementTypeOrSelf(mapValue.getType()).isInteger(8)) {
+      auto trueValue = selectOp.getTrueValue();
+      auto falseValue = selectOp.getFalseValue();
+      auto condMapped = map.lookup(condition);
+      auto trueMapped = map.lookup(trueValue);
+      auto falseMapped = map.lookup(falseValue);
+
+      if (getElementTypeOrSelf(condMapped.getType()).isInteger(8)) {
         map.map(condition,
                 builder
                     .create<gcu::VectorConvertOp>(
                         op.getLoc(),
                         VectorType::get(ArrayRef<int64_t>{vectorLength},
                                         builder.getIntegerType(1)),
-                        mapValue)
+                        condMapped)
                     .getResult(0));
       }
-
-      unsigned maxVectorLength = vectorLength;
-      auto conditionDefOp = condition.getDefiningOp();
-      if (conditionDefOp && isa<arith::CmpIOp, arith::CmpFOp>(conditionDefOp)) {
-        auto lhsValue = map.lookup(conditionDefOp->getOperand(0));
-        auto rhsValue = map.lookup(conditionDefOp->getOperand(1));
-        unsigned lhsBpe =
-            mlir::triton::gcu::getBpe(getElementTypeOrSelf(lhsValue.getType()));
-        unsigned rhsBpe =
-            mlir::triton::gcu::getBpe(getElementTypeOrSelf(rhsValue.getType()));
-        unsigned bpe = std::max(lhsBpe, rhsBpe);
-        maxVectorLength = 4 * kOaccSizeInBytes / bpe;
+      // when the left and right operand types do not match, one party performs
+      // type raising
+      if (getElementTypeOrSelf(trueMapped.getType()).isInteger(1) &&
+          getElementTypeOrSelf(falseMapped.getType()).isInteger(8)) {
+        map.map(trueValue,
+                builder
+                    .create<gcu::VectorConvertOp>(
+                        op.getLoc(),
+                        VectorType::get(ArrayRef<int64_t>{vectorLength},
+                                        builder.getIntegerType(8)),
+                        trueMapped)
+                    .getResult(0));
+      } else if (getElementTypeOrSelf(trueMapped.getType()).isInteger(8) &&
+                 getElementTypeOrSelf(falseMapped.getType()).isInteger(1)) {
+        map.map(falseValue,
+                builder
+                    .create<gcu::VectorConvertOp>(
+                        op.getLoc(),
+                        VectorType::get(ArrayRef<int64_t>{vectorLength},
+                                        builder.getIntegerType(8)),
+                        falseMapped)
+                    .getResult(0));
       }
-      if (vectorLength > maxVectorLength) {
-        newOp = generateSplitSelectOp(selectOp, builder, map, vectorLength,
-                                      maxVectorLength);
-      } else {
-        newOp = builder.clone(op, map);
-        map.map(condition, mapValue);
-      }
+      newOp = builder.clone(op, map);
+      map.map(condition, condMapped);
+      map.map(trueValue, trueMapped);
+      map.map(falseValue, falseMapped);
     } else if (auto cvtOp = dyn_cast<arith::ExtUIOp>(op)) {
       if (cast<TensorType>(cvtOp.getIn().getType())
               .getElementType()

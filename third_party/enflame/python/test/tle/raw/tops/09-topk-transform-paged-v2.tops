@@ -1,0 +1,1040 @@
+// Copyright 2026 Enflame. All Rights Reserved.
+// ---------------------------------------------------------------------------
+// id4 sglang `topk_transform_paged_v2` -- TLE-Raw row body for the test tree.
+//
+// Ported from triton_kernel_gcu/kernels/sglang/_topk_paged_raw_v1/ (the id4
+// full-raw prototype), reusing the production id3 row-tile / two-stage shape:
+//   * the persistent row loop and row -> scalar mapping live in TLE-Struct;
+//   * one raw call covers ROW_TILE=4 rows, one row per worker;
+//   * stage-1 converges a row and only marks exact-fallback rows;
+//   * stage-2 repairs flagged rows.
+// Driver: 09-topk-transform-paged-v2.py.
+//
+// id4-specific epilogue (the only semantic difference from id3):
+//   dst[i] = (page_tables[b][min(col >> page_bits, n_pages - 1)] << page_bits)
+//            | (col & page_mask)                 // identity when n_pages == 0
+//   out_raw_indices[i] = col                    // optional second output
+// `k` is a runtime scalar in (0, 2048], not a compile-time TOPK.
+//
+// The rest is inherited from the id3 v2 raw body: order-preserving keys,
+// cross-row pivot pipe + sample pivot, candidate compaction, exact fallback
+// for cap/tie edges; candidate buffers are allocated by Triton
+// (`tle.gpu.alloc`) and passed through `local_ptr`, so raw must not declare
+// its own `__local__` arrays (both start at VDMEM offset 0).
+//
+// Implementation notes:
+//   * keys: key = bits ^ ((bits >> 31) & 0x7fffffff)
+//   * u* = k-th largest; ties take the first `need` columns in ascending
+//     column order; output is ascending by column, padded with -1.
+//   * n <= k (naive): paged(0..n) + (-1) tail; no pivot, no candidate buffer.
+//   * candidate buffers hold only the first min(cnt, cap) slots; finish must
+//     always use the untruncated cnt and fall back to exact bisect when cap is
+//     exceeded.
+//   * gather/scatter offsets are unsigned byte offsets (VU); vector shifts use
+//     VU counts. There is no vector min: use `tcle::vsel(cmp, a, b)`.
+//   * masked loads that mean "minimum" must use other=-1 (keyify -> INT32_MIN),
+//     not 0.
+//   * pivot margin is in key space; the pipe bias is bias_elems (448 for long
+//     network rows, 128 for short/capture rows) * learned spacing, so the
+//     element-count margin is independent of n.
+// ===========================================================================
+#include <stdint.h>
+#include <tcle_general.h>
+#include <tops.h>
+#include <tops/topscc_types.h>
+
+typedef __vector int VI;
+typedef __vector bool int MB;
+typedef __vector unsigned int VU;
+
+namespace tpaged_raw {
+
+constexpr int VL = 128; // i32 通道数
+// sweep 的批载宽度：id4 长行混合分布上 UN=15 最优；16+ 开始吃寄存器
+// （MLP 反而下降），4 则没有把 load 延迟叠起来。
+constexpr int SWEEP_UN = 15;
+// pipe 的 margin 用**元素数**表达，再由实测的「每元素占多少键」spacing 折算成
+// 键空间 ⇒ cnt ≈ k + bias_elems 与 n 无关。长行 (n > 64Ki) 的行间长度跳变大，
+// 用 448 元素余量压住 pipe 失手率；capture / 短行保持 128，避免候选缓冲区膨胀。
+constexpr int BIAS_ELEMS = 448;
+constexpr int BIAS_ELEMS_SMALL = 128;
+
+// tcle 的 load/store/gather 地址参数是 void*（不是 const void*）；这里集中
+// 做非 const 转换，避免每次调用点写 const_cast。
+__device__ __forceinline__ void *raw_ptr(int32_t *p) {
+  return reinterpret_cast<void *>(p);
+}
+
+__device__ __forceinline__ void *raw_ptr(const int32_t *p) {
+  return reinterpret_cast<void *>(const_cast<int32_t *>(p));
+}
+
+__device__ __forceinline__ VI keyify(VI b) {
+  // 有符号保序键：正数保持，负数翻转低 31 位（-inf < -0.0 < +0.0 < +inf）
+  return b ^ ((b >> 31) & 0x7fffffff);
+}
+
+__device__ __forceinline__ int64_t isqrt64(int64_t v) {
+  if (v <= 0)
+    return 0;
+  int64_t r = 0;
+  int64_t bit = static_cast<int64_t>(1) << 62;
+  while (bit > v)
+    bit >>= 2;
+  while (bit) {
+    if (v >= r + bit) {
+      v -= r + bit;
+      r = (r >> 1) + bit;
+    } else {
+      r >>= 1;
+    }
+    bit >>= 2;
+  }
+  return r;
+}
+
+__device__ __forceinline__ int32_t sat_sub_i32(int32_t a, int32_t b) {
+  int64_t t = static_cast<int64_t>(a) - static_cast<int64_t>(b);
+  if (t < static_cast<int64_t>(INT32_MIN) + 1)
+    t = static_cast<int64_t>(INT32_MIN) + 1;
+  return static_cast<int32_t>(t);
+}
+
+__device__ __forceinline__ int32_t sat_mul_i32(int32_t a, int32_t b) {
+  int64_t t = static_cast<int64_t>(a) * static_cast<int64_t>(b);
+  if (t > static_cast<int64_t>(INT32_MAX))
+    t = static_cast<int64_t>(INT32_MAX);
+  return static_cast<int32_t>(t);
+}
+
+__device__ __forceinline__ int32_t sat_add_i32(int32_t a, int32_t b) {
+  int64_t t = static_cast<int64_t>(a) + static_cast<int64_t>(b);
+  if (t > static_cast<int64_t>(INT32_MAX))
+    t = static_cast<int64_t>(INT32_MAX);
+  return static_cast<int32_t>(t);
+}
+
+// 尾部掩码：**前 n 个 lane 置位**（n 自动 clamp 到 [0, VL]）。
+__device__ __forceinline__ MB lane_prefix(int32_t n) {
+  n = (n < 0) ? 0 : n;
+  n = (n > VL) ? VL : n;
+  return tcle::vset_mb<MB>(n);
+}
+
+// 掩码计数（编译期 MODE：0 = >=v，1 = >v，2 = ==v）
+template <int MODE> __device__ __forceinline__ int32_t cntv(VI kv, VI vv) {
+  MB m = (MODE == 0) ? (kv >= vv) : ((MODE == 1) ? (kv > vv) : (kv == vv));
+  return tcle::popc_mb<0>(m);
+}
+
+// 同上，但剔除谓词化 load 的填充 lane（other=0 的 0 键在 v<=0 时会误判）
+template <int MODE>
+__device__ __forceinline__ int32_t cntvm(VI kv, VI vv, MB vm) {
+  MB m = (MODE == 0) ? (kv >= vv) : ((MODE == 1) ? (kv > vv) : (kv == vv));
+  return tcle::popc_mb<0>(m & vm);
+}
+
+// 候选缓冲区 [cnt] 上满足条件的个数。**入参必须是已 keyify 的键**。
+// 4 路独立累加 + 批量 load：候选缓冲区在 VDMEM，单链 `acc += popc(load(...))`
+// 是**延迟受限** 的（实测二分一轮 ~40 cycle/向量），批量后同一轮开销降到 ~1/3。
+template <int MODE, int UNV = 8>
+__device__ __forceinline__ int32_t vcount(const int32_t *p, int32_t cnt,
+                                          int32_t v) {
+  VI vv = (VI)(v);
+  // ---- 小 N 快路（≤4 向量）----
+  // 热点路径的边界带只有 ~3 个向量（cntb ≈ cnt - chi ≈ 384），下面 UNV=8 的批载
+  // 循环**一次都进不去**，实际跑的是串行单向量链（load→cmp→popc→add
+  // 逐向量依赖， ~40 cycle/向量）。这里把 4 条 load 背靠背发出（谓词化 ⇒ 越界
+  // lane 不访存）， 把 ~3×40 cycle 压到 ~1×40。冷启动行（14
+  // 向量）与整个候选缓冲区（17+ 向量）不走这里。
+  if (cnt <= 4 * VL) {
+    MB m0 = lane_prefix(cnt);
+    MB m1 = lane_prefix(cnt - VL);
+    MB m2 = lane_prefix(cnt - 2 * VL);
+    MB m3 = lane_prefix(cnt - 3 * VL);
+    VI k0 = tcle::load<VI>(raw_ptr(p), (VI)0, m0);
+    VI k1 = tcle::load<VI>(raw_ptr(p + VL), (VI)0, m1);
+    VI k2 = tcle::load<VI>(raw_ptr(p + 2 * VL), (VI)0, m2);
+    VI k3 = tcle::load<VI>(raw_ptr(p + 3 * VL), (VI)0, m3);
+    return cntvm<MODE>(k0, vv, m0) + cntvm<MODE>(k1, vv, m1) +
+           cntvm<MODE>(k2, vv, m2) + cntvm<MODE>(k3, vv, m3);
+  }
+  int32_t acc = 0;
+  int32_t c = 0;
+  for (; c + UNV * VL <= cnt; c += UNV * VL) {
+    VI ks[UNV];
+    for (int32_t u = 0; u < UNV; u++)
+      ks[u] = tcle::load<VI>(raw_ptr(p + c + u * VL));
+    int32_t a[UNV];
+    for (int32_t u = 0; u < UNV; u++)
+      a[u] = cntv<MODE>(ks[u], vv);
+    for (int32_t u = 0; u < UNV; u++)
+      acc += a[u];
+  }
+  for (; c + VL <= cnt; c += VL)
+    acc += cntv<MODE>(tcle::load<VI>(raw_ptr(p + c)), vv);
+  int32_t rem = cnt - c;
+  if (rem > 0) {
+    MB mv = lane_prefix(rem);
+    VI kv = tcle::load<VI>(raw_ptr(p + c), (VI)0, mv);
+    MB m = (MODE == 0) ? (kv >= vv) : ((MODE == 1) ? (kv > vv) : (kv == vv));
+    acc += tcle::popc_mb<0>(m & mv);
+  }
+  return acc;
+}
+
+// 整行上满足条件的个数（行里是 fp32 位模式 ⇒ 先 keyify）。
+// UN=16：整行 16384 元素 = 128 向量，8 轮批载刚好覆盖；先把 16 条 load
+// 背靠背发出， 再统一 keyify + 计数，把 GM 延迟叠进一轮（归档件 v2 实测 UN=4→16
+// 是行扫描最优区间）。 批载之后单独补一级「整向量」循环：否则 UN-1=15
+// 个向量的余量会掉进掩码尾段，逐向量串行。
+template <int MODE, int UN = 16>
+__device__ __forceinline__ int32_t count_row(const int32_t *row, int32_t n,
+                                             int32_t v) {
+  VI vv = (VI)(v);
+  int32_t acc = 0;
+  int32_t c = 0;
+  for (; c + UN * VL <= n; c += UN * VL) {
+    VI raw[UN];
+    // ① load 全部先发
+    for (int32_t u = 0; u < UN; u++)
+      raw[u] = tcle::load<VI>(raw_ptr(row + c + u * VL));
+    int32_t a[UN];
+    for (int32_t u = 0; u < UN; u++)
+      a[u] = cntv<MODE>(keyify(raw[u]), vv); // ② 再 keyify + 计数
+    for (int32_t u = 0; u < UN; u++)
+      acc += a[u];
+  }
+  for (; c + VL <= n; c += VL)
+    acc += cntv<MODE>(keyify(tcle::load<VI>(raw_ptr(row + c))), vv);
+  if (c < n) {
+    MB mv = lane_prefix(n - c);
+    VI kv = keyify(tcle::load<VI>(raw_ptr(row + c), (VI)0, mv));
+    MB m = (MODE == 0) ? (kv >= vv) : ((MODE == 1) ? (kv > vv) : (kv == vv));
+    acc += tcle::popc_mb<0>(m & mv);
+  }
+  return acc;
+}
+
+// 缓冲 [cnt] 的窗口 [lo, hi) 内求「第 k 大」的键：返回满足 count(>=u) >= k 的
+// 最大键 u，以及 c = count(> u)（并列个数 = k - c，恒 >= 1）。
+// 用于：样本定枢（k = 样本目标秩）/ 候选缓冲区内抬高 u*。
+// MAXR 限制轮数：全精度二分的 32 轮里，最后 ~16 轮只是把键区间从 2^16 收到 1，
+// 对「定枢」毫无价值（枢只需要落在 u* 之下足够远，目标秩已含 3σ 余量）。
+template <int MAXR = 33>
+__device__ __forceinline__ void bisect_buf(const int32_t *p, int32_t cnt,
+                                           int32_t k, int64_t lo, int64_t hi,
+                                           int32_t *out_u, int32_t *out_c) {
+  int64_t l = lo, h = hi;
+  for (int32_t r = 0; r < MAXR; r++) {
+    if (h - l <= 1)
+      break;
+    int32_t mid = static_cast<int32_t>(l + ((h - l) >> 1));
+    int32_t c = vcount<0>(p, cnt, mid);
+    if (c >= k) {
+      l = mid;
+      if (c == k) // 命中即收敛（同 topsop find_k_bin 的 found_k）
+        break;
+    } else {
+      h = static_cast<int64_t>(mid) + 1;
+    }
+  }
+  int32_t u = static_cast<int32_t>(l);
+  *out_u = u;
+  *out_c = vcount<1>(p, cnt, u);
+}
+
+// 缓冲 [cnt] 窗口内求「第 k 大」的**牛顿割线**版本：返回满足 count(>=u) >= k 的
+// 最大键 u 与 c = count(> u)。要求 count(>= lo) >= k（调用方保证），clo
+// 即该计数。
+//
+// 为什么不用二分：键空间（≈ 浮点数的对数刻度）在这个窄窗里宽 ~1e6，纯二分要
+// 19~20 轮，而**每轮都是一条串行依赖链**（load→cmp→popc→add，~150 cycle），
+// 是整个选阈段的主成本。而「键/元素」的斜率上一行已经实测出来了（spacing），
+// 于是把「还差几个元素」直接乘成「还差多少键」即可一步到位 ——
+// **纯乘加、无除法** （GCU 上一次整除 ≈600 cycle，实测带除法的插值反而更慢）。
+// 斜率不准时靠区间夹逼兜底：Newton 只跑前 6
+// 轮，之后退回纯二分，语义与二分等价。
+__device__ __forceinline__ void locate_buf(const int32_t *p, int32_t cnt,
+                                           int32_t k, int32_t lo, int32_t hi,
+                                           int32_t clo, int32_t slope,
+                                           int32_t *out_u, int32_t *out_c) {
+  // l/h/v 必须 int64：键是有符号 int32，枢可能是「大负键」（= 正浮点），
+  // 上界 ub 可能是「大正键」，h - l 直接超 int32 ⇒ 有符号溢出后判成 h-l<=1，
+  // 于是**一次都不迭代**、u 原样返回枢（症状：need<0 ⇒ epi 取列序前 k 个 =
+  // 全错）。
+  int64_t l = lo, h = hi; // 不变式：count(>=l) >= k > count(>=h)
+  int64_t v = lo;
+  int32_t cv = clo; // 最近一个已知点
+  for (int32_t r = 0; r < 33; r++) {
+    if (h - l <= 1)
+      break;
+    const int64_t span = static_cast<int64_t>(h) - static_cast<int64_t>(l);
+    int64_t x;
+    if (r < 6 && slope > 0 && cv > 0) {
+      x = static_cast<int64_t>(v) +
+          static_cast<int64_t>(cv - k) * static_cast<int64_t>(slope);
+      // 贴边 ⇒ 改二分（避免「每次只挪 1」的病态步）
+      if (x <= static_cast<int64_t>(l) + (span >> 4) ||
+          x >= static_cast<int64_t>(h) - (span >> 4))
+        x = static_cast<int64_t>(l) + (span >> 1);
+      if (x <= static_cast<int64_t>(l))
+        x = static_cast<int64_t>(l) + 1;
+      if (x >= static_cast<int64_t>(h))
+        x = static_cast<int64_t>(h) - 1;
+    } else {
+      x = static_cast<int64_t>(l) + (span >> 1);
+    }
+    const int32_t c = vcount<0>(p, cnt, static_cast<int32_t>(x));
+    v = static_cast<int32_t>(x);
+    cv = c;
+    if (c >= k) {
+      l = v;
+      if (c == k) // 命中即收敛（同 topsop find_k_bin 的 found_k）
+        break;
+    } else {
+      h = v + 1;
+    }
+  }
+  const int32_t uu = static_cast<int32_t>(l);
+  *out_u = uu;
+  *out_c = vcount<1>(p, cnt, uu);
+}
+
+// 整行窗口 [lo, hi) 内求第 k 大（pivot 失手时的精确回退；每轮一趟整行读）
+__device__ __forceinline__ int32_t bisect_row(const int32_t *row, int32_t n,
+                                              int32_t k, int64_t lo,
+                                              int64_t hi) {
+  int64_t l = lo, h = hi;
+  for (int32_t r = 0; r < 33; r++) {
+    if (h - l <= 1)
+      break;
+    int32_t mid = static_cast<int32_t>(l + ((h - l) >> 1));
+    int32_t c = count_row<0>(row, n, mid);
+    if (c >= k) {
+      l = mid;
+      if (c == k)
+        break;
+    } else {
+      h = static_cast<int64_t>(mid) + 1;
+    }
+  }
+  return static_cast<int32_t>(l);
+}
+
+// 候选缓冲区内定位 u*（候选缓冲区完整：cnt <= cap）。窄窗优先：
+//   已知 piv <= u*（cnt >= k 时成立），若把上界压到 hi_hint（= 上一行 u* + 4σ
+//   键量）， 二分轮数从 ~31（全 i32 窗口）降到 ~21；hi_hint
+//   失效（count(>=hi_hint) >= k ⇒ u* >= hi_hint）则退回全窗口。**正确性由 count
+//   关系保证，不依赖 hi_hint 的质量**。
+__device__ __forceinline__ void cand_locate(const int32_t *candk, int32_t cnt,
+                                            int32_t k, int32_t piv,
+                                            int32_t hi_hint, int32_t *out_u,
+                                            int32_t *out_c) {
+  int64_t hi = static_cast<int64_t>(2147483648LL);
+  if (hi_hint > piv && vcount<0>(candk, cnt, hi_hint) < k)
+    hi = static_cast<int64_t>(hi_hint);
+  bisect_buf(candk, cnt, k, static_cast<int64_t>(piv)-1, hi, out_u, out_c);
+}
+
+// 一趟「计数 + 紧凑」：把 key >= piv 的候选按**列号序**写进候选缓冲区（键区 +
+// 列号区）， 返回**未截断**计数。候选缓冲区有效元素数 = min(cnt, cap)；cnt >
+// cap ⇒ 候选缓冲区被列号序截断， 不可用于精确裁剪。
+__device__ __forceinline__ int32_t sweep_compact(const int32_t *row, int32_t n,
+                                                 int32_t piv, int32_t *candk,
+                                                 int32_t *candi, int32_t cap) {
+  VI vp = (VI)(piv);
+  VI vcap = (VI)(cap);
+  int32_t base = 0;
+  int32_t c = 0;
+  // UN 路：先把 UN 个向量 load 一次发出（TAR 直读，填满 MLP），再串行 cmp/popc/
+  // miota/scatter —— base 的串行依赖只落在后半段。实测 UN=4 最优。
+  constexpr int UN = SWEEP_UN;
+  VI keys[UN];
+  for (; c + UN * VL <= n; c += UN * VL) {
+    for (int32_t u = 0; u < UN; u++)
+      keys[u] = tcle::load<VI>(raw_ptr(row + c + u * VL));
+    for (int32_t u = 0; u < UN; u++) {
+      VI key = keyify(keys[u]);
+      MB m = key >= vp;
+      VU idxu = tcle::mid<VU, 0>(c + u * VL);
+      VI idx = (VI)(idxu);
+      VI rk = tcle::miota(m) + (VI)(base);
+      MB keep = m & (rk < vcap);
+      tcle::scatter_cond(keep, key, candk, rk * 4);
+      tcle::scatter_cond(keep, idx, candi, rk * 4);
+      base += tcle::popc_mb<0>(m);
+    }
+  }
+  for (; c < n; c += VL) { // 残段（< UN 个向量）
+    VU idxu = tcle::mid<VU, 0>(c);
+    MB mv = idxu < (VU)(n);
+    VI idx = (VI)(idxu);
+    VI key = keyify(tcle::load<VI>(raw_ptr(row + c), (VI)0, mv));
+    MB m = (key >= vp) & mv;
+    VI rk = tcle::miota(m) + (VI)(base);
+    MB keep = m & (rk < vcap);
+    tcle::scatter_cond(keep, key, candk, rk * 4);
+    tcle::scatter_cond(keep, idx, candi, rk * 4);
+    base += tcle::popc_mb<0>(m);
+  }
+  return base;
+}
+
+// 候选缓冲区内「边界带」压缩：把 key ∈ [lo, hi) 的候选缓冲区元素收进
+// fb（**只存键**）。 返回收集到的**未截断**个数：> capb ⇒ 带溢出（fb
+// 被截断），调用方必须回退。 用途：把「找 u*」的候选集从 cnt(≈k)
+// 缩到带内元素数（≈几百）⇒ 二分每轮只读 1~4 个向量，而不是 17
+// 个。正确性靠调用方复核 count(>=hi) < k（见 row_all）。
+__device__ __forceinline__ void compact_band(const int32_t *candk, int32_t cnt,
+                                             int32_t lo, int32_t hi,
+                                             int32_t *fb, int32_t capb,
+                                             int32_t *out_cnt) {
+  VI vlo = (VI)(lo);
+  VI vhi = (VI)(hi);
+  VI vcap = (VI)(capb);
+  int32_t base = 0; // = count(>= lo)
+  int32_t c = 0;
+  VI ks[4];
+  // 候选缓冲区里 [0, cnt) 全是 key >= lo 的候选（首趟写入条件）⇒ 这里不必再与
+  // lo 比较。 并列（u* 恰好压在枢上）不必在这里单独计数：locate_buf 的下界就是
+  // piv， 计数不够时它自然收敛回 piv。
+  for (; c + 4 * VL <= cnt; c += 4 * VL) {
+    for (int32_t u = 0; u < 4; u++)
+      ks[u] = tcle::load<VI>(raw_ptr(candk + c + u * VL));
+    for (int32_t u = 0; u < 4; u++) {
+      MB m = ks[u] < vhi;
+      VI rk = tcle::miota(m) + (VI)(base);
+      MB keep = m & (rk < vcap);
+      tcle::scatter_cond(keep, ks[u], fb, rk * 4);
+      base += tcle::popc_mb<0>(m);
+    }
+  }
+  for (; c < cnt; c += VL) {
+    MB mv = lane_prefix(cnt - c);
+    VI k = tcle::load<VI>(raw_ptr(candk + c), (VI)0, mv);
+    MB m = (k < vhi) & mv;
+    VI rk = tcle::miota(m) + (VI)(base);
+    MB keep = m & (rk < vcap);
+    tcle::scatter_cond(keep, k, fb, rk * 4);
+    base += tcle::popc_mb<0>(m);
+  }
+  *out_cnt = base;
+}
+
+// ---------------------------------------------------------------------------
+// id4 page transform: col -> (page_tables[b][col >> page_bits] << page_bits)
+//                         | (col & page_mask).
+// n_pages == 0 means "no page table" (identity output).  The page-table row
+// is per-batch and already advanced by row_all.
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ VI paged_val(const int32_t *pt_row, VI col,
+                                        int32_t page_bits, int32_t page_mask,
+                                        int32_t n_pages) {
+  if (pt_row == nullptr || n_pages <= 0)
+    return col;
+  VU pg = ((VU)(col)) >> (VU)(page_bits);
+  VU vmax = (VU)(n_pages - 1);
+  pg = tcle::vsel(pg > vmax, vmax, pg);
+  VI pv = tcle::gather<VI>(raw_ptr(pt_row), pg * 4);
+  return (pv << (VI)(page_bits)) | (col & (VI)(page_mask));
+}
+
+// 候选缓冲区恰为答案（cnt == k ⇒ piv == u*）：候选缓冲区顺序 = 列号序，全部取出
+// ⇒ 一趟 gather + **连续 store**，没有比较 / miota / scatter。
+__device__ __forceinline__ int32_t emit_all(
+    const int32_t *candi, const int32_t *pt_row, int32_t *dst_row,
+    int32_t *raw_row, int32_t has_raw, int32_t cnt, int32_t page_bits,
+    int32_t page_mask, int32_t n_pages) {
+  for (int32_t c = 0; c < cnt; c += VL) {
+    MB mv = lane_prefix(cnt - c);
+    VI idx = tcle::load<VI>(raw_ptr(candi + c), (VI)(0), mv);
+    VI vals = paged_val(pt_row, idx, page_bits, page_mask, n_pages);
+    tcle::store(vals, raw_ptr(dst_row + c), mv);
+    if (has_raw != 0)
+      tcle::store(idx, raw_ptr(raw_row + c), mv);
+  }
+  return cnt;
+}
+
+// 通用写回（epilogue）：key > u* 全取 + key == u* 按列号序取前 need 个；kk =
+// 写出硬上界。 候选缓冲区必须**完整**（cnt <= cap，未截断）⇒ 候选缓冲区内 count
+// 与整行一致。
+__device__ __forceinline__ int32_t emit_cand(
+    const int32_t *candk, const int32_t *candi, const int32_t *pt_row,
+    int32_t *dst_row, int32_t *raw_row, int32_t has_raw, int32_t cnt,
+    int32_t u, int32_t need, int32_t kk, int32_t page_bits, int32_t page_mask,
+    int32_t n_pages) {
+  VI vu = (VI)(u);
+  VI vneed = (VI)(need);
+  VI vkk = (VI)(kk);
+  int32_t pos = 0;     // 已写出个数（take 的累计秩）
+  int32_t eq_seen = 0; // 已扫过的 == u* 个数
+  // 关键：**循环体内不留任何数据相关分支**（旧版的 `if (need > 0)` 把 17
+  // 个向量的 流水打断，实测贵 ~50us/整档）；恒算 +
+  // 谓词化后，并列逻辑与「本向量没有选中 元素」都由 scatter_cond
+  // 的掩码自然处理。并列（need>1）在随机浮点上概率≈0， 但语义完整。
+  for (int32_t c = 0; c * VL < cnt; c++) {
+    MB mv = lane_prefix(cnt - c * VL);
+    VI key = tcle::load<VI>(raw_ptr(candk + c * VL), (VI)(0), mv);
+    VI idx = tcle::load<VI>(raw_ptr(candi + c * VL), (VI)(0), mv);
+    VI vals = paged_val(pt_row, idx, page_bits, page_mask, n_pages);
+    MB gt = (key > vu) & mv;
+    MB eq = (key == vu) & mv;
+    VI er = tcle::miota(eq) + (VI)(eq_seen);
+    MB take = gt | (eq & (er < vneed));
+    VI rk = tcle::miota(take) + (VI)(pos);
+    MB keep = take & (rk < vkk);
+    tcle::scatter_cond(keep, vals, dst_row, rk * 4);
+    if (has_raw != 0)
+      tcle::scatter_cond(keep, idx, raw_row, rk * 4);
+    pos += tcle::popc_mb<0>(keep);
+    eq_seen += tcle::popc_mb<0>(eq);
+  }
+  return pos;
+}
+
+// 精确写回（epilogue，不依赖候选缓冲区、不依赖
+// cap）：**单趟归并**，按列号序直写 dst。
+//   take = (key > u*) | (key == u* & eqrank < need)，need = k - count(key > u*)
+// 先数出 need（一趟 count_row），再一趟边判边写：`miota(take)+pos` 给出的位置
+// 天然就是「整个 top-k 按列号升序」。
+//
+// 旧版（C9）把 `==u*` 的 need 个追加到末尾（集合对、顺序错）；34 例台账从不命中
+// 回退路径所以一直没暴露，历史上靠强制回退探针才现形。成本不变：33 趟 bisect
+// + 1 趟 count + 1 趟归并。
+__device__ __forceinline__ int32_t emit_row_direct(
+    const int32_t *row, int32_t n, const int32_t *pt_row, int32_t *dst_row,
+    int32_t *raw_row, int32_t has_raw, int32_t u, int32_t kk,
+    int32_t page_bits, int32_t page_mask, int32_t n_pages) {
+  VI vu = (VI)(u);
+  VI vkk = (VI)(kk);
+  // cgt = count(key > u*)（严格大于；bisect_row 保证 cgt <= kk-1）
+  int32_t cgt = count_row<1>(row, n, u);
+  if (cgt > kk)
+    cgt = kk; // 防御：u* 偏低时退化成「按列号取前 k 个严格大于的」
+  const int32_t need = kk - cgt;
+  VI vneed = (VI)(need);
+  int32_t pos = 0;
+  int32_t eq_seen = 0;
+  for (int32_t c = 0; c < n; c += VL) {
+    MB mv = lane_prefix(n - c);
+    VI key = keyify(tcle::load<VI>(raw_ptr(row + c), (VI)0, mv));
+    MB gt = (key > vu) & mv;
+    MB eq = (key == vu) & mv;
+    VI er = tcle::miota(eq) + (VI)(eq_seen);
+    MB take = gt | (eq & (er < vneed));
+    eq_seen += tcle::popc_mb<0>(eq);
+    int32_t nt = tcle::popc_mb<0>(take);
+    if (nt > 0) {
+      VU idxu = tcle::mid<VU, 0>(c);
+      VI idx = tcle::vsel(mv, (VI)idxu, (VI)0);
+      VI rk = tcle::miota(take) + (VI)(pos);
+      MB keep = take & (rk < vkk);
+      VI vals = paged_val(pt_row, idx, page_bits, page_mask, n_pages);
+      tcle::scatter_cond(keep, vals, dst_row, rk * 4);
+      if (has_raw != 0)
+        tcle::scatter_cond(keep, idx, raw_row, rk * 4);
+      pos += tcle::popc_mb<0>(keep);
+    }
+  }
+  return pos;
+}
+
+// 样本自推枢（尺度无关）：把行首 S 个键 keyify 后存进 buf，再在 buf 上二分出
+// 「样本秩 = S*(k+3σ)/n」处的键，σ = sqrt(k*n/S)。
+//   * buf 就是 **键区**，本树每个 sub-thread 只有 cap 槽（上游把 key/index 放在
+//     同一个 2*cap arena 里，样本 scratch 借用列号区，才敢用
+//     2*cap；本树两个候选缓冲区 各自独立 alloc，所以窗口上限必须是
+//     cap，否则会踩到下一个 sub-thread 的候选缓冲区）；
+//   * S = min(n, cap)：n <= cap 时样本就是整行 ⇒ 计数确定、无噪声；
+//   * n > cap 时用 3σ 余量，保证 cnt(>=piv) >= k 的概率极高（不是 100%，
+//     失手由外层 sample→精确回退兜底）；id4 的 n 到 262272 时 CAP=12288，
+//     给候选数留出余量，避免样本噪声直接触发整行精确回退；
+//   * buf 会被写成键（脏）——调用方随后必然重扫一趟候选缓冲区，故安全。
+__device__ __forceinline__ int32_t sample_pivot(const int32_t *row, int32_t n,
+                                                int32_t *buf, int32_t k,
+                                                int32_t smax) {
+  int32_t S = (n < smax) ? n : smax;
+  // 目标全行计数 = k + 3σ，σ = sqrt(k * n / S)（样本扇出到全行的标准差）
+  // id4 的 n 可到 262272、k=2048 ⇒ 4σ 目标会把候选数推到 cap 之外，
+  // 3σ 仍远高于 k，同时给 CAP 留出真实余量。
+  int64_t q = (static_cast<int64_t>(k) * static_cast<int64_t>(n)) /
+              static_cast<int64_t>(S);
+  int64_t tgt = static_cast<int64_t>(k) + 3 * isqrt64(q);
+  if (tgt > static_cast<int64_t>(n))
+    tgt = n;
+  int64_t srank =
+      (tgt * static_cast<int64_t>(S) + static_cast<int64_t>(n) - 1) /
+      static_cast<int64_t>(n);
+  if (srank < 1)
+    srank = 1;
+  if (srank > static_cast<int64_t>(S))
+    srank = S;
+  // 拷 + keyify；尾段 other=-1（负 NaN 位模式）⇒ keyify 后 =
+  // INT32_MIN，恒为最小
+  int32_t c = 0;
+  for (; c + VL <= S; c += VL)
+    tcle::store(keyify(tcle::load<VI>(raw_ptr(row + c))), raw_ptr(buf + c));
+  for (; c < S; c += VL) {
+    MB mv = lane_prefix(S - c);
+    tcle::store(
+        keyify(tcle::load<VI>(
+            raw_ptr(row + c), (VI)(-1), mv)),
+        raw_ptr(buf + c), mv);
+  }
+  // 16 轮粗枢：16 轮后键区间 ~2^16，折算到全行的候选误差远小于 3σ 余量
+  // （本 shape ~724 元素）⇒ 枢仍稳稳落在 u* 之下。
+  // 实测：32 轮 → 16 轮把「冷启动行」的样本成本砍掉一半，且路径分布不变。
+  int32_t u = 0, cc = 0;
+  bisect_buf<16>(buf, S, static_cast<int32_t>(srank),
+                 static_cast<int64_t>(INT32_MIN) - 1,
+                 static_cast<int64_t>(2147483648LL), &u, &cc);
+  return u;
+}
+
+// ---------------------------------------------------------------------------
+// 每行体 = 4 个阶段：
+//   P0 取行   barg[0] → (b, n, row, dst_row, raw_row, pt_row)；越界直接返回
+//   P1 naive  n <= k：paged(0..n) + (-1) 填充（无枢 / 无候选缓冲区 / 无回退）
+//   P2 定枢   pipe 枢 / 样本自推枢 + 首趟 sweep + 失手自救
+//   P3 finish 候选缓冲区内定位 u* + epi 写 dst；整行精确回退只打标
+//             （flag 走指针通道、u 进 DSM）
+//   P4 收尾   兜底填充 + 写回跨行状态
+// P0/P4 的**输入**已在 TLE-Struct 侧算好（行号、行循环、per-row 标量、首趟判定）；
+// P0 取行与 P4 收尾仍留在 raw，P1-P3 是原语，整体留在 raw。
+// ---------------------------------------------------------------------------
+
+// 跨行 pipe 状态（每 sub-thread 私有），跨调用经 DSM 槽 st[0..3) 进出：
+//   has_prev / prev_u / prev_n : 上一行的 u*（pipe 的种子）
+//   spacing                    : 键/元素（实测斜率；0 = 未知）
+// `has_state` 由 Struct 按迭代号判定后传入（VDMEM 没有清零契约）。
+struct PipeState {
+  int32_t has_prev, prev_u, prev_n, spacing;
+};
+
+__device__ __forceinline__ PipeState load_state(const int32_t *st,
+                                                int32_t has_state) {
+  PipeState S = {0, 0, 0, 0};
+  if (st != nullptr && has_state) {
+    S.has_prev = st[0];
+    S.prev_u = st[1];
+    S.prev_n = st[2];
+    S.spacing = st[3];
+  }
+  return S;
+}
+
+// 写回跨行状态（st == nullptr 表示不挂槽）。抽成函数是为了避开 raw 侧的 goto。
+__device__ __forceinline__ void store_state(int32_t *st, const PipeState &S) {
+  if (st == nullptr)
+    return;
+  st[0] = S.has_prev;
+  st[1] = S.prev_u;
+  st[2] = S.prev_n;
+  st[3] = S.spacing;
+}
+
+// ---- P1：naive 行（n <= k，含 n <= 0）-------------------------------------
+// 全选（列号 = 自身）+ (-1) 填充；没有枢、没有候选缓冲区、没有回退。
+__device__ __forceinline__
+void emit_naive(const int32_t *pt_row, int32_t *dst_row, int32_t *raw_row,
+                int32_t has_raw, int32_t n, int32_t kk, int32_t page_bits,
+                int32_t page_mask, int32_t n_pages) {
+  // Only touch columns [0, n) for the page-table gather: the common id4
+  // decode rows have tiny n and k=2048, so looping to kk here would issue
+  // 16 page-table gathers per row for nothing.
+  for (int32_t c = 0; c < n; c += VL) {
+    MB mv = lane_prefix(n - c);
+    VU idxu = tcle::mid<VU, 0>(c);
+    VI col = (VI)idxu;
+    VI vals = paged_val(pt_row, col, page_bits, page_mask, n_pages);
+    tcle::store(vals, raw_ptr(dst_row + c), mv);
+    if (has_raw != 0)
+      tcle::store(col, raw_ptr(raw_row + c), mv);
+  }
+  for (int32_t c = n; c < kk; c += VL) {
+    MB mask = lane_prefix(kk - c);
+    tcle::store((VI)(-1), raw_ptr(dst_row + c), mask);
+    if (has_raw != 0)
+      tcle::store((VI)(-1), raw_ptr(raw_row + c), mask);
+  }
+}
+
+// ---- P2：定枢 + 首趟 sweep（含失手自救）-----------------------------------
+// 返回**未截断**计数 cnt；枢经 out_piv 返回，样本枢标记经 out_sample 返回。
+// 定枢三条路线：
+//   常态        : piv = 上一行 u* - bias_eff，bias_eff = bias_elems × spacing
+//   样本冷启动   : 首行 / 长度剧变（±12.5%）⇒ 行首样本 + 片上二分自推枢（尺度无关）
+//   自救        : cnt < k / cnt > cap ⇒ 按 (cnt-k)×spacing 外推重扫（至多 2 趟），
+//                仍失手再换样本枢一次；仍失手由 P3 走整行精确回退
+__device__ __forceinline__
+int32_t pivot_and_sweep(const int32_t *row, int32_t n, int32_t *candk,
+                        int32_t *candi, int32_t cap, int32_t kk, int32_t bias,
+                        int32_t bias_eff, int32_t bias_elems, int32_t smax,
+                        PipeState &S,
+                        int32_t *out_piv, int32_t *out_sample) {
+  int32_t used_sample = 0;
+  int32_t piv;
+  if (!S.has_prev || n * 8 > S.prev_n * 9 || n * 9 < S.prev_n * 8) {
+    // 冷启动 / 长度剧变（pipe 枢不再可比）：样本自推枢。
+    // 注：margin 是「元素数 × 实测 spacing」⇒ 与 n 无关，小 n 不必再强制走样本。
+    piv = sample_pivot(row, n, candk, kk, smax);
+    used_sample = 1;
+  } else {
+    // pipe：u* 随行缓慢变化，减一个 margin 保证 cnt >= k（宁可偏松）。
+    piv = sat_sub_i32(S.prev_u, bias_eff);
+  }
+
+  int32_t cnt = sweep_compact(row, n, piv, candk, candi, cap);
+  // 廉价自救：枢偏松（cnt > cap）或偏紧（cnt < k）时，按「元素数 × spacing」外推
+  // 重扫一次（每趟 1 个整行）。**必须做**：整行精确回退要 ~33 趟，单行就能把一个
+  // worker 拖长 ~600us，而 wall time = 最慢 worker ⇒ 1% 的病态行能吃掉 40% 性能。
+  for (int32_t t = 0; t < 2 && (cnt < kk || cnt > cap); t++) {
+    // 键/元素的粗估：bias 是「bias_elems 个元素」的键空间 margin（见 .py 的 BIAS）
+    const int32_t sp = (S.spacing > 0) ? S.spacing : (bias_eff / bias_elems);
+    int64_t d = static_cast<int64_t>((cnt > kk) ? (cnt - kk) : (kk - cnt)) *
+                static_cast<int64_t>(sp);
+    d += d >> 3;  // 多走 12.5%，保证跨过 u* 而不是又落回同一侧
+    if (d > 2000000000LL)
+      d = 2000000000LL;
+    if (cnt > kk)
+      piv = sat_add_i32(piv, static_cast<int32_t>(d));
+    else
+      piv = sat_sub_i32(piv, static_cast<int32_t>(d));
+    cnt = sweep_compact(row, n, piv, candk, candi, cap);
+  }
+  if ((cnt < kk || cnt > cap) && !used_sample) {
+    // pipe 失手：样本枢自纠一次（scale-free）；仍失手 ⇒ P3 整行精确回退
+    piv = sample_pivot(row, n, candk, kk, smax);
+    used_sample = 1;
+    cnt = sweep_compact(row, n, piv, candk, candi, cap);
+  }
+  if (used_sample) { // 样本枢是下一行 pipe 的种子（近似 u*，误差 ~3σ）
+    S.prev_u = piv;
+    S.prev_n = n;
+    S.has_prev = 1;
+  }
+  *out_piv = piv;
+  *out_sample = used_sample;
+  return cnt;
+}
+
+// 学 spacing：只有 cnt > kk 时 (u - piv) 才跨越 cnt-kk 个候选元素。
+__device__ __forceinline__ void
+learn_spacing(PipeState &S, int32_t piv, int32_t u, int32_t cnt, int32_t kk) {
+  if (cnt > kk && u > piv) {
+    const int64_t du = static_cast<int64_t>(u) - static_cast<int64_t>(piv);
+    if (du > 0 && du < 2000000000LL) {
+      // int32 除法：GCU 上 int64 整除是软件例程（~600 cycle），每行一次太贵
+      const int32_t sp = static_cast<int32_t>(du) / (cnt - kk);
+      if (sp > 0)
+        S.spacing = sp;
+    }
+  }
+}
+
+// ---- P3：finish + epilogue 写回（候选缓冲区 → u* → 写 dst，或打标推迟到 stage-2）----
+// 返回已写出的个数 pos；pos < 0 = 本行已交给 stage-2（dst 由它写）。三条路径：
+//   cnt == kk        : {key >= piv} 恰 k 个 ⇒ piv == u*，候选缓冲区即答案（emit_all）
+//   kk < cnt <= cap  : 候选缓冲区完整 ⇒ 候选缓冲区内抬高 u*（边界带 → 整个候选缓冲区二分）+ emit_cand
+//   cnt < kk / 截断  : 整行精确二分 + 只打标（flag/u），dst 留给 stage-2
+// 阶段边界只切在「算完 → 写 dst」之间：最贵的 bisect_row 留在 stage-1，stage-2
+// 只做 emit_row_direct + 兜底填充。每个 worker 一行、ROW_TILE=4 行/调用时，
+// 两段在同一个循环迭代内紧邻调用。
+__device__ __forceinline__ int32_t finish_row(
+    const int32_t *row, int32_t n, const int32_t *pt_row, int32_t *dst_row,
+    int32_t *raw_row, int32_t has_raw, int32_t *candk, int32_t *candi,
+    int32_t *candb, int32_t cnt, int32_t piv, int32_t kk, int32_t cap,
+    int32_t band, int32_t bias_eff, int32_t used_sample, PipeState &S,
+    int32_t *flag, int32_t *uslot, int32_t page_bits, int32_t page_mask,
+    int32_t n_pages) {
+  int32_t u = piv;
+  int32_t pos;
+  if (cnt == kk) {
+    // 紧枢：{key >= piv} 恰 k 个 ⇒ piv == u*，候选缓冲区即答案
+    pos = emit_all(candi, pt_row, dst_row, raw_row, has_raw, cnt, page_bits,
+                   page_mask, n_pages);
+    S.prev_u = piv;
+    S.prev_n = n;
+    S.has_prev = 1;
+  } else if (cnt > kk && cnt <= cap) {
+    // pivot 偏松（pipe常态）：候选缓冲区完整（首趟已同时写键区+列号区），直接走通用 finish；不重扫整行，也不需要回填键区。
+    // 候选缓冲区内抬高 u*（候选缓冲区完整 ⇒ 候选缓冲区内计数 == 整行计数）。①
+    // 边界带优先：候选只剩 几百个 ⇒ 每轮只读 1~4 个向量。上界 ub 必须真的盖住
+    // u*，否则整条带子路作废 （chi >= kk ⇒ 退回整个候选缓冲区二分）。带容量 =
+    // band（Struct 侧 alloc 的大小）；真约束 是「每 program 片上 ≤448KB 才保 2
+    // thread/SIP」，盖不住带就退回整个候选缓冲区二分 （~4% 行）。
+    const int32_t ub =
+        (S.has_prev && S.prev_u > piv)
+            ? sat_add_i32(S.prev_u, 2 * bias_eff)
+            : sat_add_i32(piv, (used_sample ? 14 : 4) * bias_eff);
+    int32_t cntb = 0, c2 = 0;
+    compact_band(candk, cnt, piv, ub, candb, band, &cntb);
+    const int32_t chi = cnt - cntb; // = count(>= ub)
+    int32_t cgt;
+    if (ub > piv && cntb <= band && chi < kk) {
+      // ① 边界带：slope = 上一行的「键/元素」；未知时给 0 ⇒ locate_buf
+      // 自动走纯二分
+      locate_buf(candb, cntb, kk - chi, piv, ub, cntb, S.spacing, &u, &c2);
+      cgt = c2 + chi;
+    } else {
+      // ② 回退：整个候选缓冲区窄窗二分（上一行 u* + 4σ 作上界，失效自动全窗口）
+      const int32_t hi_hint =
+          S.has_prev ? sat_add_i32(S.prev_u, 4 * bias_eff)
+                     : (used_sample ? sat_add_i32(piv, 8 * bias_eff) : 0);
+      cgt = -1;
+      cand_locate(candk, cnt, kk, piv, hi_hint, &u, &cgt);
+    }
+    S.prev_u = u;
+    S.prev_n = n;
+    S.has_prev = 1;
+    pos = emit_cand(candk, candi, pt_row, dst_row, raw_row, has_raw, cnt, u,
+                    kk - cgt, kk, page_bits, page_mask, n_pages);
+  } else {
+    // cnt < k（枢偏高）或 cnt > cap（枢偏低/候选缓冲区截断）：整行精确二分 +
+    // 只打标
+    u = bisect_row(row, n, kk, static_cast<int64_t>(-2147483648LL) - 1,
+                   static_cast<int64_t>(2147483648LL));
+    S.prev_u = u;
+    S.prev_n = n;
+    S.has_prev = 1;
+    *flag = 1;
+    *uslot = u;
+    pos = -1; // dst 由 stage-2 写
+  }
+  learn_spacing(S, piv, u, cnt, kk);
+  return pos;
+}
+
+// ---- P4：兜底填充 ---------------------------------------------------------
+// 三条路径都恒写满 k（此段是安全网）。pos < 0 = 已交给
+// stage-2（它自己会做同样的 填充），调用方跳过。
+__device__ __forceinline__ void fill_tail(int32_t *dst_row, int32_t *raw_row,
+                                          int32_t has_raw, int32_t pos,
+                                          int32_t k) {
+  for (int32_t c = pos; c < k; c += VL) {
+    MB mask = lane_prefix(k - c);
+    tcle::store((VI)(-1), raw_ptr(dst_row + c), mask);
+    if (has_raw != 0)
+      tcle::store((VI)(-1), raw_ptr(raw_row + c), mask);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 整 kernel：每 (program, sub-thread) 跑一行。行循环、行号、行→序列映射都在
+// TLE-Struct；raw 只拿「我这一行的标量」（b / n）。
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ void
+row_all(const int32_t *score, const int32_t *pt, int32_t *dst,
+        int32_t *raw_out, int32_t *candk_base, int32_t *candi_base,
+        int32_t *candb_base, int32_t batch, int32_t ncol,
+        int32_t stride_score, int32_t k, int32_t cap, int32_t band,
+        int32_t bias, int32_t sample_s, int32_t page_bits, int32_t page_mask,
+        int32_t n_pages, int32_t has_raw, int32_t has_state,
+        // 行号 / 行长由 Struct 按行算好（barg[0] = 本 sub-thread 的行号）；
+        // 跨行状态从 st 进出。
+        int32_t *st, const int32_t *barg, const int32_t *narg,
+        // 阶段拆分：flag = 1 表示本行交给 stage-2；uarg 携带 stage-1
+        // 算出的精确阈值 u。
+        int32_t *flagarg, int32_t *uarg) {
+  tcle::set_vl(VL);
+  const int32_t sub = static_cast<int32_t>(subThreadIdx.x);
+  // 候选缓冲区被 Struct 侧拆成三个独立 buffer（candk / candi / candb），每个
+  // buffer 里按 sub-thread 连片存放（[sub0][sub1]...[subN-1]），传进来的是
+  // buffer 基址（program 均匀的标量指针），本 sub-thread 的那片 = base + sub*chunk。
+  //
+  // 不能把「本 sub-thread 那片」直接作为张量实参：全视图要求 arange 长度是 2
+  // 的幂，且按 ≈6× buffer 字节计费 DSM（raw-operand-contract §1.2）⇒
+  // 候选缓冲区要 ~1.2MiB，会失败。所以这里只留一个乘加。band 由 Struct
+  // 传（不在两边各写一份常量）。
+  int32_t *candk = candk_base + static_cast<int64_t>(sub) * cap;
+  int32_t *candi = candi_base + static_cast<int64_t>(sub) * cap;
+  int32_t *candb = candb_base + static_cast<int64_t>(sub) * band;
+  // 冷启动样本窗口：S = min(n, smax)。S 越大枢越准但片上二分越贵（每轮 S/128 个
+  // 向量）⇒ 默认 1024。上限是 **cap**：本树的键区只有 cap 槽（见 sample_pivot
+  // 的说明），不能用上游的 2*cap —— 那会把样本 scratch 写进下一个 sub-thread
+  // 的候选缓冲区。
+  const int32_t smax = (sample_s > 0 && sample_s < cap) ? sample_s : cap;
+
+  // ---- P0 取行 ----
+  // 尾批里 b >= batch 的 sub-thread 没有行 —— 直接返回，不改状态；本行体没有跨
+  // sub-thread 的 barrier，所以提前返回是安全的。
+  const int32_t b = barg[0];
+  if (b >= batch)
+    return;
+  int32_t n = narg[0];
+  if (n < 0)
+    n = 0;
+  if (n > ncol)
+    n = ncol;
+  const int32_t *row = score + static_cast<int64_t>(b)*stride_score;
+  int32_t *dst_row = dst + static_cast<int64_t>(b)*k;
+  int32_t *raw_row = raw_out + static_cast<int64_t>(b)*k;
+  const int32_t *pt_row = pt + static_cast<int64_t>(b)*n_pages;
+  PipeState S = load_state(st, has_state);
+
+  // ---- P1 naive ----
+  if (n <= k) {
+    emit_naive(pt_row, dst_row, raw_row, has_raw, n, k, page_bits, page_mask,
+               n_pages);
+    // naive 行不碰跨行状态，但仍必须把（可能刚载入的）状态写回：首趟
+    // has_state==0 时 st 还是未初始化内存，不写回的话下一趟会读到垃圾。
+    store_state(st, S);
+    return;
+  }
+
+  // ---- P2 定枢 + sweep ----
+  // margin（键空间）：长行（网络 prefill / verify）上 448 元素余量能显著
+  // 降低 pipe 枢失手率；短行 / capture 保持 128，避免小 n 场景多扫候选。
+  const int32_t bias_elems = (n > 65536) ? BIAS_ELEMS : BIAS_ELEMS_SMALL;
+  const int32_t bias_eff =
+      (S.spacing > 0) ? sat_mul_i32(bias_elems, S.spacing) : bias;
+  int32_t piv = 0, used_sample = 0;
+  int32_t cnt = pivot_and_sweep(row, n, candk, candi, cap, k, bias, bias_eff,
+                                bias_elems, smax, S, &piv, &used_sample);
+
+  // ---- P3 finish（写 dst，或只打标推迟）----
+  // stage-1 的 `uarg` 是整块 memdesc（dim0 == nsub），本 sub-thread
+  // 的槽位需自己加 sub（两种 uarg 形态见文件末尾的入口 ABI 说明）。
+  const int32_t pos = finish_row(row, n, pt_row, dst_row, raw_row, has_raw,
+                                 candk, candi, candb, cnt, piv, k, cap, band,
+                                 bias_eff, used_sample, S, flagarg,
+                                 uarg + sub, page_bits, page_mask, n_pages);
+
+  // ---- P4 收尾 ----
+  if (pos >= 0) // pos < 0 = dst 已交给 stage-2，它自己会填
+    fill_tail(dst_row, raw_row, has_raw, pos, k);
+  store_state(st, S);
+}
+
+// ---------------------------------------------------------------------------
+// raw region 入口。SIG/ARGS 顺序必须逐字对应（错位 ⇒ 实参绑定错乱）。
+// 张量实参（st / barg / narg / flagarg）都是「每 sub-thread 一个
+// 元素」的连片视图（dim0 == 1；st 是 4 个以上）；`uarg` 特殊：
+//   stage-1 传整块 u buffer（memdesc ⇒ program 均匀基址、dim0 == nsub），
+//           本 sub-thread 的槽位 = uarg + subThreadIdx；
+//   stage-2 传 Struct 回读后重新物化的值瓦片（dim0 == 1），直接用 uarg[0]。
+// 入口用 nsub 标量区分并自检，防止两种形态混用（混用会静默写错 slot）。
+// 标量指针（score / pt / dst / raw_out / candk / candi / candb）program 均匀，没有
+// dim/stride 槽；candk 是 Triton 侧的 output_indices（raw 写候选缓冲区）。
+// 行号/行长与「首趟」判定都在 Struct；载荷也不再
+// 经 raw 之间的指针物化传递（C12/B15）。
+// ---------------------------------------------------------------------------
+#define TPAGED_RAW_SIG                                                         \
+  int32_t *score, int32_t *pt, int32_t *dst, int32_t *raw_out, int32_t *candk, \
+      int32_t *candi, int32_t *candb, int32_t batch, int32_t ncol,             \
+      int32_t stride_score, int32_t k, int32_t cap, int32_t band,              \
+      int32_t bias, int32_t sample_s, int32_t page_bits, int32_t page_mask,    \
+      int32_t n_pages, int32_t has_raw, int32_t has_state
+#define TPAGED_RAW_ARGS                                                        \
+  score, pt, dst, raw_out, candk, candi, candb, batch, ncol, stride_score, k,  \
+      cap, band, bias, sample_s, page_bits, page_mask, n_pages, has_raw,       \
+      has_state
+#define TPAGED_RAW_ONE_SIG                                                     \
+  TPAGED_RAW_SIG, int32_t *st, int32_t st_d0, int32_t st_s0, int32_t *barg,    \
+      int32_t b_d0, int32_t b_s0, int32_t *narg, int32_t n_d0, int32_t n_s0,   \
+      int32_t *flagarg, int32_t f_d0, int32_t f_s0, int32_t *uarg,             \
+      int32_t u_d0, int32_t u_s0, int32_t nsub
+#define TPAGED_RAW_ATTR                                                        \
+  __attribute__((no_mem_alias_in_vldst_tar, loop_iterator_less_than_1024,      \
+                 enable_software_pipeliner, enable_bc_resolver))
+
+// 入口实参自检：张量实参必须是「本 sub-thread 一个元素（st 四个以上）」的连片
+// 视图 —— 传整块张量或手工追加 dims 都会让后面每个标量错位。
+#define TPAGED_RAW_REQUIRE_ROW(dim0, stride0, what)                            \
+  do {                                                                         \
+    if ((dim0) != 1 || (stride0) != 1) {                                       \
+      __builtin_printf(                                                        \
+          "[tpaged] %s operand must be 1 contiguous int32 per sub-thread: got "\
+          "dim0=%d, stride0=%d (pass the local_ptr tensor alone; do not "      \
+          "append dims by hand).\n",                                           \
+          (what), (dim0), (stride0));                                          \
+      tops::abort();                                                           \
+    }                                                                          \
+  } while (0)
+#define TPAGED_RAW_CHECK_OPERANDS(u_expect)                                    \
+  do {                                                                         \
+    if (nsub != static_cast<int32_t>(threadDim.x)) {                           \
+      __builtin_printf(                                                        \
+          "[tpaged] this form is one row per worker: nsub must equal "         \
+          "threadDim.x (nsub=%d, workers=%d); extend raw for multiple "        \
+          "rows per worker.\n",                                                \
+          nsub, static_cast<int32_t>(threadDim.x));                            \
+      tops::abort();                                                           \
+    }                                                                          \
+    if (st_d0 < 4 || st_s0 != 1) {                                             \
+      __builtin_printf(                                                        \
+          "[tpaged] state must be >=4 contiguous int32 per sub-thread: got "   \
+          "dim0=%d, stride0=%d.\n",                                            \
+          st_d0, st_s0);                                                       \
+      tops::abort();                                                           \
+    }                                                                          \
+    TPAGED_RAW_REQUIRE_ROW(b_d0, b_s0, "row-index");                           \
+    TPAGED_RAW_REQUIRE_ROW(n_d0, n_s0, "row length");                          \
+    TPAGED_RAW_REQUIRE_ROW(f_d0, f_s0, "stage-flag");                          \
+    if (u_d0 != (u_expect) || u_s0 != 1) {                                     \
+      __builtin_printf(                                                        \
+          "[tpaged] stage-u must be %d contiguous int32 (dim0=%d, "            \
+          "stride0=%d).\n",                                                    \
+          (u_expect), u_d0, u_s0);                                             \
+      tops::abort();                                                           \
+    }                                                                          \
+  } while (0)
+
+// ---- stage-1：定枢 / sweep / locate / finish（exact 回退行只标记不写 dst）----
+// 每行的标量（b / n）都由 TLE-Struct 算好，raw 只读自己那份。
+// flag 在这里清：naive / 越界行也必须清零（否则 stage-2 会读到上一批的 1）。
+__device__ __forceinline__ void
+stage1_row(TPAGED_RAW_SIG, int32_t *st, const int32_t *barg,
+           const int32_t *narg, int32_t *flagarg, int32_t *uarg) {
+  flagarg[0] = 0;
+  row_all(TPAGED_RAW_ARGS, st, barg, narg, flagarg, uarg);
+}
+
+// ---- stage-2：只修 flag != 0 的行 ------------------------------------------
+// 不碰跨行状态（stage-1 已写回）；全部标量都是 Struct 算好的。
+__device__ __forceinline__ void
+stage2_row(TPAGED_RAW_SIG, int32_t *st, const int32_t *barg,
+           const int32_t *narg, const int32_t *flagarg, const int32_t *uarg) {
+  (void)cap; // stage-2 不用候选缓冲区
+  (void)band;
+  (void)st;
+  (void)has_state;
+  tcle::set_vl(VL);
+  if (flagarg[0] == 0)
+    return;
+  const int32_t b = barg[0];
+  if (b >= batch)
+    return;
+  int32_t n = narg[0];
+  if (n < 0)
+    n = 0;
+  if (n > ncol)
+    n = ncol;
+  const int32_t *row = score + static_cast<int64_t>(b)*stride_score;
+  int32_t *dst_row = dst + static_cast<int64_t>(b)*k;
+  int32_t *raw_row = raw_out + static_cast<int64_t>(b)*k;
+  const int32_t *pt_row = pt + static_cast<int64_t>(b)*n_pages;
+  const int32_t pos =
+      emit_row_direct(row, n, pt_row, dst_row, raw_row, has_raw, uarg[0], k,
+                      page_bits, page_mask, n_pages);
+  fill_tail(dst_row, raw_row, has_raw, pos, k);
+}
+
+#define TPAGED_RAW_STAGE1_ENTRY(NAME)                                          \
+  extern "C" __device__ TPAGED_RAW_ATTR void NAME(TPAGED_RAW_ONE_SIG) {        \
+    TPAGED_RAW_CHECK_OPERANDS(nsub);                                           \
+    stage1_row(TPAGED_RAW_ARGS, st, barg, narg, flagarg, uarg);                \
+  }
+#define TPAGED_RAW_STAGE2_ENTRY(NAME)                                          \
+  extern "C" __device__ TPAGED_RAW_ATTR void NAME(TPAGED_RAW_ONE_SIG) {        \
+    TPAGED_RAW_CHECK_OPERANDS(1);                                              \
+    stage2_row(TPAGED_RAW_ARGS, st, barg, narg, flagarg, uarg);                \
+  }
+// 两个入口：stage-1（定枢 / sweep / finish，exact 回退行只打标）与 stage-2
+// （只写被标记的行）。
+TPAGED_RAW_STAGE1_ENTRY(tpaged_row_raw_stage1)
+TPAGED_RAW_STAGE2_ENTRY(tpaged_row_raw_stage2)
+
+}  // namespace tpaged_raw

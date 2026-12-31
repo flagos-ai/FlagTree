@@ -620,5 +620,194 @@ class TestTLEMultiWarpSpecialize:
         torch.testing.assert_close(d, b * 2.0, atol=1e-5, rtol=1e-5)
 
 
+# ===========================================================================
+# 4. Block smem store inside a 1-warp worker partition (barrier elision)
+# ===========================================================================
+# Regression for `createSubThreadBarrier` in
+# triton_gcu/triton_gcu400/lib/Conversion/TritonToGCU/Utility.cpp, used by
+# `storeToSharedMem` / `storeToSharedMemVector`.
+#
+# A block store into shared memory ends with a sub-thread barrier, which on
+# GCU400 is `tops_syncsubthreads`: a counted SIP-wide barrier whose counter
+# must reach threadDim.x. The cross-warp elision pass
+# (`elideSingleWarpBarriers`, TleToTritonGCU.cpp) runs before those barriers
+# are synthesized, so it cannot remove them. Emitted inside a 1-warp worker
+# they are only ever arrived at by that one sub-thread, nothing releases
+# them, and the kernel spins on device until the launch times out. The store
+# lowering therefore resolves the number of warps executing the region
+# (`getNumWarpsForRegion`) and drops the barrier when it would be a
+# self-synchronization.
+
+WS_STORE_BINS = 32
+
+
+@triton.jit
+def _ws_store_idle():
+    pass
+
+
+@triton.jit
+def _ws_store_worker(x_ptr, out_ptr, buf, OFF: tl.constexpr, BINS: tl.constexpr):
+    """Worker: read global -> block store into smem at a compile-time offset ->
+    block load back -> store global. Both accesses are full-block stores, so
+    each one emits the store lowering's trailing barrier."""
+    b = tl.arange(0, BINS)
+    x = tl.load(x_ptr + b)
+    tl.store(tle.gpu.local_ptr(buf, (OFF + b, )), x)
+    y = tl.load(tle.gpu.local_ptr(buf, (OFF + b, )))
+    tl.store(out_ptr + b, y)
+
+
+@triton.jit
+def _ws_store_kernel(x_ptr, out_ptr, OFF: tl.constexpr, BINS: tl.constexpr, WORKER_WARPS: tl.constexpr):
+    buf = tle.gpu.alloc((2 * BINS, ), dtype=tl.int32, layout=None, scope=tle.gpu.smem, nv_mma_shared_layout=False)
+    tle.gpu.warp_specialize(
+        [
+            (_ws_store_idle, ()),
+            (_ws_store_worker, (x_ptr, out_ptr, buf, OFF, BINS)),
+        ],
+        [WORKER_WARPS],
+        [8],
+    )
+
+
+class TestTLEWorkerSharedStore:
+    """Block smem store inside a warp-specialize worker partition."""
+
+    def test_worker_store_1warp_runs(self):
+        """1-warp worker: the kernel must compile, launch and terminate.
+
+        Before the barrier fix this case hung on device (nothing releases the
+        SIP-wide barrier) even though it compiled in about a second.
+        """
+        x = torch.arange(WS_STORE_BINS, device=DEVICE, dtype=torch.int32) + 7
+        for off in (0, WS_STORE_BINS):
+            out = torch.zeros(WS_STORE_BINS, device=DEVICE, dtype=torch.int32)
+            _ws_store_kernel[(1, )](x, out, off, WS_STORE_BINS, 1, num_warps=4)
+            torch.testing.assert_close(out, x)
+
+    def test_worker_store_1warp_no_barrier_in_ir(self):
+        """No sub-thread barrier may survive in the 1-warp worker."""
+        x = torch.arange(WS_STORE_BINS, device=DEVICE, dtype=torch.int32)
+        out = torch.zeros(WS_STORE_BINS, device=DEVICE, dtype=torch.int32)
+        compiled = _ws_store_kernel.warmup(x, out, WS_STORE_BINS, WS_STORE_BINS, 1, grid=(1, ), num_warps=4)
+        gcuir = compiled.asm["gcuir"]
+        assert "gpu.barrier" not in gcuir, ("a 1-warp worker must not keep a sub-thread barrier: nothing can "
+                                            "release it on device")
+        llir = compiled.asm["llir"]
+        assert "tops_syncsubthreads" not in llir, ("gpu.barrier lowered to tops_syncsubthreads inside a 1-warp worker")
+
+    def test_worker_store_const_offset_uses_view_offset(self):
+        """A compile-time smem offset takes the strided base-pointer path.
+
+        `gcu.memref2ptr` only accepts an identity layout, so the offset view is
+        opened with `memref.extract_strided_metadata` and the element offset is
+        folded into the root pointer in 64-bit arithmetic. Offset 0 has an
+        identity layout and needs no such handling.
+        """
+        x = torch.arange(WS_STORE_BINS, device=DEVICE, dtype=torch.int32)
+        out = torch.zeros(WS_STORE_BINS, device=DEVICE, dtype=torch.int32)
+        c0 = _ws_store_kernel.warmup(x, out, 0, WS_STORE_BINS, 1, grid=(1, ), num_warps=4)
+        c1 = _ws_store_kernel.warmup(x, out, WS_STORE_BINS, WS_STORE_BINS, 1, grid=(1, ), num_warps=4)
+        assert "extract_strided_metadata" not in c0.asm["gcuir"]
+        assert "extract_strided_metadata" in c1.asm["gcuir"], ("a const-offset smem view must fold its offset through "
+                                                               "extract_strided_metadata")
+
+
 if __name__ == "__main__":
     TestTLEExplicitWarpSpecialize().test_ws_producer_consumer_correctness()
+
+# ===========================================================================
+# 5. In-place warp reuse (empty default region)
+# ===========================================================================
+# `tle.gpu.warp_specialize` normally combines a default partition with work
+# partitions.  A no-op default function makes the default region empty (only
+# `ttg.warp_yield`), which marks in-place reuse: worker partitions run on the
+# kernel's own warps in declaration order from warp 0.  Work partitions do not
+# need to cover all `num_warps` warps: a single 1-warp partition is enough
+# when only warp 0 does work, and multiple partitions generalize to multiple
+# warp-id branches (e.g. warp 0 / warp 1 / warps 2-3).
+
+
+@triton.jit
+def _reuse_store_worker(out_ptr, BASE: tl.constexpr):
+    offs = tl.arange(0, 32)
+    tl.store(out_ptr + offs, offs + BASE)
+
+
+@triton.jit
+def _reuse_store_worker2(out_ptr, BASE: tl.constexpr):
+    offs = tl.arange(0, 32)
+    tl.store(out_ptr + offs, offs * 2 + BASE)
+
+
+@triton.jit
+def _reuse_store_worker3(out_ptr, BASE: tl.constexpr):
+    offs = tl.arange(0, 64)
+    tl.store(out_ptr + offs, offs * 3 + BASE)
+
+
+@triton.jit
+def _reuse_noop():
+    pass
+
+
+@triton.jit
+def _reuse_kernel(out_ptr, BASE: tl.constexpr):
+    tle.gpu.warp_specialize(
+        [
+            (_reuse_noop, ()),
+            (_reuse_store_worker, (out_ptr, BASE)),
+        ],
+        [1],
+        [8],
+    )
+
+
+@triton.jit
+def _reuse_multi_kernel(out1_ptr, out2_ptr, out3_ptr, BASE: tl.constexpr):
+    tle.gpu.warp_specialize(
+        [
+            (_reuse_noop, ()),
+            (_reuse_store_worker, (out1_ptr, BASE)),
+            (_reuse_store_worker2, (out2_ptr, BASE)),
+            (_reuse_store_worker3, (out3_ptr, BASE)),
+        ],
+        [1, 1, 2],
+        [8, 8, 8],
+    )
+
+
+class TestTLEWarpReuse:
+    """In-place reuse partitions of a 4-warp kernel."""
+
+    def test_reuse_worker_runs_without_extra_warps(self):
+        out = torch.zeros(32, device=DEVICE, dtype=torch.int32)
+        compiled = _reuse_kernel.warmup(out, 5, grid=(1, ), num_warps=4)
+        assert compiled.metadata.num_warps == 4
+        gcuir = compiled.asm["gcuir"]
+        assert "partitionStartIds = array<i32: 0>" in gcuir
+        assert "defaultStartId = 1" in gcuir
+        assert "defaultNumWarps = 3" in gcuir
+
+        _reuse_kernel[(1, )](out, 5, num_warps=4)
+        expected = torch.arange(32, device=DEVICE, dtype=torch.int32) + 5
+        torch.testing.assert_close(out, expected)
+
+    def test_reuse_multiple_work_partitions_run_in_order(self):
+        out1 = torch.zeros(32, device=DEVICE, dtype=torch.int32)
+        out2 = torch.zeros(32, device=DEVICE, dtype=torch.int32)
+        out3 = torch.zeros(64, device=DEVICE, dtype=torch.int32)
+        compiled = _reuse_multi_kernel.warmup(out1, out2, out3, 5, grid=(1, ), num_warps=4)
+        assert compiled.metadata.num_warps == 4
+        gcuir = compiled.asm["gcuir"]
+        assert "partitionStartIds = array<i32: 0, 1, 2>" in gcuir
+        assert "defaultStartId = 4" in gcuir
+        assert "defaultNumWarps = 1" in gcuir
+
+        _reuse_multi_kernel[(1, )](out1, out2, out3, 5, num_warps=4)
+        offs = torch.arange(32, device=DEVICE, dtype=torch.int32)
+        offs3 = torch.arange(64, device=DEVICE, dtype=torch.int32)
+        torch.testing.assert_close(out1, offs + 5)
+        torch.testing.assert_close(out2, offs * 2 + 5)
+        torch.testing.assert_close(out3, offs3 * 3 + 5)

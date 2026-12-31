@@ -41,9 +41,9 @@ public:
   int getNumCTAs() const { return numCTAs; }
 #ifdef ENABLE_TLE
   int getNumWarps(Value value) const;
+#endif
   RankedTensorType convertRankedTensorType(RankedTensorType type,
                                            int contextualNumWarps) const;
-#endif
 
 private:
   MLIRContext *context;

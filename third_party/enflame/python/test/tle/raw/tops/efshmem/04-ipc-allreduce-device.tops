@@ -1,0 +1,443 @@
+// Copyright 2026 Enflame. All Rights Reserved.
+// TLE-Raw TOPS Backend: IPC all-reduce -- device side.
+//
+// Port of tutorials/tle/raw/nvshmem/04-cuda-ipc-allreduce/allreduce-device.cu.
+// The algorithm is unchanged (device barrier on flags + packed reduce over IPC
+// pointers, one-shot and two-shot). GCU adaptations:
+//
+//   * PTX st/ld.volatile -> plain volatile accesses;
+//   * PTX st.release.sys / ld.acquire.sys -> __fence_device_memory() + volatile
+//     (gcu400 has no __threadfence_system; 0xd8 is the L3/device barrier);
+//   * __half / __nv_bfloat16 -> two 16-bit wrappers with software conversions
+//     (including <tops/ef_fp16.h> pulls in __efvm_* device-runtime builtins that
+//     the deferred .tops compile cannot link);
+//   * the IPC pointers themselves are ordinary host-side exports, so nothing
+//     here depends on efshmem or on the device bitcode library.
+//
+// GCU400 thread model: blockDim.x == 1 and threadDim.x == num_warps. The
+// Triton-visible threads are subThreadIdx.x in [0, threadDim.x), so all
+// per-thread indexing / global thread id uses subThreadIdx and threadDim;
+// block-wide sync is __syncsubthreads(), not __syncthreads(). Peer loops are
+// strided by threadDim.x so WorldSize > num_warps (6/8 ranks) still works.
+
+#include <stdint.h>
+#include <type_traits>
+
+namespace {
+
+constexpr int kMaxBlocks = 36;
+constexpr int kMaxRanks = 8;
+
+using Flag = uint32_t;
+
+struct alignas(128) Signal {
+  Flag start[kMaxBlocks][kMaxRanks];
+  Flag end[kMaxBlocks][kMaxRanks];
+  Flag epoch[kMaxBlocks];
+};
+
+struct alignas(16) RankData {
+  const void *ptrs[kMaxRanks];
+};
+
+struct alignas(16) RankSignals {
+  Signal *signals[kMaxRanks];
+};
+
+// ---------------------------------------------------------------------------
+// 16-bit float wrappers (software conversion)
+// ---------------------------------------------------------------------------
+
+struct ef_half {
+  uint16_t bits;
+};
+
+struct ef_bf16 {
+  uint16_t bits;
+};
+
+union ef_u32_f32 {
+  uint32_t u;
+  float f;
+};
+
+__device__ __forceinline__ float ef_half_to_float(uint16_t h) {
+  uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+  uint32_t exp = (h >> 10) & 0x1fu;
+  uint32_t mant = h & 0x3ffu;
+  if (exp == 0x1f) {
+    ef_u32_f32 r;
+    r.u = sign | 0x7f800000u | (mant << 13);
+    return r.f;
+  }
+  if (exp == 0) {
+    if (mant == 0) {
+      ef_u32_f32 r;
+      r.u = sign;
+      return r.f;
+    }
+    int e = -1;
+    do {
+      e++;
+      mant <<= 1;
+    } while ((mant & 0x400u) == 0);
+    ef_u32_f32 r;
+    r.u = sign | (static_cast<uint32_t>(127 - 15 - e) << 23) |
+          ((mant & 0x3ffu) << 13);
+    return r.f;
+  }
+  ef_u32_f32 r;
+  r.u = sign | ((exp - 15 + 127) << 23) | (mant << 13);
+  return r.f;
+}
+
+__device__ __forceinline__ uint16_t ef_float_to_half(float f) {
+  ef_u32_f32 in;
+  in.f = f;
+  uint32_t u = in.u;
+  uint32_t sign = (u >> 16) & 0x8000u;
+  uint32_t exp = (u >> 23) & 0xffu;
+  uint32_t mant = u & 0x7fffffu;
+  if (exp == 0xff) {
+    return static_cast<uint16_t>(sign | 0x7c00u |
+                                 (mant ? 0x200u : 0u));
+  }
+  int e = static_cast<int>(exp) - 127 + 15;
+  if (e >= 0x1f) {
+    return static_cast<uint16_t>(sign | 0x7c00u);
+  }
+  if (e <= 0) {
+    if (e < -10) {
+      return static_cast<uint16_t>(sign);
+    }
+    mant |= 0x800000u;
+    int shift = 14 - e;
+    uint32_t m = mant >> shift;
+    uint32_t rem = mant & ((1u << shift) - 1u);
+    uint32_t halfway = 1u << (shift - 1);
+    if (rem > halfway || (rem == halfway && (m & 1u))) {
+      m++;
+    }
+    return static_cast<uint16_t>(sign | m);
+  }
+  uint32_t m = mant >> 13;
+  uint32_t rem = mant & 0x1fffu;
+  if (rem > 0x1000u || (rem == 0x1000u && (m & 1u))) {
+    m++;
+    if (m == 0x400u) {
+      m = 0;
+      e++;
+      if (e >= 0x1f) {
+        return static_cast<uint16_t>(sign | 0x7c00u);
+      }
+    }
+  }
+  return static_cast<uint16_t>(sign | (static_cast<uint32_t>(e) << 10) |
+                               m);
+}
+
+__device__ __forceinline__ float ef_bf16_to_float(uint16_t b) {
+  ef_u32_f32 r;
+  r.u = static_cast<uint32_t>(b) << 16;
+  return r.f;
+}
+
+__device__ __forceinline__ uint16_t ef_float_to_bf16(float f) {
+  ef_u32_f32 in;
+  in.f = f;
+  uint32_t u = in.u;
+  if ((u & 0x7fffffffu) > 0x7f800000u) { // NaN
+    return static_cast<uint16_t>((u >> 16) | 0x40u);
+  }
+  uint32_t lsb = (u >> 16) & 1u;
+  u += 0x7fffu + lsb; // round to nearest even
+  return static_cast<uint16_t>(u >> 16);
+}
+
+__device__ __forceinline__ float scalar_to_float(ef_half value) {
+  return ef_half_to_float(value.bits);
+}
+
+__device__ __forceinline__ float scalar_to_float(ef_bf16 value) {
+  return ef_bf16_to_float(value.bits);
+}
+
+template <typename T> __device__ __forceinline__ T scalar_from_float(float);
+
+template <> __device__ __forceinline__ ef_half scalar_from_float(float value) {
+  ef_half out;
+  out.bits = ef_float_to_half(value);
+  return out;
+}
+
+template <> __device__ __forceinline__ ef_bf16 scalar_from_float(float value) {
+  ef_bf16 out;
+  out.bits = ef_float_to_bf16(value);
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Flags
+// ---------------------------------------------------------------------------
+
+// Do NOT hand-roll a barrier out of bare volatile accesses. On gcu400 a
+// volatile load only stops the compiler from eliding it; it can keep hitting a
+// stale cache line for a flag the peer wrote over PCIe, so a spin loop built
+// that way occasionally never observes the update (observed as a 2-of-48 block
+// hang that also wedged the following D2H copy). Always go through
+// store_flag_release / load_flag_acquire below.
+
+// gcu400 does not implement __threadfence_system() (it asserts "not
+// implemented"). This file is IPC-only and deliberately does not link
+// efshmem, so use the header-provided device-scope fence: on gcu400 it is
+// the L3 barrier (0xd8), the same fence ECCL uses for cross-device ordering.
+__device__ __forceinline__ void store_flag_release(Flag *address, Flag value) {
+  __fence_device_memory();
+  *((volatile Flag *)address) = value;
+}
+
+__device__ __forceinline__ Flag load_flag_acquire(Flag *address) {
+  Flag value = *((volatile Flag *)address);
+  __fence_device_memory();
+  return value;
+}
+
+// ---------------------------------------------------------------------------
+// Packed reduce
+// ---------------------------------------------------------------------------
+
+template <typename T, int Size> struct alignas(alignof(T) * Size) Array {
+  T data[Size];
+  using type = T;
+  static constexpr int size = Size;
+};
+
+template <typename T> struct Packed {
+  using Value = Array<T, 16 / sizeof(T)>;
+  using Accumulator = Array<float, 16 / sizeof(T)>;
+};
+
+template <typename T, int Size>
+__device__ __forceinline__ Array<float, Size> upcast(Array<T, Size> value) {
+  if constexpr (std::is_same<T, float>::value) {
+    return value;
+  } else {
+    Array<float, Size> result;
+#pragma unroll
+    for (int i = 0; i < Size; ++i) {
+      result.data[i] = scalar_to_float(value.data[i]);
+    }
+    return result;
+  }
+}
+
+template <typename Output>
+__device__ __forceinline__ Output downcast(Array<float, Output::size> value) {
+  if constexpr (std::is_same<typename Output::type, float>::value) {
+    return value;
+  } else {
+    Output result;
+#pragma unroll
+    for (int i = 0; i < Output::size; ++i) {
+      result.data[i] = scalar_from_float<typename Output::type>(value.data[i]);
+    }
+    return result;
+  }
+}
+
+template <int WorldSize, typename Value, typename Accumulator>
+__device__ __forceinline__ Value packed_reduce(const Value *const *pointers, int index) {
+  Accumulator sum = upcast(pointers[0][index]);
+#pragma unroll
+  for (int peer = 1; peer < WorldSize; ++peer) {
+    const Accumulator value = upcast(pointers[peer][index]);
+#pragma unroll
+    for (int element = 0; element < Accumulator::size; ++element) {
+      sum.data[element] += value.data[element];
+    }
+  }
+  return downcast<Value>(sum);
+}
+
+// ---------------------------------------------------------------------------
+// Barriers
+// ---------------------------------------------------------------------------
+
+template <int WorldSize>
+__device__ __forceinline__ void barrier_start(const RankSignals &signals, Signal *self_signal, int rank) {
+  const Flag flag = self_signal->epoch[blockIdx.x] + 1;
+  // GCU400: a "thread" in the Triton sense is a sub-thread of one hardware
+  // thread, so the block-wide participants are subThreadIdx.x in
+  // [0, threadDim.x). Stride by threadDim.x so WorldSize > threadDim.x
+  // (e.g. 6/8 ranks with num_warps=4) still waits on every peer.
+  for (int peer = subThreadIdx.x; peer < WorldSize; peer += threadDim.x) {
+    Flag *remote = &signals.signals[peer]->start[blockIdx.x][rank];
+    Flag *local = &self_signal->start[blockIdx.x][peer];
+    // Release/acquire, like the closing barrier: a bare volatile load can keep
+    // reading a stale cache line for a flag the peer wrote over PCIe.
+    store_flag_release(remote, flag);
+    while (load_flag_acquire(local) != flag) {
+    }
+  }
+  __syncsubthreads();
+  if (subThreadIdx.x == 0) {
+    self_signal->epoch[blockIdx.x] = flag;
+  }
+}
+
+template <int WorldSize, bool FinalSync = false>
+__device__ __forceinline__ void barrier_end(const RankSignals &signals, Signal *self_signal, int rank) {
+  __syncsubthreads();
+  const Flag flag = self_signal->epoch[blockIdx.x] + 1;
+  for (int peer = subThreadIdx.x; peer < WorldSize; peer += threadDim.x) {
+    Flag *remote = &signals.signals[peer]->end[blockIdx.x][rank];
+    Flag *local = &self_signal->end[blockIdx.x][peer];
+    // Both paths must use release/acquire. A plain volatile load can keep
+    // hitting a stale cache line for the flag a peer wrote over PCIe, which
+    // makes the closing barrier spin forever (observed: 2 of 48 blocks stuck,
+    // the kernel never retires and the following D2H copy hangs). The acquire
+    // fence (0xd8 L3 barrier on gcu400) re-reads after each probe.
+    store_flag_release(remote, flag);
+    while (load_flag_acquire(local) != flag) {
+    }
+  }
+  if constexpr (!FinalSync) {
+    __syncsubthreads();
+  }
+  if (subThreadIdx.x == 0) {
+    self_signal->epoch[blockIdx.x] = flag;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// All-reduce implementations
+// ---------------------------------------------------------------------------
+
+// GCU has no int64 tensors: torch silently narrows an int64 tensor to int32,
+// which truncates device addresses. The host packs each 64-bit pointer as two
+// int32 words (lo, hi); rebuild it here.
+__device__ __forceinline__ uint64_t load_pointer(const int32_t *table, int index) {
+  const uint32_t lo = static_cast<uint32_t>(table[2 * index]);
+  const uint32_t hi = static_cast<uint32_t>(table[2 * index + 1]);
+  return (static_cast<uint64_t>(hi) << 32) | lo;
+}
+
+template <typename T, int WorldSize>
+__device__ __forceinline__ void ipc_allreduce_oneshot_impl(T *output, const int32_t *input_pointer_table,
+                                                           const int32_t *signal_pointer_table, int rank,
+                                                           int numel) {
+  using Value = typename Packed<T>::Value;
+  using Accumulator = typename Packed<T>::Accumulator;
+
+  RankData data;
+  RankSignals signals;
+#pragma unroll
+  for (int peer = 0; peer < WorldSize; ++peer) {
+    data.ptrs[peer] = reinterpret_cast<const void *>(load_pointer(input_pointer_table, peer));
+    signals.signals[peer] = reinterpret_cast<Signal *>(load_pointer(signal_pointer_table, peer));
+  }
+
+  Signal *self_signal = signals.signals[rank];
+  barrier_start<WorldSize>(signals, self_signal, rank);
+
+  const int packed_count = numel / Value::size;
+  const int thread = blockIdx.x * threadDim.x + subThreadIdx.x;
+  const int stride = gridDim.x * threadDim.x;
+  const Value *inputs[WorldSize];
+#pragma unroll
+  for (int peer = 0; peer < WorldSize; ++peer) {
+    inputs[peer] = reinterpret_cast<const Value *>(data.ptrs[peer]);
+  }
+
+  Value *packed_output = reinterpret_cast<Value *>(output);
+  for (int index = thread; index < packed_count; index += stride) {
+    packed_output[index] = packed_reduce<WorldSize, Value, Accumulator>(inputs, index);
+  }
+
+  barrier_end<WorldSize, true>(signals, self_signal, rank);
+}
+
+template <typename Value> __device__ __forceinline__ Value *temporary_buffer(Signal *signal) {
+  return reinterpret_cast<Value *>(signal + 1);
+}
+
+template <typename T, int WorldSize>
+__device__ __forceinline__ void ipc_allreduce_twoshot_impl(T *output, const int32_t *input_pointer_table,
+                                                           const int32_t *signal_pointer_table, int rank,
+                                                           int numel) {
+  using Value = typename Packed<T>::Value;
+  using Accumulator = typename Packed<T>::Accumulator;
+
+  RankData data;
+  RankSignals signals;
+#pragma unroll
+  for (int peer = 0; peer < WorldSize; ++peer) {
+    data.ptrs[peer] = reinterpret_cast<const void *>(load_pointer(input_pointer_table, peer));
+    signals.signals[peer] = reinterpret_cast<Signal *>(load_pointer(signal_pointer_table, peer));
+  }
+
+  const int packed_count = numel / Value::size;
+  const int thread = blockIdx.x * threadDim.x + subThreadIdx.x;
+  const int stride = gridDim.x * threadDim.x;
+  const int part = packed_count / WorldSize;
+  const int start = rank * part;
+  const int end = rank == WorldSize - 1 ? packed_count : start + part;
+  const int largest_part = part + packed_count % WorldSize;
+
+  const Value *inputs[WorldSize];
+  Value *temporaries[WorldSize];
+#pragma unroll
+  for (int i = 0; i < WorldSize; ++i) {
+    const int target = (rank + i) % WorldSize;
+    inputs[i] = reinterpret_cast<const Value *>(data.ptrs[target]);
+    temporaries[i] = temporary_buffer<Value>(signals.signals[target]);
+  }
+
+  Signal *self_signal = signals.signals[rank];
+  Value *temporary_output = temporaries[0];
+  barrier_start<WorldSize>(signals, self_signal, rank);
+
+  for (int index = start + thread; index < end; index += stride) {
+    temporary_output[index - start] = packed_reduce<WorldSize, Value, Accumulator>(inputs, index);
+  }
+
+  barrier_end<WorldSize>(signals, self_signal, rank);
+
+  Value *packed_output = reinterpret_cast<Value *>(output);
+  for (int index = thread; index < largest_part; index += stride) {
+#pragma unroll
+    for (int i = 0; i < WorldSize; ++i) {
+      const int source_rank = (rank + i) % WorldSize;
+      if (source_rank == WorldSize - 1 || index < part) {
+        packed_output[source_rank * part + index] = temporaries[i][index];
+      }
+    }
+  }
+}
+
+} // namespace
+
+#define DEFINE_IPC_ALLREDUCE(ALGORITHM, NAME, TYPE, WORLD_SIZE)                                     \
+  extern "C" __device__ __attribute__((always_inline)) void ipc_allreduce_##ALGORITHM##_##NAME##_##WORLD_SIZE( \
+      __attribute__((address_space(1))) TYPE *output,                                               \
+      __attribute__((address_space(1))) const int32_t *input_pointer_table,                         \
+      __attribute__((address_space(1))) const int32_t *signal_pointer_table, int rank, int numel) { \
+    ipc_allreduce_##ALGORITHM##_impl<TYPE, WORLD_SIZE>(output, input_pointer_table,                 \
+                                                       signal_pointer_table, rank, numel);          \
+  }
+
+#define DEFINE_FOR_WORLD_SIZE(WORLD_SIZE)                                                           \
+  DEFINE_IPC_ALLREDUCE(oneshot, fp16, ef_half, WORLD_SIZE)                                          \
+  DEFINE_IPC_ALLREDUCE(twoshot, fp16, ef_half, WORLD_SIZE)                                          \
+  DEFINE_IPC_ALLREDUCE(oneshot, bf16, ef_bf16, WORLD_SIZE)                                          \
+  DEFINE_IPC_ALLREDUCE(twoshot, bf16, ef_bf16, WORLD_SIZE)                                          \
+  DEFINE_IPC_ALLREDUCE(oneshot, fp32, float, WORLD_SIZE)                                            \
+  DEFINE_IPC_ALLREDUCE(twoshot, fp32, float, WORLD_SIZE)
+
+DEFINE_FOR_WORLD_SIZE(2)
+DEFINE_FOR_WORLD_SIZE(4)
+DEFINE_FOR_WORLD_SIZE(6)
+DEFINE_FOR_WORLD_SIZE(8)
+
+#undef DEFINE_FOR_WORLD_SIZE
+#undef DEFINE_IPC_ALLREDUCE

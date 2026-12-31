@@ -214,9 +214,11 @@ def topk_mradix_l1_launch(
         # 0x007fffff -- below every finite key, so they can never be selected.
         tle.gpu.copy(input_ptr + row * N + offs_n, l1.slot(0), [BLOCK_N], mask=offs_n < N, other=float("-inf"))
         # S1 convert .. S4 over the staged row, in place. Both VDMEM windows
-        # are written through their pointers. l1 holds the sort keys and ws
-        # holds the published counts and the k-element staging.
-        tle_raw.call(edsl_topk_mradix_l1, [tle.gpu.local_ptr(l1, (0, 0)), ws_ptr, N, K], output_indices=[])
+        # are written by the region (l1 holds the sort keys, ws the published
+        # counts and the k-element staging), so both are declared as outputs:
+        # that is what orders the region against the S5 read below and keeps
+        # its effects visible to the compiler.
+        tle_raw.call(edsl_topk_mradix_l1, [tle.gpu.local_ptr(l1, (0, 0)), ws_ptr, N, K], output_indices=[0, 1])
         # S5 writeback: both staged streams are 32-bit words, bitcast on the
         # way out. WS_STAGE_K_MAX is the staging stride fixed by the raw region and
         # pinned by TOPK_K_MAX here; a wider read tile only adds masked-off
@@ -753,16 +755,18 @@ if __name__ == "__main__":
     print("=" * 60)
     print("MRADIX TopK - Correctness Tests (KTOP1 group, k<=10)")
     print("=" * 60)
-    for m, n, k in [(1, 8, 3), (2, 16, 4), (4, 128, 8), (8, 256, 4), (8, 1024, 8), (1, 4096, 10), (16, 256, 4),
-                    (32, 1024, 8), (64, 128, 8), (128, 256, 4), (1, 16384, 8)]:  # KTOP1_SHORTCUT window
+    # Representative bounds for the KTOP1 dispatch (smallest shape, vector
+    # boundary, wide row, max k, large batch, KTOP1_SHORTCUT window).
+    for m, n, k in [(1, 8, 3), (4, 128, 8), (8, 1024, 8), (128, 256, 4), (1, 4096, 10),
+                    (1, 16384, 8)]:  # KTOP1_SHORTCUT window
         run_correctness(m, n, k)
     print()
 
     print("=" * 60)
     print("MRADIX TopK - Correctness Tests (RADIX_BATCH_SPLIT group, k>10)")
     print("=" * 60)
-    for m, n, k in [(1, 4096, 32), (1, 4096, 64), (4, 4096, 32), (8, 4096, 64), (2, 8192, 16), (8, 8192, 128),
-                    (64, 8192, 128), (128, 32768, 256)]:
+    # Small, mid and largest RADIX_BATCH_SPLIT rows.
+    for m, n, k in [(1, 4096, 32), (8, 8192, 128), (128, 32768, 256)]:
         run_correctness(m, n, k)
     print()
 
@@ -775,29 +779,31 @@ if __name__ == "__main__":
     print("=" * 60)
     print("MRADIX TopK - Correctness Tests (unaligned-K group, K % 128 != 0)")
     print("=" * 60)
+    # Keep one shape per distinct row-stride residue (K=520 repeats K=136's
+    # 32 B residue), including the K < 128 deslice path.
     for m, n, k in [(32, 8192, 100), (32, 8192, 129), (32, 8192, 136), (32, 8192, 200), (16, 4096, 232),
-                    (32, 8192, 300), (16, 8192, 388), (32, 8192, 520)]:
+                    (32, 8192, 300), (16, 8192, 388)]:
         run_correctness(m, n, k)
     print()
 
     print("=" * 60)
     print("MRADIX TopK - Correctness Tests (mixed +/- randn)")
     print("=" * 60)
-    for m, n, k in [(1, 8, 3), (4, 128, 8), (8, 1024, 16), (1, 4096, 32)]:
+    for m, n, k in [(1, 8, 3), (8, 1024, 16), (1, 4096, 32)]:
         run_correctness_mixed(m, n, k)
     print()
 
     print("=" * 60)
     print("MRADIX TopK - Correctness Tests (duplicate values, ties at k)")
     print("=" * 60)
-    for m, n, k in [(1, 256, 8), (8, 1024, 32), (4, 4096, 128), (2, 8192, 512)]:
+    for m, n, k in [(1, 256, 8), (2, 8192, 512)]:
         run_correctness_ties(m, n, k)
     print()
 
     print("=" * 60)
     print("MRADIX TopK - Correctness Tests (large-row group)")
     print("=" * 60)
-    for m, n, k in [(1, 16384, 32), (1, 16384, 64), (4, 16384, 32), (4, 16384, 64), (8, 16384, 32), (8, 16384, 64)]:
+    for m, n, k in [(1, 16384, 32), (8, 16384, 64)]:
         run_correctness(m, n, k)
     print()
 

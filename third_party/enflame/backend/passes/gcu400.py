@@ -18,16 +18,19 @@ __all__ = [
     'add_triton_gcu_allocate_warp_groups',
     'add_triton_wgdot_to_gcu',
     'add_triton_gcu_remove_layout_conversions',
+    'add_triton_gcu_remove_layout_conversions38',
     'add_tritongpu_remove_layout_conversions',
     'add_triton_gcu_data_layout_optimize',
     'add_gcu_combine_ops',
     'add_triton_gcu_optimize_dot_operands',
     'add_gcu_triton_fusion',
+    'add_gcu_normalize_local_store',
     'add_flatten_triton_func',
     'add_annotate_dot_acc_reuse',
     'add_triton_gcu_local_mem_optimize',
     'add_triton_gcu_insert_producer_fences',
     'add_convert_triton_to_gcu',
+    'add_annotate_gcu_matmul_sched',
 ]
 
 
@@ -152,6 +155,11 @@ def add_triton_gcu_remove_layout_conversions(pipeline):
     pipeline.add_pass('triton-gcu-remove-layout-conversions')
 
 
+def add_triton_gcu_remove_layout_conversions38(pipeline):
+    """Remove unnecessary layout conversions (GCU, Triton 3.8 implementation)."""
+    pipeline.add_pass('triton-gcu-remove-layout-conversions-38')
+
+
 def add_tritongpu_remove_layout_conversions(pipeline):
     """使用 Triton 原生 remove-layout-conversions pass。"""
     pipeline.add_pass('tritongpu-remove-layout-conversions')
@@ -181,6 +189,11 @@ def add_gcu_triton_fusion(pipeline, arch: str):
     """
     options = f'arch={arch}'
     pipeline.add_pass('gcu-triton-fusion', options)
+
+
+def add_gcu_normalize_local_store(pipeline):
+    """Move a TLE tile producer next to the L1 smem-tile store publishing it."""
+    pipeline.add_pass('gcu-normalize-local-store')
 
 
 def add_flatten_triton_func(pipeline):
@@ -224,3 +237,8 @@ def add_convert_triton_to_gcu(pipeline, single_kernel_slot: bool = False):
     """
     options = 'single_kernel_slot=true' if single_kernel_slot else ''
     pipeline.add_pass('convert-triton-to-gcu', options)
+
+
+def add_annotate_gcu_matmul_sched(pipeline):
+    """Annotate gcu.matmul with the HW MLI scheduler / L0.5 slot plan."""
+    pipeline.add_pass('annotate-gcu-matmul-sched')

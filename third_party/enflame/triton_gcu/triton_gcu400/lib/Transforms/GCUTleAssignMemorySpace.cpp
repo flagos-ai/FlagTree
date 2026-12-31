@@ -236,6 +236,30 @@ private:
       return;
     }
 
+    // The consuming store already publishes the value into an smem tile, which
+    // is exactly what `shared_memory` asks for: staging the value in a second
+    // tile would compute it once, copy it into the staging tile, then copy it
+    // again into the destination. Drop the hint instead; the conversion
+    // (ElementwiseFusionOpToGCU) recognises the "only user is a
+    // ttg.local_store into a tile" shape on its own and writes the result
+    // straight into that tile, falling back to a private buffer plus the
+    // store's copy when the geometry does not allow it - which is precisely
+    // the no-hint behaviour.
+    if (value.hasOneUse()) {
+      if (auto store = dyn_cast<ttg::LocalStoreOp>(*value.getUsers().begin())) {
+        auto dstType = dyn_cast<ttg::MemDescType>(store.getDst().getType());
+        if (store.getSrc() == value && dstType &&
+            isa<ttg::SharedMemorySpaceAttr>(dstType.getMemorySpace())) {
+          op->emitRemark()
+              << kTleHint << " = " << kTleHintShared
+              << " ignored: the consuming store publishes the value into its "
+                 "smem tile, no staging tile is needed";
+          dropHint(op);
+          return;
+        }
+      }
+    }
+
     // Tell the producer lowering it can compute directly into the smem tile.
     Operation *anchor = op;
     if (fusion) {

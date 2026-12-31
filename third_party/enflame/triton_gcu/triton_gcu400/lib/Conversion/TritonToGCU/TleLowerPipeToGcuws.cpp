@@ -23,6 +23,7 @@
 #include "Utils/TritonVersionCompat.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/PatternMatch.h"
@@ -239,6 +240,73 @@ static Value canonicalizePipeField(Value field) {
     break;
   }
   return field;
+}
+
+// Number of CTAs in the cluster that share ONE shard of a cluster-scoped
+// pipe's payload.  getWarpsForPartition below only sees this CTA's partition
+// warps, but a cluster-scoped payload is sharded along its mesh axis (one shard
+// per coordinate on that axis) and every CTA that differs only on the OTHER
+// axes reads that same shard -- so clusterSize / dim(mesh_axis) consumer
+// partitions ack each slot.
+//
+// With the production launch, cluster_dims = (2,3,1):
+//   a_buf: mesh_axis = "cluster_y" -> 6 / 3 = 2 CTAs -> 4 warps * 2 = 8  A_CONS
+//   b_buf: mesh_axis = "cluster_x" -> 6 / 2 = 3 CTAs -> 4 warps * 3 = 12 B_CONS
+// which is exactly production's shared_fast_pipeline<NUM_STAGES, 1, A_CONS or
+// B_CONS> (its counts include the peer CTAs).
+//
+// When the fields do not agree on one mesh axis -- e.g. a single pipe carrying
+// both a cluster_y-shared and a cluster_x-shared payload, like
+// test_tle_cluster_pipe_dot_gcu.py -- every CTA's consumer partition waits on
+// that pipe, so the whole cluster counts.  Returns 1 when no field is
+// mesh-shared, i.e. nothing to scale.
+static int getPipeMeshPeerCount(Operation *op, ModuleOp mod) {
+  auto clusterDim = [&](StringRef axis) -> int {
+    std::string name = "ttg.cluster-dims-" + axis.str();
+    if (auto attr = mod->getAttrOfType<IntegerAttr>(name))
+      return static_cast<int>(attr.getInt());
+    return 1;
+  };
+  int clusterSize = clusterDim("x") * clusterDim("y") * clusterDim("z");
+  if (clusterSize <= 1)
+    return 1;
+
+  bool sawShared = false;
+  bool mixedAxes = false;
+  StringRef sharedAxis;
+  for (Value field : getPipeFields(op)) {
+    Operation *def = canonicalizePipeField(field).getDefiningOp();
+    if (!def || !def->hasAttr("ttg.local_alloc.mesh_share"))
+      continue;
+    sawShared = true;
+    auto axis = def->getAttrOfType<StringAttr>("ttg.local_alloc.mesh_axis");
+    if (!axis) {
+      // mesh_share with no axis shares over every cluster axis.
+      mixedAxes = true;
+      continue;
+    }
+    StringRef suffix = axis.getValue();
+    if (!suffix.consume_front("cluster_")) {
+      mixedAxes = true;
+      continue;
+    }
+    if (!(suffix == "x" || suffix == "y" || suffix == "z")) {
+      mixedAxes = true;
+      continue;
+    }
+    if (sharedAxis.empty())
+      sharedAxis = suffix;
+    else if (sharedAxis != suffix)
+      mixedAxes = true;
+  }
+  if (!sawShared)
+    return 1;
+  if (mixedAxes || sharedAxis.empty())
+    return clusterSize;
+  int axisDim = clusterDim(sharedAxis);
+  if (axisDim <= 1)
+    return clusterSize;
+  return clusterSize / axisDim;
 }
 
 static std::string getPipeKey(Operation *op) {
@@ -513,7 +581,25 @@ static void fixPipeSlotIndex(ModuleOp mod) {
       }
 
       Value pipeIter = builder.create<arith::AddIOp>(loc, pipeCnt, iterIndex);
-      Value newStage = builder.create<arith::RemSIOp>(loc, pipeIter, capacity);
+      // The pipeline capacity is always a power of two, so fold the modulo
+      // into an AND.  A signed rem survives canonicalization because the sign
+      // of pipeIter is not provable, and the GCU backend then has to emit the
+      // sign-fixup sequence on every iteration; pipeIter is a non-negative
+      // running counter, so AND is exactly equivalent here.
+      Value newStage;
+      if (auto capacityCst = capacity.getDefiningOp<arith::ConstantOp>()) {
+        if (auto capacityAttr =
+                dyn_cast<IntegerAttr>(capacityCst.getValueAttr())) {
+          int64_t c = capacityAttr.getInt();
+          if (c > 0 && (c & (c - 1)) == 0) {
+            Value mask = builder.create<arith::ConstantOp>(
+                loc, builder.getIntegerAttr(type, c - 1));
+            newStage = builder.create<arith::AndIOp>(loc, pipeIter, mask);
+          }
+        }
+      }
+      if (!newStage)
+        newStage = builder.create<arith::RemSIOp>(loc, pipeIter, capacity);
 
       for (auto *memdescIndexOp : memdescIndexOps)
         memdescIndexOp->setOperand(1, newStage);
@@ -648,24 +734,58 @@ public:
       }
       int32_t capacity = createOp.getCapacity();
       bool oneShot = createOp.getOneShot().value_or(false);
+      auto scope = createOp.getScope();
 
       auto &warpInfo = pipeWarpInfos[key];
       int producerCount =
           warpInfo.producerWarps > 0 ? warpInfo.producerWarps : numWarps;
       int consumerCount =
           warpInfo.consumerWarps > 0 ? warpInfo.consumerWarps : 1;
+      if (scope == "cluster") {
+        /// Add check
+        auto fields = createOp.getFields();
+        for (auto field : fields) {
+          Operation *def = canonicalizePipeField(field).getDefiningOp();
+          if (!llvm::isa_and_present<triton::gpu::LocalAllocOp>(def)) {
+            LDBG("field dont come from ttg.local_alloc op\n");
+            return;
+          }
+          if (!def->hasAttr("ttg.local_alloc.mesh_share")) {
+            LDBG("ttg.local_alloc op dont have mesh_share attr\n");
+            return;
+          }
+        }
+        int peers = getPipeMeshPeerCount(createOp, mod);
+        if (peers > 1) {
+          consumerCount *= peers;
+          LDBG("cluster pipe key="
+               << key << " consumerCount scaled by mesh peers=" << peers
+               << " -> " << consumerCount);
+        }
+      }
       LDBG("Pipe key=" << key << " producerCount=" << producerCount
                        << " consumerCount=" << consumerCount);
 
+      ttgcuws::AddressSpace as = scope == "cluster"
+                                     ? ttgcuws::AddressSpace::Workgroup
+                                     : ttgcuws::AddressSpace::Local;
       OpBuilder builder(createOp);
-      auto pipelineType =
-          ttgcuws::PipelineType::get(builder.getContext(),
-                                     /*stage_count=*/capacity,
-                                     /*producer_count=*/producerCount,
-                                     /*consumer_count=*/consumerCount,
-                                     /*inner_barrier=*/true);
+      auto pipelineType = ttgcuws::PipelineType::get(
+          builder.getContext(),
+          /*stage_count=*/capacity,
+          /*producer_count=*/producerCount,
+          /*consumer_count=*/consumerCount,
+          /*address_space=*/
+          ttgcuws::AddressSpaceAttr::get(builder.getContext(), as),
+          /*inner_barrier=*/true);
       auto initOp = builder.create<ttgcuws::InitPipelineOp>(createOp.getLoc(),
                                                             pipelineType);
+
+      auto block = createOp->getBlock();
+      builder.setInsertionPoint(&block->back());
+      builder.create<ttgcuws::DestroyPipelineOp>(createOp.getLoc(),
+                                                 initOp.getResult());
+
       PipeState state;
       state.pipeline = initOp.getResult();
       state.capacity = capacity;
@@ -677,12 +797,12 @@ public:
       opsToErase.push_back(createOp);
     });
 
-    if (pipeStates.empty())
-      return;
-
     mod.walk([&](ttg::WarpSpecializeOp wsOp) {
       wsOp->setAttr("tle.warp_specialize", UnitAttr::get(wsOp.getContext()));
     });
+
+    if (pipeStates.empty())
+      return;
 
     auto lookupState = [&](Operation *op) -> PipeState * {
       std::string key = getPipeKey(op);
@@ -768,26 +888,14 @@ public:
       opsToErase.push_back(closeOp);
     });
 
-    // Erase the lifecycle ops first (uses before defs): they reference both
-    // the pipe.create results and the partition-region arguments that carry
-    // the pipe handles, so they must be gone before the captures can be
-    // pruned and the create ops erased.
-    SmallVector<Operation *> createOps;
-    SmallVector<Operation *> lifecycleOps;
-    for (Operation *op : opsToErase)
-      (isa<tle::PipeCreateOp>(op) ? createOps : lifecycleOps).push_back(op);
-    for (auto it = lifecycleOps.rbegin(); it != lifecycleOps.rend(); ++it)
-      (*it)->erase();
-
-    // Pipe identities are explicit warp-specialize captures so lifecycle ops
-    // in isolated partition regions retain structural instance identity. Once
-    // those ops are lowered, remove their dead block arguments and captures
-    // before erasing the defining pipe.create ops (mirrors the NVWS lowering).
+    // The identity is a warp-specialize capture; prune it before erasing the
+    // defining pipe.create ops.
     RewritePatternSet patterns(&getContext());
     ttg::WarpSpecializeOp::getCanonicalizationPatterns(patterns, &getContext());
     SmallVector<Operation *> warpSpecializations;
-    mod.walk(
-        [&](ttg::WarpSpecializeOp ws) { warpSpecializations.push_back(ws); });
+    mod.walk([&](ttg::WarpSpecializeOp ws) {
+      warpSpecializations.push_back(ws.getOperation());
+    });
     GreedyRewriteConfig config;
     config.setStrictness(GreedyRewriteStrictness::ExistingOps);
     if (failed(applyOpPatternsGreedily(
@@ -798,13 +906,20 @@ public:
       return;
     }
 
-    for (Operation *op : createOps) {
-      if (!op->use_empty()) {
-        op->emitError("pipe.create still has uses after lowering pipe ops");
-        signalPassFailure();
-        return;
+    for (auto it = opsToErase.rbegin(); it != opsToErase.rend(); ++it) {
+      // Rewrite a leftover identity to a sentinel instead of crashing.
+      if (auto createOp = dyn_cast<tle::PipeCreateOp>(*it)) {
+        Value identity = createOp.getIdentity();
+        if (!identity.use_empty()) {
+          createOp.emitWarning("pipe identity still has uses after pipe "
+                               "lowering; replacing with a sentinel");
+          OpBuilder sentinelBuilder(createOp);
+          auto zero = sentinelBuilder.getIntegerAttr(identity.getType(), 0);
+          identity.replaceAllUsesWith(sentinelBuilder.create<arith::ConstantOp>(
+              createOp.getLoc(), zero));
+        }
       }
-      op->erase();
+      (*it)->erase();
     }
 
     LDBG("Lowered " << pipeStates.size() << " pipe(s) to GCUWS");

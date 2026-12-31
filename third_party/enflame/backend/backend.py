@@ -514,12 +514,198 @@ def generate_launcher(constants, signature, arch='gcu300', no_constant_args=Fals
       config.stream = stream;
       TOPS_CHECK(topsModuleLaunchKernelEx(&config, function, params, NULL));"""
     elif 'gcu500' == arch:
-        launch_str += 'TOPS_CHECK(topsModuleLaunchKernel(function, gridX, gridY, gridZ, num_warps * 128, 1, 1, shared_memory, stream, params, 0));'
+        # GCU500: a plain launch keeps using topsModuleLaunchKernel, i.e. exactly
+        # what the SIMT runtime expects (blockDim = num_warps * 128 threads).
+        # num_ctas > 1 means a CGA / thread-block cluster, which needs the
+        # extended config.  Two things follow from the cluster launch:
+        #
+        #   * config.blockDim carries the per-CTA *thread* count (matching
+        #     driver_types.h "Block dimensions"), NOT the cluster extent.  The
+        #     cluster dimensions are baked into the kernel image as the
+        #     "cluster_dimx/y/z" attributes and read back by efdrv from the
+        #     kernel metadata, so we must not stuff them into blockDim.  Doing so
+        #     used to make the runtime treat the cluster size (e.g. 4) as the
+        #     number of threads per CTA, so only num_ctas lanes ran.
+        #
+        #   * gridX/Y/Z count *programs* (clusters), not CTAs: the runtime must
+        #     actually launch gridDim * clusterDim CTAs so each program gets a
+        #     full cluster of num_ctas CTAs.  This is what lets a kernel written
+        #     for one program, e.g. kernel[(1,)] with num_ctas=4, run with a
+        #     single cluster instead of forcing the caller to inflate the grid.
+        #     program_id then maps to %clusterid (see TargetInfo::programId).
+        launch_str += """
+      if (clusterDimX == 1 && clusterDimY == 1 && clusterDimZ == 1) {
+        TOPS_CHECK(topsModuleLaunchKernel(function, gridX, gridY, gridZ, num_warps * 128, 1, 1, shared_memory, stream, params, 0));
+      } else {
+        topsLaunchAttribute attrs[1];
+        unsigned int num_attrs = 0;
+
+        if (launch_cooperative_grid != 0) {
+          attrs[num_attrs].id = topsLaunchAttributeCooperative;
+          attrs[num_attrs].val.cooperative = 1;
+          ++num_attrs;
+        }
+
+        topsLaunchConfig_t config = {};
+        config.gridDim = {(unsigned int)(gridX * clusterDimX), (unsigned int)(gridY * clusterDimY), (unsigned int)(gridZ * clusterDimZ)};
+        config.blockDim = {(unsigned int)(num_warps * 128), 1, 1};
+        config.dynamicSmemBytes = shared_memory;
+        config.attrs = num_attrs ? attrs : NULL;
+        config.numAttrs = num_attrs;
+        config.stream = stream;
+        TOPS_CHECK(topsModuleLaunchKernelEx(&config, function, params, NULL));
+      }"""
     else:
         launch_str += 'TOPS_CHECK(topsModuleLaunchKernel(function, gridX, gridY, gridZ, num_warps, 1, 1, shared_memory, stream, params, 0));'
+    # --- Phase B/C: native prebound raw launcher ---
+    _nb_nonconst = [i for i, ty in signature.items() if ty != "constexpr"]
+    _nb_types = []
+    for _i in _nb_nonconst:
+        _ty = signature[_i]
+        _nb_types.append(FLOAT_STORAGE_TYPE[_ty] if _ty in FLOAT_STORAGE_TYPE else ty_to_cpp(_ty))
+    _nb_struct_fields = "\n  ".join(f"{t} a{k};" for k, t in enumerate(_nb_types))
+    _nb_call_args = "".join(f", p->a{k}" for k in range(len(_nb_types)))
+    _nb_store = "\n  ".join(f"p->a{k} = {expr};" for k, expr in enumerate(internal_args_list))
+    _nb_local_decls = newline.join(f"{_extracted_type(ty)} _arg{i}; " for i, ty in signature.items())
+    _nb_ptr_decls = "\n  ".join(
+        f"DevicePtrInfo ptr_info{i} = getPointer(_arg{i}, {i}); if (!ptr_info{i}.valid) return -1;"
+        for i, ty in signature.items()
+        if ty[0] == "*")
+    _nb_float_decls = "\n  ".join(float_storage_decls)
+    _nb_num_sig = len(signature)
+    # Phase C: refresh the runtime values of already-packed slots (no Python parsing).
+    # Only pointer-shaped slots are rewritten in place. All scalar slots are
+    # value-sensitive in the fingerprint (fp_arg_class clears IGNORE_VAL), so a
+    # structural hit guarantees their packed value is unchanged; rewriting them
+    # from raw uint64 fingerprints was wrong for floats (IEEE bits cast as a
+    # number) and lossy for narrow integers.
+    _nb_repack_lines = []
+    for _k, _i in enumerate(_nb_nonconst):
+        _ty = signature[_i]
+        if _ty[0] == "*":
+            _nb_repack_lines.append(
+                f"  {{ topsDeviceptr_t _rp{_k} = 0; "
+                f"if (_nb_resolve_ptr(nb_vals[{_i}], nb_tags[{_i}], {_i}, &_rp{_k}) != 0) return -1; "
+                f"p->a{_k} = (void *)(uintptr_t)_rp{_k}; }}")
+    _nb_repack_lines.insert(0, "  (void)nb_vals; (void)nb_tags;")
+    _nb_repack_body = "\n".join(_nb_repack_lines)
+    if arch == 'gcu300':
+        _nb_ptr_replace = ""
+    else:
+        _nb_ptr_replace = """
+  if (status == KURAMA_TOPS_OK && dev_ptr != 0) {
+    // registered host mem: pass the device window address (non-gcu300)
+    raw = dev_ptr;
+  }"""
+    _nb_tpl = r"""
+// ABI note: keep this layout/version in sync with LtjNativePreboundOps in
+// triton_gcu/csrc/specialize_standalone.cc; bump the capsule name together
+// with any change.
+#define LTJ_NATIVE_PREBOUND_ABI_VERSION 1u
+typedef struct {
+  const void *ops;
+  int gridX, gridY, gridZ;
+  int num_warps, num_ctas, clusterDimX, clusterDimY, clusterDimZ, launch_cooperative_grid, shared_memory;
+  topsFunction_t function;
+  @STRUCT_FIELDS@
+} NativePrebound;
+
+typedef struct {
+  uint32_t abi_version;
+  int (*pack)(void *, PyObject *const *, Py_ssize_t, int, int, int, uint64_t, PyObject *);
+  void (*fast_launch)(void *, uint64_t);
+  void (*destroy)(void *);
+  int (*repack)(void *, const uint64_t *, const unsigned char *, Py_ssize_t);
+} LtjNativePreboundOps;
+
+static void _nb_fast_launch(NativePrebound *p, topsStream_t stream) {
+  _launch(p->gridX, p->gridY, p->gridZ, p->num_warps, p->num_ctas, p->clusterDimX, p->clusterDimY, p->clusterDimZ, p->launch_cooperative_grid, p->shared_memory, stream, p->function@CALL_ARGS@);
+}
+
+static int _nb_pack(NativePrebound *p, PyObject *const *pyargs, Py_ssize_t py_n, int gridX, int gridY, int gridZ, uint64_t function_u64, PyObject *kernel_metadata) {
+  if (py_n != @NUM_SIG@) { PyErr_SetString(PyExc_TypeError, "native prebound arg count mismatch"); return -1; }
+  int num_warps = 1, num_ctas = 1, shared_memory = 0, clusterDimX = 1, clusterDimY = 1, clusterDimZ = 1;
+  int launch_cooperative_grid = 0;
+  if (!PyTuple_Check(kernel_metadata)) { PyErr_SetString(PyExc_TypeError, "kernel_metadata must be a tuple"); return -1; }
+  Py_ssize_t kms = PyTuple_Size(kernel_metadata);
+  if (kms == 7) { if (!PyArg_ParseTuple(kernel_metadata, "iiiiiii", &num_warps, &num_ctas, &shared_memory, &clusterDimX, &clusterDimY, &clusterDimZ, &launch_cooperative_grid)) return -1; }
+  else if (kms == 6) { if (!PyArg_ParseTuple(kernel_metadata, "iiiiii", &num_warps, &num_ctas, &shared_memory, &clusterDimX, &clusterDimY, &clusterDimZ)) return -1; }
+  else { PyErr_SetString(PyExc_TypeError, "kernel_metadata must contain 6 or 7 integers"); return -1; }
+  PyObject *tup = PyTuple_New(py_n);
+  if (!tup) return -1;
+  for (Py_ssize_t i = 0; i < py_n; ++i) { Py_INCREF(pyargs[i]); PyTuple_SET_ITEM(tup, i, pyargs[i]); }
+  @LOCAL_DECLS@
+  if (!PyArg_ParseTuple(tup, "@ARGS_FORMAT@"@ARGS_LIST@)) { Py_DECREF(tup); return -1; }
+  Py_DECREF(tup);
+  @PTR_DECLS@
+  @FLOAT_DECLS@
+  p->gridX = gridX; p->gridY = gridY; p->gridZ = gridZ;
+  p->num_warps = num_warps; p->num_ctas = num_ctas;
+  p->clusterDimX = clusterDimX; p->clusterDimY = clusterDimY; p->clusterDimZ = clusterDimZ;
+  p->launch_cooperative_grid = launch_cooperative_grid; p->shared_memory = shared_memory;
+  p->function = (topsFunction_t)function_u64;
+  @STORE@
+  return 0;
+}
+
+static int _nb_pack_w(void *ctx, PyObject *const *a, Py_ssize_t n, int gx, int gy, int gz, uint64_t fn, PyObject *km) {
+  return _nb_pack((NativePrebound *)ctx, a, n, gx, gy, gz, fn, km);
+}
+static void _nb_fast_w(void *ctx, uint64_t stream) { _nb_fast_launch((NativePrebound *)ctx, (topsStream_t)stream); }
+
+static inline int _nb_resolve_ptr(uint64_t raw, unsigned char tag, int idx, topsDeviceptr_t *out) {
+  (void)idx;
+  if (tag == 0) { *out = (topsDeviceptr_t)(uintptr_t)raw; return 0; }
+  if (tag != 1) return -1;
+  if (raw == 0) { *out = 0; return 0; }
+  uint64_t dev_ptr = 0;
+  int status = topsPointerGetAttribute(&dev_ptr, TOPS_POINTER_ATTRIBUTE_DEVICE_POINTER, (void *)(uintptr_t)raw);
+  if (status == KURAMA_TOPS_ERR_INVALID) return -1;@PTR_REPLACE@
+  *out = (topsDeviceptr_t)(uintptr_t)raw;
+  return 0;
+}
+
+static int _nb_repack(NativePrebound *p, const uint64_t *nb_vals, const unsigned char *nb_tags, Py_ssize_t n) {
+  if (n != @NUM_SIG@) return -1;
+@REPACK_BODY@
+  return 0;
+}
+
+static int _nb_repack_w(void *ctx, const uint64_t *v, const unsigned char *t, Py_ssize_t n) {
+  return _nb_repack((NativePrebound *)ctx, v, t, n);
+}
+static void _nb_destroy_w(void *ctx) { free(ctx); }
+
+static const LtjNativePreboundOps _nb_ops = { LTJ_NATIVE_PREBOUND_ABI_VERSION, _nb_pack_w, _nb_fast_w, _nb_destroy_w, _nb_repack_w };
+
+static void _nb_capsule_dtor(PyObject *cap) {
+  NativePrebound *p = (NativePrebound *)PyCapsule_GetPointer(cap, "ltj.native_prebound.v3");
+  if (p) free(p);
+}
+
+static PyObject *native_prebound_new(PyObject *self, PyObject *unused) {
+  NativePrebound *p = (NativePrebound *)calloc(1, sizeof(NativePrebound));
+  if (!p) return PyErr_NoMemory();
+  p->ops = (const void *)&_nb_ops;
+  return PyCapsule_New((void *)p, "ltj.native_prebound.v3", _nb_capsule_dtor);
+}
+"""
+    native_prebound_str = (_nb_tpl.replace("@STRUCT_FIELDS@", _nb_struct_fields).replace(
+        "@CALL_ARGS@",
+        _nb_call_args).replace("@NUM_SIG@", str(_nb_num_sig)).replace("@LOCAL_DECLS@", _nb_local_decls).replace(
+            "@ARGS_FORMAT@",
+            args_format).replace("@ARGS_LIST@", args_list).replace("@PTR_DECLS@", _nb_ptr_decls).replace(
+                "@FLOAT_DECLS@",
+                _nb_float_decls).replace("@STORE@",
+                                         _nb_store).replace("@REPACK_BODY@",
+                                                            _nb_repack_body).replace("@PTR_REPLACE@", _nb_ptr_replace))
+
     src = f"""
 #include <stdbool.h>
 #include <Python.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 #include <tops/tops_runtime.h>
 
 #define KURAMA_TOPS_OK topsSuccess
@@ -581,14 +767,18 @@ static inline DevicePtrInfo getPointer(PyObject *obj, int idx) {{
     ptr_info.dev_ptr = (topsDeviceptr_t)PyLong_AsUnsignedLongLong(ret);
     if(!ptr_info.dev_ptr)
       return ptr_info;
-    uint64_t dev_ptr;
+    uint64_t dev_ptr = 0;
     int status = topsPointerGetAttribute(&dev_ptr, TOPS_POINTER_ATTRIBUTE_DEVICE_POINTER, ptr_info.dev_ptr);
     if (status == KURAMA_TOPS_ERR_INVALID) {{
         PyErr_Format(PyExc_ValueError,
                      "Pointer argument (at %d) cannot be accessed from Kurama (cpu tensor?)", idx);
         ptr_info.valid = false;
-    }}
-    // ptr_info.dev_ptr = dev_ptr;
+    }}{'' if arch == 'gcu300' else '''
+    if (status == KURAMA_TOPS_OK && dev_ptr != 0) {
+      // registered host mem: pass the device window address; gcu300 has no
+      // MMU, its DEVICE_POINTER is physical and would miss the memobj map
+      ptr_info.dev_ptr = (topsDeviceptr_t)dev_ptr;
+    }'''}
     Py_DECREF(ret);  // Thanks ChatGPT!
     return ptr_info;
   }}
@@ -679,6 +869,17 @@ static PyObject* launch(PyObject* self, PyObject* args) {{
   {newline.join(float_storage_decls)}
   _launch(gridX, gridY, gridZ, num_warps, num_ctas, clusterDimX, clusterDimY, clusterDimZ, launch_cooperative_grid, shared_memory, (topsStream_t)_stream, (topsFunction_t)_function{', ' + ', '.join(internal_args_list) if len(internal_args_list) > 0 else ''});
 
+  // _launch() reports a failed topsModuleLaunchKernel by setting a Python
+  // exception (see gcuAssert) and returning void, so bail out here.  Calling
+  // the exit hook with an exception already pending makes CPython raise
+  // "SystemError: <built-in method __reversed__ of list object ...> returned a
+  // result with an exception set" from HookChain.__call__, which hides the real
+  // "Kurama Error [TOPS]: ..." message.  NVIDIA's launcher does the same check
+  // at this exact point.
+  if(PyErr_Occurred()) {{
+    return NULL;
+  }}
+
   if(launch_exit_hook != Py_None){{
     PyObject* args = Py_BuildValue("(O)", launch_metadata);
     PyObject* ret = PyObject_CallObject(launch_exit_hook, args);
@@ -695,8 +896,10 @@ static PyObject* launch(PyObject* self, PyObject* args) {{
   return Py_None;
 }}
 
+{native_prebound_str}
 static PyMethodDef ModuleMethods[] = {{
   {{"launch", launch, METH_VARARGS, "Entry point for all kernels with this signature"}},
+  {{"native_prebound_new", native_prebound_new, METH_NOARGS, "native prebound capsule"}},
   {{NULL, NULL, 0, NULL}} // sentinel
 }};
 
@@ -747,6 +950,17 @@ class GcuLauncher(object):
         cst_key = lambda i: src.fn.arg_names.index(i) if isinstance(i, str) else i
         constants = {cst_key(key): value for key, value in constants.items()}
         signature = {cst_key(key): value for key, value in src.signature.items()}
+        # Positions of the parameters the launcher parses but a caller may leave
+        # out: the ones declared `tl.constexpr` in the kernel signature.  (Args
+        # whose runtime value is 1 are summarized as "constexpr" in the
+        # signature too, but they are still passed at launch time, so they must
+        # not be padded.)  See _pad_constexpr_args.
+        self._sig_len = len(signature)
+        fn_params = getattr(getattr(src, "fn", None), "params", None)
+        if fn_params is not None and len(fn_params) == len(signature):
+            self._omitted_pos = frozenset(i for i, p in enumerate(fn_params) if getattr(p, "is_constexpr", False))
+        else:
+            self._omitted_pos = frozenset(i for i, ty in enumerate(signature.values()) if ty == "constexpr")
         redundant_sip = getattr(metadata, 'redundant_sip', False)
         if isinstance(metadata, dict):
             ptr_int_args = set(metadata.get('ptr_int_args', ()))
@@ -769,10 +983,17 @@ class GcuLauncher(object):
 
             constants = {_shift_key(k): v for k, v in constants.items()}
             ptr_int_args = {p + 2 for p in ptr_int_args}
+        # Native JIT-cache fast path (upstream PR #12325) needs a launcher that
+        # binds invariant state and can be called with the *full* bound-arg list.
+        # Not supported for tensordesc / distributed-lite kernels -> fall back.
+        self._prebound_supported = (
+            not _distributed_lite_mode()
+            and not any(isinstance(ty, tuple) or str(ty).startswith("tensordesc") for ty in signature.values()))
         src = generate_launcher(constants, signature, metadata.arch, redundant_sip=redundant_sip,
                                 ptr_int_args=ptr_int_args)
         mod = compile_module_from_src(src, "__triton_launcher")
         self.launch = wrap_handle_tensordesc(mod.launch, signature)
+        self._native_prebound_new = getattr(mod, "native_prebound_new", None)
 
     def __call__(self, *args, **kwargs):
         grid_0 = args[0]
@@ -784,7 +1005,72 @@ class GcuLauncher(object):
             raise OutOfResources(grid_1, 255, "grid.y")
         if grid_2 > 255:
             raise OutOfResources(grid_2, 255, "grid.z")
-        self.launch(*args, **kwargs)
+        self.launch(*self._pad_constexpr_args(args), **kwargs)
+
+    def make_prebound_launcher(self, function, packed_metadata=None):
+        """Bind invariant launch state once for the native JIT-cache fast path
+        (upstream triton-lang/triton#12325 contract).
+
+        Returns ``prebound(gridX, gridY, gridZ, stream, *bound_args) -> None``,
+        or ``None`` to fall back to the regular launcher. ``bound_args`` is the
+        *full* bound-argument list (constexpr included) — exactly what the C
+        proxy forwards (it passes ``effective_args`` verbatim). Hooks and launch
+        metadata are ``None``: the proxy only takes this path when no launch
+        hooks are registered.
+        """
+        if not getattr(self, "_prebound_supported", False) or packed_metadata is None:
+            return None
+        launch = self.launch
+
+        def prebound(grid_x, grid_y, grid_z, stream, *bound_args):
+            if grid_x > 65535:
+                raise OutOfResources(grid_x, 65535, "grid.x")
+            if grid_y > 255:
+                raise OutOfResources(grid_y, 255, "grid.y")
+            if grid_z > 255:
+                raise OutOfResources(grid_z, 255, "grid.z")
+            launch(grid_x, grid_y, grid_z, stream, function, packed_metadata, None, None, None, *bound_args)
+
+        return prebound
+
+    def make_native_prebound(self):
+        if not getattr(self, "_prebound_supported", False):
+            return None
+        fn = getattr(self, "_native_prebound_new", None)
+        if callable(fn):
+            return fn()  # pylint: disable=not-callable
+        return None
+
+    def _pad_constexpr_args(self, args):
+        """Re-insert placeholders for constexpr parameters the caller omitted.
+
+        The generated launcher parses one value per entry of the kernel
+        signature, constexpr included (it accepts and then ignores those).  That
+        is the form triton's own launch path produces - ``CompiledKernel.run``
+        is called with every bound argument.
+
+        A CompiledKernel can also be launched as ``kernel[grid](*runtime_args)``
+        with the ``tl.constexpr`` parameters left out: this is what flag_gems'
+        LibEntry does on triton >= 3.8 (its < 3.8 branch re-appends them, the
+        newer one does not).  PyArg_ParseTuple then reports "function takes
+        exactly N arguments (M given)" and every such launch fails, so pad those
+        slots with None and let both call styles reach the same C signature.
+        """
+        if not self._omitted_pos:
+            return args
+        n_given = len(args) - _BASE_ARGS_FORMAT_LEN
+        if n_given == self._sig_len:
+            return args  # caller supplied every parameter
+        if n_given != self._sig_len - len(self._omitted_pos):
+            return args  # unknown layout: let the launcher report it
+        values = iter(args[_BASE_ARGS_FORMAT_LEN:])
+        return tuple(args[:_BASE_ARGS_FORMAT_LEN]) + tuple(None if i in self._omitted_pos else next(values)
+                                                           for i in range(self._sig_len))
+
+
+# Triton's warp size per architecture. GCU400/410 are SIMD: one warp is one
+# physical thread (matching GCUOptions.warp_size in backend/compiler.py).
+_ARCH_WARP_SIZE = {"gcu300": 1, "gcu400": 1, "gcu410": 1, "gcu500": 128}
 
 
 class GCUDriver(object):
@@ -800,13 +1086,19 @@ class GCUDriver(object):
         else:
             self.arch = ""
         import torch
-        self.get_current_stream = lambda idx: torch.gcu.current_stream(idx).gcu_stream
-        self.get_current_device = lambda: torch.device(f"{device_name}:{torch.gcu.current_device()}").index
+        try:
+            from torch_gcu._C import _gcu_getCurrentRawStream as _gcu_raw_stream
+            self.get_current_stream = lambda idx: _gcu_raw_stream(idx)
+        except Exception:
+            self.get_current_stream = lambda idx: torch.gcu.current_stream(idx).gcu_stream
+        # current_device already returns the int index; skip building a
+        # torch.device on every launch (the native-cache proxy calls this each
+        # dispatch). Was ~1.4us, now ~0.4us.
+        self.get_current_device = lambda: torch.gcu.current_device()
         self.utils = GCUUtils()
         device = self.get_current_device()
         self.device_properties = self.utils.get_device_properties(device)
         self.arch_name = self.device_properties['arch_name']
-        self.warp_size = self.device_properties['max_threads_per_block']
         self.device_properties["version"] = int(''.join(
             filter(str.isdigit, self.device_properties["arch_name"].split('-')[-1])))
         del self.device_properties["arch_name"]
@@ -815,12 +1107,12 @@ class GCUDriver(object):
     def get_device_properties(self, device):
         if self.arch == "gcu300":
             return {
-                'max_shared_mem': 67108864, 'multiprocessor_count': 2, 'max_threads_per_block': 12, 'sm_clock_rate':
+                'max_shared_mem': 67108864, 'multiprocessor_count': 2, 'max_threads_per_block': 8, 'sm_clock_rate':
                 1416000, 'mem_clock_rate': 7000000, 'mem_bus_width': 384, 'version': 300
             }
         elif self.arch == "gcu400":
             return {
-                'max_shared_mem': 67108864, 'multiprocessor_count': 2, 'max_threads_per_block': 12, 'sm_clock_rate':
+                'max_shared_mem': 67108864, 'multiprocessor_count': 2, 'max_threads_per_block': 8, 'sm_clock_rate':
                 1416000, 'mem_clock_rate': 7000000, 'mem_bus_width': 384, 'version': 400
             }
         elif self.arch == "gcu500":
@@ -851,13 +1143,14 @@ class GCUDriver(object):
         return self.arch_name
 
     def get_warp_size(self):
-        if self.arch == "gcu300":
-            return 12
-        elif self.arch == "gcu400":
-            return 8
-        elif self.arch == "gcu500":
-            return 128
-        return self.warp_size
+        # A normal runtime leaves self.arch empty (only COMPILE_ARCH sets it),
+        # so derive the key from the device version. Do NOT fall back to
+        # max_threads_per_block: that is a per-CTA thread limit, not a warp size.
+        arch = self.arch
+        if not arch:
+            version = (getattr(self, "device_properties", None) or {}).get("version")
+            arch = f"gcu{version}" if version is not None else ""
+        return _ARCH_WARP_SIZE.get(arch, 1)
 
     def get_benchmarker(self):
         from triton.testing import do_bench

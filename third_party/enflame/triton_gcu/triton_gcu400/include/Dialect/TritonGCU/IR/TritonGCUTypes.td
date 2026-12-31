@@ -39,12 +39,4 @@ def TTGCU_PtrType : TTGCUTypeDef<"Ptr", "ptr", [MemRefElementTypeInterface]> {
     let assemblyFormat = [{ `<` $elementType `>` }];
 }
 
-// Barrier Type
-def TTGCU_BarrierType : TTGCUTypeDef<"Barrier", "barrier"> {
-    let summary = "Barrier type (`::mlir::triton::gcu::BarrierType`) in Triton GCU IR type system";
-    let description = [{
-        Barrier type in Triton GCU IR type system.
-    }];
-}
-
 #endif //TRITON_GCU_TYPES

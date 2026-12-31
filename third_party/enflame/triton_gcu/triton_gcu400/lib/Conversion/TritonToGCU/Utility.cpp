@@ -14,10 +14,13 @@
  * limitations under the License.
  */
 #include "Utility.h"
+#include "TritonFusionUtils.h"
 
 #include <algorithm>
 #include <functional>
 #include <map>
+#include <memory>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -53,6 +56,8 @@
 #include "mlir/IR/Value.h"
 #include "mlir/IR/ValueRange.h"
 #include "mlir/IR/Visitors.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
+#include "mlir/Interfaces/ValueBoundsOpInterface.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Support/LLVM.h"
 #include "mlir/Support/LogicalResult.h"
@@ -88,6 +93,38 @@ int32_t getMasterThreadId(Region *region, int32_t defaultWarpId) {
 
 int32_t getMasterThreadId(Operation *op, int32_t defaultWarpId) {
   return getMasterThreadId(op->getParentRegion(), defaultWarpId);
+}
+
+int32_t getNumWarpsForRegion(Region *region, int32_t kernelNumWarps) {
+  for (Region *cur = region; cur; cur = cur->getParentRegion()) {
+    Operation *parent = cur->getParentOp();
+    if (!parent)
+      return kernelNumWarps;
+    // Pre-lowering Triton GPU WS partitions.
+    if (auto partitions =
+            dyn_cast<triton::gpu::WarpSpecializePartitionsOp>(parent)) {
+      auto wsOp =
+          cast<triton::gpu::WarpSpecializeOp>(partitions->getParentOp());
+      unsigned idx = cur->getRegionNumber();
+      ArrayRef<int32_t> pnw = wsOp.getPartitionNumWarps();
+      return idx < pnw.size() ? pnw[idx] : 1;
+    }
+    // GCU WS partitions (after tle-lower-pipe-to-gcuws /
+    // gcu-warp-specialization). The partition regions live on the nested
+    // gcu.warp_specialize.partitions holder op.
+    if (auto partitions =
+            dyn_cast<mlir::gcu::WarpSpecializePartitionsOp>(parent)) {
+      auto wsOp = cast<mlir::gcu::WarpSpecializeOp>(partitions->getParentOp());
+      unsigned idx = cur->getRegionNumber();
+      ArrayRef<int32_t> pnw = wsOp.getPartitionNumWarps();
+      return idx < pnw.size() ? pnw[idx] : 1;
+    }
+    // GCU WS default region.
+    if (auto wsOp = dyn_cast<mlir::gcu::WarpSpecializeOp>(parent))
+      if (wsOp.getDefaultRegion().isAncestor(cur))
+        return wsOp.getDefaultNumWarps();
+  }
+  return kernelNumWarps;
 }
 
 template <typename WarpSpecializeOpTy>
@@ -381,12 +418,28 @@ SmallVector<Value, 4> getElemsPerThread(OpBuilder &builder, Location loc,
   return numElems;
 }
 
+// Attach the pipe to a DTE op whose completion must advance that pipe's
+// barrier (TagInfo::notifiesPipeline). The DTE ops carry an optional `pipeline`
+// operand for exactly this.
+static void attachNotifyPipeline(Operation *dteOp, Value pipeline,
+                                 bool notify) {
+  if (!pipeline || !notify)
+    return;
+  TypeSwitch<Operation *>(dteOp)
+      .Case<memref_ext::SliceStartOp, memref_ext::SlicePadStartOp,
+            memref_ext::SliceDesliceStartOp, memref_ext::SliceBroadcastStartOp,
+            memref_ext::SliceTransposeStartOp, memref_ext::MemsetStartOp>(
+          [&](auto op) { op.getPipelineMutable().assign(pipeline); });
+}
+
 void doSlicePadOrMemsetSlice(OpBuilder &rewriter, Location loc, Operation *op,
                              Value output, Value src,
                              SmallVector<Value, 4> &offsets,
                              SmallVector<Value, 4> &sliceShape,
                              SmallVector<Value, 4> &padSizes,
-                             Value defaultValue, triton::gcu::TagInfo tag) {
+                             Value defaultValue, triton::gcu::TagInfo tag,
+                             triton::gcu::TagInfo syncTag, Value pipeline) {
+  bool notify = tag.notifiesPipeline();
   auto maxPadSize = rewriter.create<arith::ConstantIndexOp>(loc, 2047);
   auto outputType = dyn_cast<MemRefType>(output.getType());
   auto legalPad = rewriter.create<arith::ConstantIntOp>(loc, 1, 1).getResult();
@@ -401,22 +454,25 @@ void doSlicePadOrMemsetSlice(OpBuilder &rewriter, Location loc, Operation *op,
   rewriter.create<scf::IfOp>(
       loc, legalPad,
       [&](OpBuilder &builder, Location loc) {
-        builder.create<memref_ext::SlicePadStartOp>(
+        auto pad = builder.create<memref_ext::SlicePadStartOp>(
             loc, output, src, offsets, sliceShape, defaultValue, tag.getTag(),
             ValueRange{tag.getIdx()});
+        attachNotifyPipeline(pad, pipeline, notify);
         builder.create<scf::YieldOp>(loc);
       },
       [&](OpBuilder &childBuilder, Location loc) {
-        doMemset(childBuilder, tag, op, output, defaultValue, totalNumElems);
+        doMemset(childBuilder, syncTag, op, output, defaultValue,
+                 totalNumElems);
         auto rank = outputType.getRank();
         SmallVector<Value, 4> dstOffsets;
         auto zeroI32 = childBuilder.create<arith::ConstantIntOp>(loc, 0, 32);
         for (int i = 0; i < rank; i++) {
           dstOffsets.push_back(zeroI32);
         }
-        childBuilder.create<memref_ext::SliceDesliceStartOp>(
+        auto deslice = childBuilder.create<memref_ext::SliceDesliceStartOp>(
             loc, output, src, offsets, sliceShape, dstOffsets, tag.getTag(),
             ValueRange{tag.getIdx()});
+        attachNotifyPipeline(deslice, pipeline, notify);
         childBuilder.create<scf::YieldOp>(loc);
       });
 }
@@ -426,9 +482,10 @@ void doMemFence(OpBuilder &rewriter, Operation *op) { /*NOLINT*/
 }
 
 void doMemsetConfig(OpBuilder &rewriter, Location loc, Value output, Value v,
-                    triton::gcu::TagInfo tag) {
-  rewriter.create<memref_ext::MemsetStartOp>(loc, output, v, tag.getTag(),
-                                             ValueRange{tag.getIdx()});
+                    triton::gcu::TagInfo tag, Value pipeline) {
+  auto memset = rewriter.create<memref_ext::MemsetStartOp>(
+      loc, output, v, tag.getTag(), ValueRange{tag.getIdx()});
+  attachNotifyPipeline(memset, pipeline, tag.notifiesPipeline());
 }
 
 void doMemset(OpBuilder &rewriter, triton::gcu::TagInfo tag, Operation *op,
@@ -527,6 +584,28 @@ bool canReuseAccumulatorBuffer(triton::DotOp op, int32_t number) {
   return true;
 }
 
+bool isOnlyHighestDimSplit(ArrayRef<unsigned> warpsPerCTA) {
+  if (warpsPerCTA.empty())
+    return false;
+  unsigned lowerDimNumWarps = 1;
+  for (unsigned i = 1; i < warpsPerCTA.size(); ++i)
+    lowerDimNumWarps *= warpsPerCTA[i];
+  return lowerDimNumWarps == 1;
+}
+
+bool isUndistributed(RankedTensorType type) {
+  // getElemsPerThread returns SmallVector<unsigned> while getShape() is
+  // ArrayRef<int64_t>; LLVM has no cross-element-type operator==, so compare
+  // element-wise after widening the shape.
+  auto numElems = triton::gcu::getElemsPerThread(type);
+  auto shape = type.getShape();
+  return numElems.size() == shape.size() &&
+         std::equal(numElems.begin(), numElems.end(), shape.begin(),
+                    [](unsigned a, int64_t b) {
+                      return static_cast<int64_t>(a) == b;
+                    });
+}
+
 bool isMustAliasOp(OpOperand &use) {
   Operation *op = use.getOwner();
   if (llvm::isa<triton::PtrToIntOp, triton::IntToPtrOp, triton::BitcastOp,
@@ -544,10 +623,18 @@ bool isMustAliasOp(OpOperand &use) {
                        triton::gpu::MemDescSubsliceOp,
                        triton::gpu::MemDescReshapeOp,
                        triton::gpu::MemDescReinterpretOp,
-                       triton::gpu::MemDescIndexOp>(op)) {
-    // ttg.memdesc_* view ops only create a new descriptor over the same
-    // shared-memory buffer, so the result still aliases the source storage.
-    return true;
+                       triton::gpu::MemDescIndexOp>(op) ||
+             op->getName().getStringRef() == "tle.memdesc_alias") {
+    // ttg.memdesc_* view ops and tle.memdesc_alias only create a new
+    // descriptor over the same shared-memory buffer, so the result still
+    // aliases the source storage.  Only operand 0 is that descriptor; the
+    // trailing index/offset operands are consumed to compute the new
+    // descriptor and must not count as aliasing it (same reason as tt.addptr's
+    // offset above).  Without this, `ttg.memdesc_index %buf[%runtime_idx]`
+    // reports alias index 1 on a one-result op, and
+    // FirstLastUserAnalysis::getUsersForLast indexes past its results
+    // (`getResults()[number]`) as soon as the user sits in a nested region.
+    return use.getOperandNumber() == 0;
   } else if (auto splatOp = dyn_cast<triton::SplatOp>(op)) {
     // tt.splat of a pointer only replicates the base address (view), while
     // tt.splat of a scalar broadcasts data (copy). Only the former aliases.
@@ -569,26 +656,18 @@ bool isMustAliasOp(OpOperand &use) {
     if (srcLayout == dstLayout) {
       return true;
     }
+
     if (srcNumElems == dstNumElems &&
         src.getType().getShape() == convertLayout.getType().getShape()) {
-      if (isa<triton::gpu::SliceEncodingAttr>(srcLayout) &&
-          isa<triton::gpu::SliceEncodingAttr>(dstLayout)) {
-        if (cast<triton::gpu::SliceEncodingAttr>(srcLayout).getDim() ==
-            cast<triton::gpu::SliceEncodingAttr>(dstLayout).getDim()) {
-          return true;
-        } else {
-          return false;
-        }
-      } else {
+      if (triton::gcu::getWarpsPerCTA(srcLayout) ==
+          triton::gcu::getWarpsPerCTA(dstLayout)) {
         return true;
       }
     }
-    // gcu400 dot use subview no data copy
-    if (isa<triton::gpu::SharedEncodingTrait>(srcLayout) &&
-        isa<triton::gpu::DotOperandEncodingAttr>(dstLayout)) {
+    auto dstWarpsPerCTA = triton::gcu::getWarpsPerCTA(dstLayout);
+    if (isUndistributed(srcTy) && isOnlyHighestDimSplit(dstWarpsPerCTA)) {
       return true;
     }
-    // return canUseSubView(srcTy, dstTy);
     return false;
   } else if (isa<triton::ExpandDimsOp>(op)) {
     auto expandDimOp = cast<triton::ExpandDimsOp>(op);
@@ -623,19 +702,18 @@ bool isMustAliasOp(OpOperand &use) {
     return false;
   } else if (isa<triton::gpu::LocalLoadOp>(op)) {
     auto localLoadOp = cast<triton::gpu::LocalLoadOp>(op);
-    auto srcType = localLoadOp.getSrc().getType();
-    auto dstType = localLoadOp.getType();
-    auto srcLayout = cast<triton::gpu::TensorOrMemDesc>(srcType).getEncoding();
-    auto dstLayout = dyn_cast<RankedTensorType>(dstType).getEncoding();
+    auto srcLayout =
+        cast<triton::gpu::TensorOrMemDesc>(localLoadOp.getSrc().getType())
+            .getEncoding();
+    auto dstLayout =
+        dyn_cast<RankedTensorType>(localLoadOp.getType()).getEncoding();
     // share to Distributed
-    if (isa<triton::gpu::SharedEncodingTrait>(srcLayout) &&
-        isa<triton::gpu::BlockedEncodingAttr>(dstLayout)) {
+    if (mlir::isa<triton::gpu::SharedEncodingTrait>(srcLayout) &&
+        (isa<triton::gpu::BlockedEncodingAttr>(dstLayout) ||
+         isa<triton::gpu::SliceEncodingAttr>(dstLayout))) {
       // copy to local
-      ModuleOp builtinModule = op->getParentOfType<ModuleOp>();
-      int numWarps = triton::gcu::getNumWarps(builtinModule);
-      if (numWarps > 1) {
-        return canUseSubView(srcType, dstType);
-      } else {
+      auto dstWarpsPerCTA = triton::gcu::getWarpsPerCTA(dstLayout);
+      if (isOnlyHighestDimSplit(dstWarpsPerCTA)) {
         return true;
       }
     } else if (isa<triton::gpu::SharedEncodingTrait>(srcLayout) &&
@@ -990,6 +1068,17 @@ bool isContiguousMemDescView(Value memdesc) {
   if (auto remote = dyn_cast<triton::gcu::RemoteMemDescOp>(def))
     return isContiguousMemDescView(remote.getSrc());
 
+  // A view selected by control flow is contiguous when every alternative is.
+  if (auto ifOp = dyn_cast<scf::IfOp>(def)) {
+    unsigned resultNo = cast<OpResult>(memdesc).getResultNumber();
+    for (Region &region : ifOp->getRegions()) {
+      auto yield = cast<scf::YieldOp>(region.front().getTerminator());
+      if (!isContiguousMemDescView(yield.getOperand(resultNo)))
+        return false;
+    }
+    return true;
+  }
+
   if (auto sub = dyn_cast<triton::gpu::MemDescSubsliceOp>(def)) {
     auto srcTy = dyn_cast<triton::gpu::MemDescType>(sub.getSrc().getType());
     if (!srcTy || !isContiguousMemDescView(sub.getSrc()))
@@ -1022,21 +1111,23 @@ Value getMemRefBasePtr(OpBuilder &rewriter, Value v) {
   auto elemTy = memRefTy.getElementType();
   auto ptrTy = gcu::PtrType::get(rewriter.getContext(), elemTy);
 
-  // Identity layout: the existing memref2ptr lowering returns element 0.
+  // Identity layout: gcu.memref2ptr already addresses element 0.
   if (memRefTy.getLayout().isIdentity())
     return rewriter.create<gcu::MemRefToPtrOp>(loc, ptrTy, v);
 
-  Value alignedIdx = rewriter.create<memref::ExtractAlignedPointerAsIndexOp>(
-      loc, rewriter.getIndexType(), v);
-  Value elemOffset =
-      rewriter.create<gcu::GetMemRefOffsetOp>(loc, v, ValueRange{});
-  unsigned bpe = elemTy.getIntOrFloatBitWidth() / 8;
+  auto meta = rewriter.create<memref::ExtractStridedMetadataOp>(loc, v);
+  Value basePtr =
+      rewriter.create<gcu::MemRefToPtrOp>(loc, ptrTy, meta.getBaseBuffer());
+  unsigned bpe = triton::gcu::getBpe(elemTy);
   Value byteOffset = rewriter.create<arith::MulIOp>(
-      loc, elemOffset, rewriter.create<arith::ConstantIndexOp>(loc, bpe));
-  Value byteAddr = rewriter.create<arith::AddIOp>(loc, alignedIdx, byteOffset);
-  Value addrI64 =
-      rewriter.create<arith::IndexCastOp>(loc, rewriter.getI64Type(), byteAddr);
-  return rewriter.create<gcu::IntToPtrOp>(loc, ptrTy, addrI64);
+      loc,
+      rewriter.create<arith::IndexCastOp>(loc, rewriter.getI64Type(),
+                                          meta.getOffset()),
+      rewriter.create<arith::ConstantIntOp>(loc, bpe, 64));
+  Value baseAddr =
+      rewriter.create<gcu::PtrToIntOp>(loc, rewriter.getI64Type(), basePtr);
+  Value addr = rewriter.create<arith::AddIOp>(loc, baseAddr, byteOffset);
+  return rewriter.create<gcu::IntToPtrOp>(loc, ptrTy, addr);
 }
 
 Value loadFromSharedMem(OpBuilder &builder, triton::gcu::TagInfo tag, Type type,
@@ -1044,11 +1135,9 @@ Value loadFromSharedMem(OpBuilder &builder, triton::gcu::TagInfo tag, Type type,
                         std::pair<Operation *, int> lastTTUser,
                         std::pair<Operation *, int> firstTTUser,
                         triton::gcu::FirstLastUserAnalysis &userAnalysis,
-                        std::map<Operation *, Operation *> &replaced2Origin,
-                        bool useSubView) {
+                        std::map<Operation *, Operation *> &replaced2Origin) {
   auto loc = buffer.getLoc();
   auto srcType = dyn_cast<MemRefType>(buffer.getType());
-  auto elemType = srcType.getElementType();
   auto numElems = triton::gcu::getElemsPerThread(type);
   auto totalNumElems = builder.create<arith::ConstantIndexOp>(
       loc, triton::gcu::getTotalElemsPerThread(type));
@@ -1057,59 +1146,6 @@ Value loadFromSharedMem(OpBuilder &builder, triton::gcu::TagInfo tag, Type type,
                       srcType.getElementType());
 
   auto warpIds = getWarpIds(builder, loc, type);
-
-  // Load data from shared memory directly without any data transfer
-  if (useSubView && canUseSubView(srcType, type)) {
-    auto srcStrides = srcType.getStridesAndOffset().first;
-    Value offsetElems = builder.create<arith::ConstantIndexOp>(loc, 0);
-    for (unsigned i = 0; i < srcType.getRank(); ++i) {
-      Value dimOffset = builder.create<arith::MulIOp>(
-          loc,
-          builder.create<arith::MulIOp>(
-              loc, builder.create<arith::ConstantIndexOp>(loc, numElems[i]),
-              warpIds[i]),
-          builder.create<arith::ConstantIndexOp>(loc, srcStrides[i]));
-      offsetElems = builder.create<arith::AddIOp>(loc, offsetElems, dimOffset);
-    }
-
-    // Convert element offset to byte offset
-    auto bpe = triton::gcu::getBpe(elemType);
-    Value offsetBytes = builder.create<arith::MulIOp>(
-        loc, offsetElems, builder.create<arith::ConstantIndexOp>(loc, bpe));
-
-    // Get SMEM base pointer and fold the view offset into the base address.
-    // memref2ptr requires an identity layout, so a strided subview source
-    // (e.g. memdesc_subslice with a non-zero offset) must go through
-    // getMemRefBasePtr, whose strided branch folds the view offset.
-    auto ptrType = gcu::PtrType::get(buffer.getContext(), elemType);
-    Value basePtr = getMemRefBasePtr(builder, buffer);
-    Value baseAddr =
-        builder.create<gcu::PtrToIntOp>(loc, builder.getI64Type(), basePtr);
-    Value offsetBytesI64 = builder.create<arith::IndexCastOp>(
-        loc, builder.getI64Type(), offsetBytes);
-    Value adjustedAddr =
-        builder.create<arith::AddIOp>(loc, baseAddr, offsetBytesI64);
-    Value adjustedPtr =
-        builder.create<gcu::IntToPtrOp>(loc, ptrType, adjustedAddr);
-
-    // Wrap pointer into a 1D i8 memref
-    MemRefType memType1D =
-        MemRefType::get({ShapedType::kDynamic}, builder.getI8Type());
-    auto buffer1D =
-        builder.create<gcu::PtrToMemRefOp>(loc, memType1D, adjustedPtr);
-
-    // Change to the result memory space (metadata only, address preserved)
-    auto bufferWithSpace = builder.create<memref::MemorySpaceCastOp>(
-        loc,
-        MemRefType::get({ShapedType::kDynamic}, builder.getI8Type(),
-                        AffineMap{}, outputType.getMemorySpace()),
-        buffer1D);
-
-    // Final view with offset 0 (offset already folded into base address)
-    return builder.create<memref::ViewOp>(
-        loc, outputType, bufferWithSpace,
-        builder.create<arith::ConstantIndexOp>(loc, 0), ValueRange{});
-  }
 
   SmallVector<Value, 4> offsets;
   for (unsigned i = 0; i < srcType.getRank(); ++i) {
@@ -1319,6 +1355,25 @@ Value CopyFromSharedMem(OpBuilder &builder, triton::gcu::TagInfo tag, Type type,
   return output;
 }
 
+static void createSubThreadBarrier(OpBuilder &builder, Location loc,
+                                   Value buffer) {
+  Block *insertBlock = builder.getInsertionBlock();
+  Region *region = insertBlock ? insertBlock->getParent() : nullptr;
+  if (!region)
+    region = buffer.getParentRegion();
+  if (region) {
+    if (Operation *parentOp = region->getParentOp()) {
+      if (auto gpuModule = parentOp->getParentOfType<gpu::GPUModuleOp>()) {
+        int32_t kernelNumWarps = triton::gcu::getTotalNumWarps(gpuModule);
+        if (getNumWarpsForRegion(region, kernelNumWarps) > 1)
+          builder.create<gpu::BarrierOp>(loc);
+        return;
+      }
+    }
+  }
+  builder.create<gpu::BarrierOp>(loc);
+}
+
 void storeToSharedMem(OpBuilder &builder, triton::gcu::TagInfo tag,
                       TensorType type, Value sharedBuffer, Value buffer,
                       bool onlyThread0) {
@@ -1389,7 +1444,7 @@ void storeToSharedMem(OpBuilder &builder, triton::gcu::TagInfo tag,
     builder.create<memref::DmaWaitOp>(loc, tag.getTag(),
                                       ValueRange{tag.getIdx()}, totalNumElems);
   }
-  builder.create<gpu::BarrierOp>(loc);
+  createSubThreadBarrier(builder, loc, sharedBuffer);
 }
 
 // ---------------------------------------------------------------------------
@@ -1403,6 +1458,228 @@ MemRefType getSharedTileType(RankedTensorType tensorType) {
                        /*addressSpace=*/2));
 }
 
+// Prove that `v` is one specific integer constant.  Two engines are needed
+// because the shapes that occur in practice are not both covered by one:
+//   * the defining op folds itself to an integer attribute.  The ping-pong
+//     slot index of the radix sort is `arith.subi %c1_i32, %c1_i32`, an i32
+//     value, and the value-bounds analysis below only reasons about
+//     index-typed SSA values.
+//   * ValueBoundsConstraintSet proves index-typed expressions (index_cast of a
+//     constant, affine.apply, a loop induction variable with constant bounds)
+//     that the folding hook does not look through.
+std::optional<int64_t> getConstantIndexValue(Value v) {
+  auto asConstantInt = [](Attribute attr) -> std::optional<int64_t> {
+    if (auto intAttr = dyn_cast_or_null<IntegerAttr>(attr))
+      return intAttr.getInt();
+    return std::nullopt;
+  };
+  if (auto cst = v.getDefiningOp<arith::ConstantOp>())
+    if (auto value = asConstantInt(cst.getValue()))
+      return value;
+  // Let the defining op fold itself: `arith.subi %c1, %c1` is how the radix
+  // sort spells the ping-pong slot it just flipped back, and the constant
+  // never materializes as an `arith.constant` before the conversion.
+  if (Operation *def = v.getDefiningOp()) {
+    SmallVector<OpFoldResult> folded;
+    if (succeeded(def->fold(folded)) && folded.size() == 1)
+      if (Attribute attr = dyn_cast<Attribute>(folded.front()))
+        if (auto value = asConstantInt(attr))
+          return value;
+  }
+
+  Value indexValue = v;
+  if (auto cast = v.getDefiningOp<arith::IndexCastOp>())
+    indexValue = cast.getIn();
+  if (!isa<IndexType>(indexValue.getType()))
+    return std::nullopt;
+  FailureOr<int64_t> bound = ValueBoundsConstraintSet::computeConstantBound(
+      presburger::BoundType::EQ,
+      ValueBoundsConstraintSet::Variable(indexValue));
+  if (failed(bound))
+    return std::nullopt;
+  return *bound;
+}
+
+std::optional<int64_t> getConstantMemDescOffset(Value v) {
+  // Post-conversion the descriptor is already a memref; its layout carries the
+  // static offset of the subview a memdesc_index lowered to.
+  if (auto memrefTy = dyn_cast<MemRefType>(v.getType())) {
+    auto [strides, offset] = memrefTy.getStridesAndOffset();
+    (void)strides;
+    if (ShapedType::isDynamic(offset))
+      return std::nullopt;
+    return offset;
+  }
+  Operation *def = v.getDefiningOp();
+  if (!def)
+    return std::nullopt;
+  if (isa<triton::gpu::LocalAllocOp>(def))
+    return 0;
+  if (auto index = dyn_cast<triton::gpu::MemDescIndexOp>(def)) {
+    auto indexValue = getConstantIndexValue(index.getIndex());
+    if (!indexValue)
+      return std::nullopt;
+    auto src = dyn_cast<triton::gpu::MemDescType>(index.getSrc().getType());
+    if (!src || src.getRank() < 2)
+      return std::nullopt;
+    auto base = getConstantMemDescOffset(index.getSrc());
+    if (!base)
+      return std::nullopt;
+    // Dim 0 is outermost in every shared encoding the tile is built with, so
+    // indexing it steps over the whole inner block.
+    int64_t inner = 1;
+    for (int64_t d = 1; d < src.getRank(); ++d)
+      inner *= src.getShape()[d];
+    return *base + *indexValue * inner;
+  }
+  if (auto reinterpret = dyn_cast<triton::gpu::MemDescReinterpretOp>(def))
+    return getConstantMemDescOffset(reinterpret.getSrc());
+  return std::nullopt;
+}
+
+bool canWriteResultInto(Value dst, Type resultType, unsigned vectorLength) {
+  auto tensorType = dyn_cast<RankedTensorType>(resultType);
+  auto memdesc = dyn_cast<triton::gpu::MemDescType>(dst.getType());
+  if (!tensorType || !memdesc || memdesc.getRank() != tensorType.getRank())
+    return false;
+  if (!canUseSubView(memdesc, tensorType))
+    return false;
+  auto elemsPerThread = triton::gcu::getElemsPerThread(tensorType);
+  auto warpsPerCTA = triton::gcu::getWarpsPerCTA(tensorType.getEncoding());
+  if (elemsPerThread.size() != static_cast<size_t>(memdesc.getRank()) ||
+      warpsPerCTA.size() != static_cast<size_t>(memdesc.getRank()))
+    return false;
+  for (unsigned i = 0; i < elemsPerThread.size(); ++i) {
+    if (static_cast<int64_t>(elemsPerThread[i]) * warpsPerCTA[i] !=
+        memdesc.getShape()[i])
+      return false;
+  }
+  auto offset = getConstantMemDescOffset(dst);
+  if (!offset)
+    return false;
+  // The store loop writes full `vectorLength` vectors into the warp view, so
+  // the destination must start on a vector boundary (a ping-pong slot offset
+  // is a whole tile, which always qualifies).
+  if (vectorLength != 0 && *offset % static_cast<int64_t>(vectorLength) != 0)
+    return false;
+  return true;
+}
+
+namespace {
+// `ttg.memdesc_index` / `ttg.memdesc_reinterpret` only build a descriptor: they
+// touch no memory, and they carry no MemoryEffectOpInterface saying so. A
+// destination view sitting between a producer and its store must not hide the
+// pair.
+bool isTileView(Operation *op) {
+  return isa<triton::gpu::MemDescIndexOp, triton::gpu::MemDescReinterpretOp>(
+      op);
+}
+
+// Allocating or freeing *another* buffer neither reads nor writes the tile, and
+// the tile stays live across the move, so the allocation cannot reuse its
+// storage. The conversion materialises such temporaries right in front of the
+// store (an earlier load deallocates its DMA staging buffer there), so counting
+// them as side effects would disable the direct write on hot paths.
+bool isLifetimeOnlyOp(Operation *op) {
+  return isa<memref::AllocOp, memref::AllocaOp, memref::DeallocOp>(op);
+}
+
+// Is there an op with side effects strictly between `from` and `to` (both
+// excluded)? Tile views do not count: they build a descriptor and touch no
+// memory. Neither do memref alloc/alloca/dealloc: they manage other buffers,
+// and the destination stays live across the move, so they cannot observe or
+// reuse it.
+bool hasSideEffectStrictlyBetween(Operation *from, Operation *to) {
+  assert(from && to && from->getBlock() == to->getBlock() &&
+         "from and to must be in the same block");
+  return llvm::any_of(
+      llvm::make_range(std::next(Block::iterator(from)), Block::iterator(to)),
+      [](auto &op) {
+        return !isTileView(&op) && !isLifetimeOnlyOp(&op) &&
+               !isMemoryEffectFree(&op);
+      });
+}
+
+// The conversion resolves the destination while it lowers the producer, so the
+// descriptors that build it must already be materialised at that point:
+// gcu-normalize-local-store positions them there (it moves the producer down to
+// its store, or hoists the views above it). In the frontend shape the slot view
+// is emitted right before its store, i.e. *after* the producer, and the
+// conversion cannot map it yet; such a result is staged instead of being
+// written into the tile. Requiring this here keeps `useSmemTile` a promise the
+// conversion can always keep, instead of a hope that falls back to a private
+// buffer.
+static bool destinationMaterializedBefore(Value dst, Operation *producer) {
+  // Same-block chains are the common case, so only build dominance when the
+  // descriptor was hoisted out of the producer's block.
+  std::unique_ptr<DominanceInfo> dom;
+  auto precedesProducer = [&](Operation *def) {
+    if (def->getBlock() == producer->getBlock())
+      return def->isBeforeInBlock(producer);
+    if (!dom)
+      dom = std::make_unique<DominanceInfo>();
+    return dom->properlyDominates(def, producer);
+  };
+
+  Value v = dst;
+  while (Operation *def = v.getDefiningOp()) {
+    // A descriptor that already precedes the producer has been converted by the
+    // time the producer is: same block earlier, or a dominating block.
+    if (!precedesProducer(def))
+      return false;
+    if (isa<triton::gpu::LocalAllocOp>(def))
+      return true;
+    if (auto index = dyn_cast<triton::gpu::MemDescIndexOp>(def)) {
+      v = index.getSrc();
+      continue;
+    }
+    if (auto reinterpret = dyn_cast<triton::gpu::MemDescReinterpretOp>(def)) {
+      v = reinterpret.getSrc();
+      continue;
+    }
+    return false;
+  }
+  // A block argument is available from the start of its block.
+  return true;
+}
+
+} // namespace
+
+std::optional<triton::gpu::LocalStoreOp>
+getDirectStoreTarget(Operation *producer, unsigned resultIdx,
+                     unsigned vectorLength, bool requireReadyDst) {
+  Value result = producer->getResult(resultIdx);
+  if (!result.hasOneUse())
+    return std::nullopt;
+  auto store = dyn_cast<triton::gpu::LocalStoreOp>(*result.getUsers().begin());
+  if (!store || store.getSrc() != result)
+    return std::nullopt;
+  // The write happens where the producer is lowered, so the store has to
+  // follow it in the same block. Any side effect in between (a barrier, a DMA,
+  // another load or store) would observe the tile earlier than before.
+  if (store->getBlock() != producer->getBlock() ||
+      store->isBeforeInBlock(producer) ||
+      hasSideEffectStrictlyBetween(producer, store))
+    return std::nullopt;
+  auto tensorType = dyn_cast<RankedTensorType>(result.getType());
+  // i1 results need the i8 conversion of the store path, which cannot write
+  // through a view of the tile.
+  if (!tensorType || tensorType.getElementType().isInteger(1))
+    return std::nullopt;
+  if (vectorLength == 0)
+    vectorLength = std::min<unsigned>(
+        kOaccSizeInBytes / triton::gcu::getBpe(tensorType.getElementType()),
+        triton::gcu::getTotalElemsPerThread(tensorType));
+  if (!canWriteResultInto(store.getDst(), tensorType, vectorLength))
+    return std::nullopt;
+  // The conversion derives the destination from this store while lowering the
+  // producer, so the descriptors leading to it have to exist by then.
+  if (requireReadyDst &&
+      !destinationMaterializedBefore(store.getDst(), producer))
+    return std::nullopt;
+  return store;
+}
+
 Value getSharedTileWarpView(OpBuilder &builder, Type type, Value sharedTile) {
   auto loc = sharedTile.getLoc();
   auto srcType = dyn_cast<MemRefType>(sharedTile.getType());
@@ -1412,7 +1689,9 @@ Value getSharedTileWarpView(OpBuilder &builder, Type type, Value sharedTile) {
   auto elemType = srcType.getElementType();
   auto numElems = triton::gcu::getElemsPerThread(type);
   // Same type as the private per-thread buffer produced by the type converter
-  // for the tensor, so the existing store path can be reused unchanged.
+  // for the tensor, so the store path can be reused: one vector per unroll
+  // step, addressed through the running tar stream when the result is not an
+  // alloca.
   auto outputType = MemRefType::get(
       SmallVector<int64_t>(numElems.begin(), numElems.end()), elemType);
 
@@ -1680,11 +1959,20 @@ Value convertI1MemrefToI8Memref(OpBuilder &builder, Location loc,
   auto ptr = builder.create<mlir::gcu::MemRefToPtrOp>(
       loc, mlir::gcu::PtrType::get(builder.getContext(), builder.getI1Type()),
       memref);
-  return builder.create<mlir::gcu::PtrToMemRefOp>(
-      loc,
-      MemRefType::get(ArrayRef<int64_t>{ShapedType::kDynamic},
-                      builder.getI8Type()),
-      ptr);
+  // gcu.ptr2memref cannot carry a memory space, so rebuild the i8 view in the
+  // default space and cast it back to the source space afterwards; otherwise
+  // the later flatten/vector ops on a shared (space 2) buffer would drop the
+  // space and fail verification.
+  auto i8Type = MemRefType::get(ArrayRef<int64_t>{ShapedType::kDynamic},
+                                builder.getI8Type());
+  Value i8Buf = builder.create<mlir::gcu::PtrToMemRefOp>(loc, i8Type, ptr);
+  if (memrefType.getMemorySpace()) {
+    auto spaceType = MemRefType::get(
+        ArrayRef<int64_t>{ShapedType::kDynamic}, builder.getI8Type(),
+        MemRefLayoutAttrInterface(), memrefType.getMemorySpace());
+    i8Buf = builder.create<memref::MemorySpaceCastOp>(loc, spaceType, i8Buf);
+  }
+  return i8Buf;
 }
 
 // Vector-store a private per-thread chunk (block dims `elemsPerThread` of the
@@ -1703,6 +1991,15 @@ void storeToSharedMemVector(OpBuilder &builder, Location loc, Value srcBuf,
   auto [sharedBaseOffset, elemsPerThread, srcShape] =
       getChunkInfo(builder, loc, srcType);
   auto elemType = srcType.getElementType();
+#if TRITON_VERSION >= 38
+  // Use the source buffer's physical memref element type rather than the raw
+  // tensor element type: a tensor<!tt.ptr<..>> lowers to memref<i64> in the
+  // TypeConverter, and !tt.ptr is not a legal MemRefType element type (building
+  // one trips verifyInvariants: "invalid memref element type"). Keeps the i1
+  // path below (i1 tensors lower to memref<i1>).
+  if (auto srcMemRefTy = dyn_cast<MemRefType>(srcBuf.getType()))
+    elemType = srcMemRefTy.getElementType();
+#endif
   if (elemType.isInteger(1)) {
     srcBuf = convertI1MemrefToI8Memref(builder, loc, srcBuf);
     sharedBuf = convertI1MemrefToI8Memref(builder, loc, sharedBuf);
@@ -1735,7 +2032,7 @@ void storeToSharedMemVector(OpBuilder &builder, Location loc, Value srcBuf,
                      ArrayRef<unsigned>(elemsPerThread).drop_back(),
                      ArrayRef<int64_t>(flatStrides).drop_back(), lastWidth,
                      /*isLoad=*/false);
-  builder.create<gpu::BarrierOp>(loc);
+  createSubThreadBarrier(builder, loc, sharedBuf);
 }
 
 Value storeToSharedMemVector(
@@ -1745,9 +2042,18 @@ Value storeToSharedMemVector(
     std::map<Operation *, Operation *> &replaced2Origin) {
   // Shared staging buffer.
   auto loc = srcBuf.getLoc();
-  auto sharedType =
-      MemRefType::get(srcType.getShape(), srcType.getElementType(), AffineMap{},
-                      builder.getI64IntegerAttr(2));
+  auto elemType = srcType.getElementType();
+#if TRITON_VERSION >= 38
+  // Physical element type of the (already type-converted) source buffer. The
+  // memref holds the per-thread chunk shape while the shared buffer holds the
+  // full tensor shape, so borrow only the element type: pointer tensors lower
+  // to memref<i64>, and using the raw !tt.ptr element type here would build an
+  // illegal memref ("invalid memref element type").
+  if (auto srcMemRefTy = dyn_cast<MemRefType>(srcBuf.getType()))
+    elemType = srcMemRefTy.getElementType();
+#endif
+  auto sharedType = MemRefType::get(srcType.getShape(), elemType, AffineMap{},
+                                    builder.getI64IntegerAttr(2));
   auto sharedBuffer = syncAllocOp(builder, loc, lastUser, userAnalysis,
                                   replaced2Origin, sharedType);
 
@@ -1768,9 +2074,16 @@ Value loadFromSharedMemVector(
     OpBuilder &builder, Value sharedBuf, RankedTensorType dstType,
     MemRefType dstResTy, std::pair<Operation *, int> lastUser,
     triton::gcu::FirstLastUserAnalysis &userAnalysis,
-    std::map<Operation *, Operation *> &replaced2Origin, bool useSubView) {
+    std::map<Operation *, Operation *> &replaced2Origin) {
   auto loc = sharedBuf.getLoc();
   Type elemType = dstType.getElementType();
+#if TRITON_VERSION >= 38
+  // Use the shared buffer's physical memref element type (i64 for pointer
+  // tensors, which lower to memref<i64>); the raw tensor element type may be
+  // !tt.ptr, which is not a legal MemRefType element type.
+  if (auto sharedMemRefTy = dyn_cast<MemRefType>(sharedBuf.getType()))
+    elemType = sharedMemRefTy.getElementType();
+#endif
   if (elemType.isInteger(1)) {
     sharedBuf = convertI1MemrefToI8Memref(builder, loc, sharedBuf);
     elemType = builder.getIntegerType(8);
@@ -1788,35 +2101,6 @@ Value loadFromSharedMemVector(
 
   auto [sharedBaseOffset, elemsPerThread, dstShape] =
       getChunkInfo(builder, loc, dstType);
-  if (useSubView && canUseSubView(srcType, dstType)) {
-    unsigned bpe = triton::gcu::getBpe(elemType);
-    auto ptrType = gcu::PtrType::get(builder.getContext(), elemType);
-    Value basePtr =
-        builder.create<gcu::MemRefToPtrOp>(loc, ptrType, sharedBuf1D);
-    Value baseAddr =
-        builder.create<gcu::PtrToIntOp>(loc, builder.getI64Type(), basePtr);
-    Value offsetBytes = builder.create<arith::MulIOp>(
-        loc, sharedBaseOffset,
-        builder.create<arith::ConstantIndexOp>(loc, bpe));
-    Value offsetBytesI64 = builder.create<arith::IndexCastOp>(
-        loc, builder.getI64Type(), offsetBytes);
-    Value adjustedAddr =
-        builder.create<arith::AddIOp>(loc, baseAddr, offsetBytesI64);
-    Value adjustedPtr =
-        builder.create<gcu::IntToPtrOp>(loc, ptrType, adjustedAddr);
-    auto buffer1D = builder.create<gcu::PtrToMemRefOp>(
-        loc, MemRefType::get({ShapedType::kDynamic}, builder.getI8Type()),
-        adjustedPtr);
-    auto bufferWithSpace = builder.create<memref::MemorySpaceCastOp>(
-        loc,
-        MemRefType::get({ShapedType::kDynamic}, builder.getI8Type(),
-                        AffineMap{}, srcType.getMemorySpace()),
-        buffer1D);
-    return builder.create<memref::ViewOp>(
-        loc, dstResTy, bufferWithSpace,
-        builder.create<arith::ConstantIndexOp>(loc, 0), ValueRange{});
-  }
-
   auto dstBuf = syncAllocOp(builder, loc, lastUser, userAnalysis,
                             replaced2Origin, dstResTy);
   auto dstBuf1D = dstBuf;
@@ -1839,6 +2123,171 @@ Value loadFromSharedMemVector(
                      ArrayRef<int64_t>(flatStrides).drop_back(), lastWidth,
                      /*isLoad=*/true);
   return dstBuf;
+}
+
+// True when the per-thread footprint of `tensorTy` is small enough that the
+// Sip load/store engine is the best lowering: total bytes per thread < 1 KB
+// and, after dropping the innermost (contiguous) dim, the remaining outer
+// dims span at most 8 rows/chunks.
+
+bool bestUseSipLoadStore(RankedTensorType tensorTy) {
+  auto numElems = triton::gcu::getElemsPerThread(tensorTy);
+  auto bpe = triton::gcu::getBpe(tensorTy.getElementType());
+
+  // Bytes held by a single thread over the whole per-thread tile.
+  int64_t totalSizePerThread = bpe;
+  for (auto n : numElems)
+    totalSizePerThread *= n;
+  if (totalSizePerThread > kVectorLdStLimit) // 小于 4k
+    return false;
+  // Excluding the innermost (lowest / contiguous) dim, the outer dims must
+  // describe at most 16 rows: product(numElems[0..rank-2]) <= 8.
+  // mask load  need 80cyle per step
+  /*
+    %325 = vector.constant_mask [64] : vector<256xi1>
+    %cst_182 = arith.constant dense<0.000000e+00> : vector<256xbf16>
+    %326 = vector.maskedload %reinterpret_cast_163[%c320_181], %325,
+     %cst_182 : memref<1024xbf16>, vector<256xi1>, vector<256xbf16> into
+     vector<256xbf16> %327 = vector.constant_mask [64] : vector<256xi1>
+          vector.maskedstore %reinterpret_cast_164[%324], %32
+  */
+  constexpr static unsigned kMaxloopLen = 8;
+  int64_t outerProduct = 1;
+  for (unsigned i = 0; i + 1 < numElems.size(); ++i)
+    outerProduct *= numElems[i];
+  return outerProduct <= kMaxloopLen;
+}
+
+Value createPerWarpView(OpBuilder &rewriter, Location loc, Value baseMemRef,
+                        RankedTensorType dstTensorTy) {
+  auto baseMemTy = cast<MemRefType>(baseMemRef.getType());
+  auto numElems = triton::gcu::getElemsPerThread(dstTensorTy);
+  auto numElemsShape = SmallVector<int64_t>(numElems.begin(), numElems.end());
+  if (baseMemTy.getLayout() ==
+          MemRefType::get(numElemsShape, baseMemTy.getElementType())
+              .getLayout() &&
+      baseMemTy.getShape() == ArrayRef<int64_t>(numElemsShape)) {
+    auto resultType =
+        MemRefType::get(numElemsShape, baseMemTy.getElementType());
+    return rewriter
+        .create<memref::MemorySpaceCastOp>(loc, resultType, baseMemRef)
+        .getResult();
+  }
+
+  auto warpIds = getWarpIds(rewriter, loc, dstTensorTy);
+
+  auto [baseStrides, baseOffset] = baseMemTy.getStridesAndOffset();
+  (void)baseOffset;
+  Value offsetElems = rewriter.create<arith::ConstantIndexOp>(loc, 0);
+  for (unsigned i = 0; i < baseMemTy.getRank(); ++i) {
+    Value dimOffset = rewriter.create<arith::MulIOp>(
+        loc,
+        rewriter.create<arith::MulIOp>(
+            loc, rewriter.create<arith::ConstantIndexOp>(loc, numElems[i]),
+            warpIds[i]),
+        rewriter.create<arith::ConstantIndexOp>(loc, baseStrides[i]));
+    offsetElems = rewriter.create<arith::AddIOp>(loc, offsetElems, dimOffset);
+  }
+
+  // Convert element offset to byte offset.
+  auto elemType = baseMemTy.getElementType();
+  auto bpe = mlir::triton::gcu::getBpe(elemType);
+  Value offsetBytes = rewriter.create<arith::MulIOp>(
+      loc, offsetElems, rewriter.create<arith::ConstantIndexOp>(loc, bpe));
+
+  // Fold the offset into the base address. getMemRefBasePtr covers both an
+  // identity layout (plain memref2ptr) and a strided view with a non-zero
+  // offset (aligned pointer + get_memref_offset), as produced by e.g.
+  // memdesc_subslice. Calling memref2ptr directly here would fail verification
+  // on the latter ("memref type must have identity layout").
+  auto ptrType = gcu::PtrType::get(rewriter.getContext(), elemType);
+  Value basePtr = getMemRefBasePtr(rewriter, baseMemRef);
+  Value baseAddr =
+      rewriter.create<gcu::PtrToIntOp>(loc, rewriter.getI64Type(), basePtr);
+  Value offsetBytesI64 = rewriter.create<arith::IndexCastOp>(
+      loc, rewriter.getI64Type(), offsetBytes);
+  Value adjustedAddr =
+      rewriter.create<arith::AddIOp>(loc, baseAddr, offsetBytesI64);
+  Value adjustedPtr =
+      rewriter.create<gcu::IntToPtrOp>(loc, ptrType, adjustedAddr);
+
+  // Wrap pointer into a 1D i8 memref.
+  MemRefType memType1D =
+      MemRefType::get({ShapedType::kDynamic}, rewriter.getI8Type());
+  auto buffer1D =
+      rewriter.create<gcu::PtrToMemRefOp>(loc, memType1D, adjustedPtr);
+
+  // Change to the result memory space (metadata only, address kept). The dst
+  // per-thread memref has the per-thread shape `elemsPerThread` (addr 0).
+  auto resultType = MemRefType::get(numElemsShape, baseMemTy.getElementType());
+  auto bufferWithSpace = rewriter.create<memref::MemorySpaceCastOp>(
+      loc,
+      MemRefType::get({ShapedType::kDynamic}, rewriter.getI8Type(), AffineMap{},
+                      resultType.getMemorySpace()),
+      buffer1D);
+
+  // Final view with offset 0 (offset already folded into the address).
+  return rewriter
+      .create<memref::ViewOp>(loc, resultType, bufferWithSpace,
+                              rewriter.create<arith::ConstantIndexOp>(loc, 0),
+                              ValueRange{})
+      .getResult();
+}
+
+// Cast a shared buffer (addr 2) to a generic (addr 0) per-thread memref
+// view of the distributed `dstType` without data movement: reinterpret the
+// buffer at the per-thread shape within the shared space (reinterpret_cast
+// cannot change the memory space), then memory-space cast to generic. This
+// is used when the dst is fully covered by one warp (no cross-warp DTE).
+Value castFromSharedMem(OpBuilder &rewriter, Location loc, Value sharedSrc,
+                        RankedTensorType dstType) {
+  auto sharedMemType = cast<MemRefType>(sharedSrc.getType());
+  auto numElems = triton::gcu::getElemsPerThread(dstType);
+  auto numElemsShape = SmallVector<int64_t>(numElems.begin(), numElems.end());
+
+  // 1) type-level view of the shared buffer at the per-thread shape.
+  auto viewType = MemRefType::get(numElemsShape, sharedMemType.getElementType(),
+                                  AffineMap{}, sharedMemType.getMemorySpace());
+  auto [viewStrides, viewOffset] = viewType.getStridesAndOffset();
+  SmallVector<OpFoldResult> sizesOfr, stridesOfr;
+  for (auto size : numElemsShape)
+    sizesOfr.push_back(rewriter.getIndexAttr(size));
+  for (auto stride : viewStrides)
+    stridesOfr.push_back(rewriter.getIndexAttr(stride));
+  auto view = rewriter.create<memref::ReinterpretCastOp>(
+      loc, viewType, sharedSrc, rewriter.getIndexAttr(viewOffset), sizesOfr,
+      stridesOfr);
+
+  // 2) move to the generic (non-shared) memory space.
+  auto outputType =
+      MemRefType::get(numElemsShape, sharedMemType.getElementType());
+  return rewriter.create<memref::MemorySpaceCastOp>(loc, outputType, view)
+      .getResult();
+}
+
+Value loadFromSharedMemForDotOperand(OpBuilder builder, Type type,
+                                     Value sharedBuffer) {
+  auto loc = sharedBuffer.getLoc();
+  auto srcType = dyn_cast<MemRefType>(sharedBuffer.getType());
+  auto numElems = triton::gcu::getElemsPerThread(type);
+  auto warpIds = getWarpIds(builder, loc, type);
+  unsigned rank = srcType.getRank();
+
+  SmallVector<OpFoldResult> offsets, sizes, strides;
+  for (unsigned i = 0; i < rank; ++i) {
+    Value offset = builder.create<arith::MulIOp>(
+        loc, builder.create<arith::ConstantIndexOp>(loc, numElems[i]),
+        warpIds[i]);
+    offsets.push_back(offset);
+    sizes.push_back(builder.getIndexAttr(numElems[i]));
+    strides.push_back(builder.getIndexAttr(1));
+  }
+
+  auto resultType = getMemRefTypeFromSharedMem(cast<RankedTensorType>(type),
+                                               srcType.getElementType());
+  auto subview = builder.create<memref::SubViewOp>(
+      loc, resultType, sharedBuffer, offsets, sizes, strides);
+  return subview.getResult();
 }
 
 // refine yiled memref operand
@@ -2048,11 +2497,20 @@ Value ConfigGcuLoad(OpBuilder &rewriter, Location loc, Value srcOut,
                     mlir::ValueRange configStrides,
                     mlir::ValueRange configShapes, Value defaultValue,
                     triton::gcu::TagInfo tag, bool IsShareOutput,
-                    mlir::ValueRange configOffsets) {
+                    mlir::ValueRange configOffsets,
+                    triton::gcu::DTETagPool *pTagPool, Value pipeline) {
   if ((!llvm::isa_and_nonnull<triton::gcu::LoadOp>(op)) &&
       (!llvm::isa_and_nonnull<triton::gcu::CopyGlobalToLocalOp>(op))) {
     assert(false && "please check IR ConfigGcuLoad got a bad input op");
   }
+  auto syncTag = [&]() -> triton::gcu::TagInfo {
+    if (!pTagPool)
+      return tag;
+    return tag.isSharedTag() ? pTagPool->getSharedSyncTagInfo(op)
+                             : pTagPool->getPrivateSyncTagInfo(op);
+  };
+  // Whether the final DTE of this load must advance `pipeline` on completion.
+  bool notify = tag.notifiesPipeline();
   auto getOrderHint = [](mlir::Operation *op) {
     if (llvm::isa_and_nonnull<triton::gcu::LoadOp>(op)) {
       auto load = llvm::cast<triton::gcu::LoadOp>(op);
@@ -2371,11 +2829,22 @@ Value ConfigGcuLoad(OpBuilder &rewriter, Location loc, Value srcOut,
       vTransOrder.push_back(
           rewriter.create<arith::ConstantIntOp>(loc, static_order[i], 32));
     }
-    if (static_order.size() > 0)
-      vOrderShapes.push_back(staticOrderShapes[0]);
-    for (int i = 0; i < rank - 1; ++i) {
-      vOrderShapes.push_back(rewriter.create<arith::DivSIOp>(
-          loc, vOrderStrides[i], vOrderStrides[i + 1]));
+    // In a broadcast case (some dim has stride 0), deriving shapes by
+    // dividing adjacent strides collapses that dim's shape to 0.
+    bool hasZeroStride = llvm::any_of(vOrderStrides, [](Value s) {
+      auto c = getConstantIntValue(s);
+      return c && *c == 0;
+    });
+    if (hasZeroStride) {
+      for (int i = 0; i < rank; ++i)
+        vOrderShapes.push_back(staticOrderShapes[i]);
+    } else {
+      if (static_order.size() > 0)
+        vOrderShapes.push_back(staticOrderShapes[0]);
+      for (int i = 0; i < rank - 1; ++i) {
+        vOrderShapes.push_back(rewriter.create<arith::DivSIOp>(
+            loc, vOrderStrides[i], vOrderStrides[i + 1]));
+      }
     }
 
     for (int i = 0; i < rank; ++i) {
@@ -2453,9 +2922,10 @@ Value ConfigGcuLoad(OpBuilder &rewriter, Location loc, Value srcOut,
       rewriter.create<scf::IfOp>(
           loc, isTrans,
           [&](OpBuilder &builder, Location loc) {
-            builder.create<memref_ext::SliceTransposeStartOp>(
+            auto trans = builder.create<memref_ext::SliceTransposeStartOp>(
                 loc, reshapeOut, src, vOrderOffsets, vTransOrder, defaultValue,
                 tag.getTag(), ValueRange{tag.getIdx()});
+            attachNotifyPipeline(trans, pipeline, notify);
             builder.create<scf::YieldOp>(loc);
           },
           [&](OpBuilder &builder, Location loc) {
@@ -2464,16 +2934,20 @@ Value ConfigGcuLoad(OpBuilder &rewriter, Location loc, Value srcOut,
                 [&](OpBuilder &childBuilder, Location loc) {
                   doSlicePadOrMemsetSlice(childBuilder, loc, op, reshapeOut,
                                           src, vOrderOffsets, vIntSlicehape,
-                                          padSizes, defaultValue, tag);
+                                          padSizes, defaultValue, tag,
+                                          syncTag(), pipeline);
                   childBuilder.create<scf::YieldOp>(loc);
                 },
                 [&](OpBuilder &childBuilder, Location loc) {
                   childBuilder.create<scf::IfOp>(
                       loc, isMasterThread,
                       [&](OpBuilder &child2Builder, Location loc) {
-                        child2Builder.create<memref_ext::SliceStartOp>(
-                            loc, reshapeOut, src, vOrderOffsets, defaultValue,
-                            tag.getTag(), ValueRange{tag.getIdx()});
+                        auto slice =
+                            child2Builder.create<memref_ext::SliceStartOp>(
+                                loc, reshapeOut, src, vOrderOffsets,
+                                defaultValue, tag.getTag(),
+                                ValueRange{tag.getIdx()});
+                        attachNotifyPipeline(slice, pipeline, notify);
                         child2Builder.create<scf::YieldOp>(loc);
                       });
                   childBuilder.create<scf::YieldOp>(loc);
@@ -2483,17 +2957,19 @@ Value ConfigGcuLoad(OpBuilder &rewriter, Location loc, Value srcOut,
     } else if (bStaticTranspose) {
       rewriter.create<scf::IfOp>(
           loc, isMasterThread, [&](OpBuilder &builder, Location loc) {
-            builder.create<memref_ext::SliceTransposeStartOp>(
+            auto trans = builder.create<memref_ext::SliceTransposeStartOp>(
                 loc, reshapeOut, src, vOrderOffsets, vTransOrder, defaultValue,
                 tag.getTag(), ValueRange{tag.getIdx()});
+            attachNotifyPipeline(trans, pipeline, notify);
             builder.create<scf::YieldOp>(loc);
           });
     } else if (bStaticBroadcast) {
       rewriter.create<scf::IfOp>(
           loc, isMasterThread, [&](OpBuilder &builder, Location loc) {
-            builder.create<memref_ext::SliceBroadcastStartOp>(
+            auto bcast = builder.create<memref_ext::SliceBroadcastStartOp>(
                 loc, reshapeOut, src, vOrderOffsets, vIntSlicehape,
                 tag.getTag(), ValueRange{tag.getIdx()});
+            attachNotifyPipeline(bcast, pipeline, notify);
             builder.create<scf::YieldOp>(loc);
           });
     } else if (isDstTileOffsetOp(op, configOffsets, rank)) {
@@ -2537,16 +3013,17 @@ Value ConfigGcuLoad(OpBuilder &rewriter, Location loc, Value srcOut,
           [&](OpBuilder &builder, Location loc) {
             doSlicePadOrMemsetSlice(builder, loc, op, reshapeOut, src,
                                     vOrderOffsets, vIntSlicehape, padSizes,
-                                    defaultValue, tag);
+                                    defaultValue, tag, syncTag(), pipeline);
             builder.create<scf::YieldOp>(loc);
           },
           [&](OpBuilder &builder, Location loc) {
             builder.create<scf::IfOp>(
                 loc, isMasterThread,
                 [&](OpBuilder &childBuilder, Location loc) {
-                  childBuilder.create<memref_ext::SliceStartOp>(
+                  auto slice = childBuilder.create<memref_ext::SliceStartOp>(
                       loc, reshapeOut, src, vOrderOffsets, defaultValue,
                       tag.getTag(), ValueRange{tag.getIdx()});
+                  attachNotifyPipeline(slice, pipeline, notify);
                   childBuilder.create<scf::YieldOp>(loc);
                 });
             builder.create<scf::YieldOp>(loc);
@@ -2569,9 +3046,10 @@ Value ConfigGcuLoad(OpBuilder &rewriter, Location loc, Value srcOut,
       rewriter.create<scf::IfOp>(
           loc, isTrans,
           [&](OpBuilder &builder, Location loc) {
-            builder.create<memref_ext::SliceTransposeStartOp>(
+            auto trans = builder.create<memref_ext::SliceTransposeStartOp>(
                 loc, reshapeOut, src, vOrderOffsets, vTransOrder, defaultValue,
                 tag.getTag(), ValueRange{tag.getIdx()});
+            attachNotifyPipeline(trans, pipeline, notify);
             builder.create<scf::YieldOp>(loc);
           },
           [&](OpBuilder &builder, Location loc) {
@@ -2580,22 +3058,26 @@ Value ConfigGcuLoad(OpBuilder &rewriter, Location loc, Value srcOut,
                 [&](OpBuilder &childBuilder, Location loc) {
                   doSlicePadOrMemsetSlice(childBuilder, loc, op, reshapeOut,
                                           src, vOrderOffsets, vIntSlicehape,
-                                          padSizes, defaultValue, tag);
+                                          padSizes, defaultValue, tag,
+                                          syncTag(), pipeline);
                   childBuilder.create<scf::YieldOp>(loc);
                 },
                 [&](OpBuilder &childBuilder, Location loc) {
                   childBuilder.create<scf::IfOp>(
                       loc, isNotZero,
                       [&](OpBuilder &child2Builder, Location loc) {
-                        child2Builder.create<memref_ext::SliceStartOp>(
-                            loc, reshapeOut, src, vOrderOffsets, defaultValue,
-                            tag.getTag(), ValueRange{tag.getIdx()});
+                        auto slice =
+                            child2Builder.create<memref_ext::SliceStartOp>(
+                                loc, reshapeOut, src, vOrderOffsets,
+                                defaultValue, tag.getTag(),
+                                ValueRange{tag.getIdx()});
+                        attachNotifyPipeline(slice, pipeline, notify);
                         child2Builder.create<scf::YieldOp>(loc);
                       },
                       [&](OpBuilder &child2Builder, Location loc) {
                         if (getDefaultValue(op)) {
                           doMemsetConfig(child2Builder, loc, reshapeOut,
-                                         defaultValue, tag);
+                                         defaultValue, tag, pipeline);
                         }
                         child2Builder.create<scf::YieldOp>(loc);
                       });
@@ -2607,14 +3089,16 @@ Value ConfigGcuLoad(OpBuilder &rewriter, Location loc, Value srcOut,
       rewriter.create<scf::IfOp>(
           loc, isNotZero,
           [&](OpBuilder &builder, Location loc) {
-            builder.create<memref_ext::SliceTransposeStartOp>(
+            auto trans = builder.create<memref_ext::SliceTransposeStartOp>(
                 loc, reshapeOut, src, vOrderOffsets, vTransOrder, defaultValue,
                 tag.getTag(), ValueRange{tag.getIdx()});
+            attachNotifyPipeline(trans, pipeline, notify);
             builder.create<scf::YieldOp>(loc);
           },
           [&](OpBuilder &builder, Location loc) {
             if (getDefaultValue(op)) {
-              doMemsetConfig(builder, loc, reshapeOut, defaultValue, tag);
+              doMemsetConfig(builder, loc, reshapeOut, defaultValue, tag,
+                             pipeline);
             }
             builder.create<scf::YieldOp>(loc);
           });
@@ -2637,16 +3121,18 @@ Value ConfigGcuLoad(OpBuilder &rewriter, Location loc, Value srcOut,
           loc, isNotZero,
           [&](OpBuilder &builder, Location loc) {
             if (totalNumElems > 0)
-              doMemset(builder, tag, op, reshapeOut, defaultValue,
+              doMemset(builder, syncTag(), op, reshapeOut, defaultValue,
                        totalNumElems);
-            builder.create<memref_ext::SliceDesliceStartOp>(
+            auto deslice = builder.create<memref_ext::SliceDesliceStartOp>(
                 loc, reshapeOut, src, vOrderOffsets, vIntSlicehape, dstOffsets,
                 tag.getTag(), ValueRange{tag.getIdx()});
+            attachNotifyPipeline(deslice, pipeline, notify);
             builder.create<scf::YieldOp>(loc);
           },
           [&](OpBuilder &builder, Location loc) {
             if (getDefaultValue(op)) {
-              doMemsetConfig(builder, loc, reshapeOut, defaultValue, tag);
+              doMemsetConfig(builder, loc, reshapeOut, defaultValue, tag,
+                             pipeline);
             }
             builder.create<scf::YieldOp>(loc);
           });
@@ -2656,7 +3142,7 @@ Value ConfigGcuLoad(OpBuilder &rewriter, Location loc, Value srcOut,
           [&](OpBuilder &builder, Location loc) {
             doSlicePadOrMemsetSlice(builder, loc, op, reshapeOut, src,
                                     vOrderOffsets, vIntSlicehape, padSizes,
-                                    defaultValue, tag);
+                                    defaultValue, tag, syncTag(), pipeline);
             builder.create<scf::YieldOp>(loc);
           },
           [&](OpBuilder &builder, Location loc) {
@@ -2671,7 +3157,7 @@ Value ConfigGcuLoad(OpBuilder &rewriter, Location loc, Value srcOut,
                 [&](OpBuilder &childBuilder, Location loc) {
                   if (getDefaultValue(op)) {
                     doMemsetConfig(childBuilder, loc, reshapeOut, defaultValue,
-                                   tag);
+                                   tag, pipeline);
                   }
                   childBuilder.create<scf::YieldOp>(loc);
                 });
@@ -2913,11 +3399,22 @@ Value ConfigGcuStore(OpBuilder &rewriter, Location loc, Value storeValue,
       vTransOrder.push_back(
           rewriter.create<arith::ConstantIntOp>(loc, static_order[i], 32));
     }
-    if (static_order.size() > 0)
-      vOrderShapes.push_back(staticOrderShapes[0]);
-    for (int i = 0; i < rank - 1; ++i) {
-      vOrderShapes.push_back(rewriter.create<arith::DivSIOp>(
-          loc, vOrderStrides[i], vOrderStrides[i + 1]));
+    // In a broadcast case (some dim has stride 0), deriving shapes by
+    // dividing adjacent strides collapses that dim's shape to 0.
+    bool hasZeroStride = llvm::any_of(vOrderStrides, [](Value s) {
+      auto c = getConstantIntValue(s);
+      return c && *c == 0;
+    });
+    if (hasZeroStride) {
+      for (int i = 0; i < rank; ++i)
+        vOrderShapes.push_back(staticOrderShapes[i]);
+    } else {
+      if (static_order.size() > 0)
+        vOrderShapes.push_back(staticOrderShapes[0]);
+      for (int i = 0; i < rank - 1; ++i) {
+        vOrderShapes.push_back(rewriter.create<arith::DivSIOp>(
+            loc, vOrderStrides[i], vOrderStrides[i + 1]));
+      }
     }
 
     for (int i = 0; i < rank; ++i) {
@@ -3444,15 +3941,317 @@ Operation *ConfigMatrixStoreLocal(OpBuilder &rewriter, Location loc,
                                              memDims, realDims);
 }
 
-void removeRedundantZeroFill(ConversionPatternRewriter &rewriter,
+namespace {
+struct TarAddrOrigin {
+  // Memref definition the address derives from; null when the address carries
+  // no buffer base (e.g. a pure offset value).
+  Operation *base = nullptr;
+  // Set when the chain cannot be followed or mixes several buffers.
+  bool unknown = false;
+};
+
+// Follow a TAR address back to the buffer it addresses. `visited` rejects
+// cycles; a value revisited through another path contributes nothing, so
+// diamond-shaped use chains still resolve.
+TarAddrOrigin resolveTarAddrBase(Value addr, scf::ForOp loop,
+                                 SmallPtrSet<Value, 16> &visited) {
+  if (!visited.insert(addr).second)
+    return {};
+  auto merge = [](TarAddrOrigin a, TarAddrOrigin b) {
+    if (a.unknown || b.unknown)
+      return TarAddrOrigin{nullptr, true};
+    if (a.base && b.base && a.base != b.base)
+      return TarAddrOrigin{nullptr, true};
+    return TarAddrOrigin{a.base ? a.base : b.base, false};
+  };
+  auto follow = [&](Value v) { return resolveTarAddrBase(v, loop, visited); };
+
+  if (auto arg = dyn_cast<BlockArgument>(addr)) {
+    if (arg.getOwner() != loop.getBody())
+      return {nullptr, true};
+    unsigned idx = arg.getArgNumber() - loop.getNumInductionVars();
+    if (idx >= loop.getInitArgs().size())
+      return {nullptr, true};
+    return follow(loop.getInitArgs()[idx]);
+  }
+  Operation *def = addr.getDefiningOp();
+  if (!def)
+    return {nullptr, true};
+  if (isa<memref::AllocOp, memref::AllocaOp>(def))
+    return {def, false};
+  return llvm::TypeSwitch<Operation *, TarAddrOrigin>(def)
+      .Case<gcu::TarInitOp>([&](auto op) { return follow(op.getIn()); })
+      .Case<gcu::PtrToIntOp>([&](auto op) { return follow(op.getPtr()); })
+      .Case<gcu::MemRefToPtrOp>([&](auto op) { return follow(op.getMemref()); })
+      .Case<memref::ReinterpretCastOp, memref::MemorySpaceCastOp,
+            memref::SubViewOp, memref::ViewOp>(
+          [&](auto op) { return follow(op.getSource()); })
+      .Case<arith::AddIOp>([&](auto op) {
+        return merge(follow(op.getLhs()), follow(op.getRhs()));
+      })
+      .Case<gcu::TarStoreOp, gcu::TarLoadOp, gcu::TarScatterOp,
+            gcu::TarGatherOp>([&](auto op) { return follow(op.getSrcAddr()); })
+      .Case<arith::ConstantOp, arith::ConstantIntOp>(
+          [](auto) { return TarAddrOrigin{}; })
+      .Default([](auto) { return TarAddrOrigin{nullptr, true}; });
+}
+
+bool isZeroConstantStore(gcu::TarStoreOp store) {
+  auto bc = store.getV().getDefiningOp<vector::BroadcastOp>();
+  if (!bc)
+    return false;
+  auto cst = bc.getSource().getDefiningOp<arith::ConstantOp>();
+  if (!cst)
+    return false;
+  if (auto f = dyn_cast<FloatAttr>(cst.getValue()))
+    return f.getValue().isZero();
+  if (auto i = dyn_cast<IntegerAttr>(cst.getValue()))
+    return i.getValue().isZero();
+  return false;
+}
+
+// Remove only the stores that initialize one buffer from a zero-fill loop
+// shared with other buffers (e.g. another output of the same constant fusion
+// region). Stores and address setup for the other buffers stay intact; the
+// loop-carried addresses that only fed the removed stores are detached from
+// the buffer and kept as identity carries.
+bool removeZeroStoresFromSharedLoop(ConversionPatternRewriter &rewriter,
+                                    scf::ForOp loop,
+                                    ArrayRef<Operation *> eraseStores,
+                                    SmallPtrSetImpl<Operation *> &eliminated) {
+  Block *body = loop.getBody();
+  auto yieldOp = dyn_cast<scf::YieldOp>(body->getTerminator());
+  if (!yieldOp || yieldOp.getNumOperands() != loop.getNumRegionIterArgs())
+    return false;
+
+  SmallPtrSet<Operation *, 8> eraseSet(eraseStores.begin(), eraseStores.end());
+
+  // Kept ops must not read an erased store's address; erased stores may only
+  // feed other erased stores or the yield.
+  for (Operation &op : body->without_terminator()) {
+    if (eraseSet.contains(&op))
+      continue;
+    for (Value operand : op.getOperands()) {
+      Operation *def = operand.getDefiningOp();
+      if (def && eraseSet.contains(def))
+        return false;
+    }
+  }
+  for (Operation *store : eraseSet) {
+    for (Operation *user : store->getResult(0).getUsers())
+      if (!eraseSet.contains(user) && user != yieldOp)
+        return false;
+  }
+
+  SmallPtrSet<BlockArgument, 8> usedArgs;
+  SmallPtrSet<Operation *, 16> visited;
+  SmallVector<Value, 16> worklist;
+  for (Operation &op : body->without_terminator())
+    if (!eraseSet.contains(&op))
+      llvm::append_range(worklist, op.getOperands());
+  while (!worklist.empty()) {
+    Value v = worklist.pop_back_val();
+    if (auto arg = dyn_cast<BlockArgument>(v)) {
+      if (arg.getOwner() == body)
+        usedArgs.insert(arg);
+      continue;
+    }
+    Operation *def = v.getDefiningOp();
+    if (!def || def->getBlock() != body || eraseSet.contains(def) ||
+        !visited.insert(def).second)
+      continue;
+    llvm::append_range(worklist, def->getOperands());
+  }
+
+  unsigned numIterArgs = loop.getNumRegionIterArgs();
+  SmallVector<unsigned> droppedIdx;
+  for (unsigned i = 0; i < numIterArgs; ++i) {
+    if (usedArgs.contains(loop.getRegionIterArg(i))) {
+      Operation *yieldDef = yieldOp.getOperand(i).getDefiningOp();
+      if (yieldDef && eraseSet.contains(yieldDef))
+        return false;
+      continue;
+    }
+    // The dead iter arg stays in the loop; its result must have no users.
+    if (!loop.getResult(i).use_empty())
+      return false;
+    droppedIdx.push_back(i);
+  }
+  if (droppedIdx.empty())
+    return false;
+
+  // Address setup feeding the detached iter args; clean up whatever becomes
+  // dead so the removed buffer is no longer referenced.
+  SmallVector<Operation *> addrOps;
+  SmallPtrSet<Operation *, 32> addrSeen;
+  SmallVector<Value, 16> initWorklist;
+  for (unsigned idx : droppedIdx)
+    initWorklist.push_back(loop.getInitArgs()[idx]);
+  while (!initWorklist.empty()) {
+    Operation *def = initWorklist.pop_back_val().getDefiningOp();
+    if (!def || !addrSeen.insert(def).second)
+      continue;
+    if (isa<memref::AllocOp, memref::AllocaOp>(def))
+      continue;
+    addrOps.push_back(def);
+    llvm::append_range(initWorklist, def->getOperands());
+  }
+
+  OpBuilder::InsertionGuard guard(rewriter);
+  rewriter.setInsertionPoint(loop);
+  auto zero = rewriter.create<arith::ConstantIntOp>(loop.getLoc(), 0, 64);
+  SmallVector<Value> dummyInits;
+  for (unsigned idx : droppedIdx)
+    dummyInits.push_back(rewriter.create<gcu::TarInitOp>(
+        loop.getLoc(), loop.getRegionIterArg(idx).getType(), zero.getResult()));
+  rewriter.modifyOpInPlace(loop, [&]() {
+    for (unsigned j = 0; j < droppedIdx.size(); ++j)
+      loop.getInitArgsMutable()[droppedIdx[j]].set(dummyInits[j]);
+  });
+  rewriter.modifyOpInPlace(yieldOp, [&]() {
+    for (unsigned idx : droppedIdx)
+      yieldOp->setOperand(idx, loop.getRegionIterArg(idx));
+  });
+  for (auto it = eraseStores.rbegin(); it != eraseStores.rend(); ++it) {
+    eliminated.insert(*it);
+    rewriter.eraseOp(*it);
+  }
+
+  // Erasures are applied by the conversion rewriter on commit, so uses from
+  // already-erased stores and the detached loop operands still show up here.
+  // Mark address-setup ops dead when every user is dead or detached.
+  auto isDetachedLoopUse = [&](Operation *user, Value v) {
+    if (user != loop.getOperation())
+      return false;
+    auto operands = loop->getOperands();
+    bool isInit = false;
+    for (auto [pos, operand] : llvm::enumerate(operands)) {
+      if (operand != v)
+        continue;
+      if (pos < 3)
+        return false;
+      unsigned idx = pos - 3;
+      if (!llvm::is_contained(droppedIdx, idx))
+        return false;
+      isInit = true;
+    }
+    return isInit;
+  };
+  SmallPtrSet<Operation *, 32> deadSet;
+  bool progress = true;
+  while (progress) {
+    progress = false;
+    for (Operation *op : addrOps) {
+      if (deadSet.contains(op))
+        continue;
+      bool onlyDeadUses = true;
+      for (Value r : op->getResults()) {
+        for (Operation *user : r.getUsers()) {
+          if (eraseSet.contains(user) || deadSet.contains(user) ||
+              isDetachedLoopUse(user, r))
+            continue;
+          onlyDeadUses = false;
+          break;
+        }
+        if (!onlyDeadUses)
+          break;
+      }
+      if (onlyDeadUses) {
+        deadSet.insert(op);
+        progress = true;
+      }
+    }
+  }
+  for (Operation *op : addrOps) {
+    if (deadSet.contains(op)) {
+      eliminated.insert(op);
+      rewriter.eraseOp(op);
+    }
+  }
+  return true;
+}
+
+} // namespace
+
+// Emit a zero fill of `buffer` covering the full buffer, one OACC-sized
+// (512B) zero vector per step: a gcu.tar_store chain for local memory, or
+// vector.store into the flat memref otherwise.
+void emitZeroFill(OpBuilder &builder, Location loc, Value buffer,
+                  bool useTarStore) {
+  if (!useTarStore)
+    while (auto rc = buffer.getDefiningOp<memref::ReinterpretCastOp>())
+      buffer = rc.getSource();
+  auto memrefType = cast<MemRefType>(buffer.getType());
+  Type elemTy = memrefType.getElementType();
+  int64_t numElems = memrefType.getNumElements();
+  if (!elemTy.isIntOrFloat() || numElems <= 0)
+    return;
+
+  Value flat = buffer;
+  if (memrefType.getRank() != 1 || !isContiguousRowMajor(memrefType))
+    flat = builder.create<memref::ReinterpretCastOp>(
+        loc, MemRefType::get({numElems}, elemTy), buffer, 0,
+        ArrayRef<int64_t>{numElems}, ArrayRef<int64_t>{1});
+  int64_t vecLen = kOaccSizeInBytes / triton::gcu::getBpe(elemTy);
+  while (vecLen > 1 && numElems % vecLen != 0)
+    vecLen >>= 1;
+  auto vecTy = VectorType::get({vecLen}, elemTy);
+  Value zeroVec = builder.create<arith::ConstantOp>(
+      loc, DenseElementsAttr::get(vecTy, builder.getZeroAttr(elemTy)));
+  if (useTarStore) {
+    triton::gcu::TritonGCUBuilder tarBuilder(loc, builder);
+    Value tarAddr = tarBuilder.tarAddr(flat);
+    Value tarStride = tarBuilder.tarValue(kOaccSizeInBytes);
+    for (int64_t offset = 0; offset < numElems; offset += vecLen)
+      tarBuilder.tarStore(zeroVec, tarAddr, tarStride);
+    return;
+  }
+  for (int64_t offset = 0; offset < numElems; offset += vecLen) {
+    auto index = builder.create<arith::ConstantIndexOp>(loc, offset);
+    builder.create<vector::StoreOp>(loc, zeroVec, flat, ValueRange{index});
+  }
+}
+
+bool isSplatZeroConstant(Value v) {
+  if (auto constOp = v.getDefiningOp<arith::ConstantOp>()) {
+    auto denseAttr = dyn_cast<DenseElementsAttr>(constOp.getValue());
+    if (!denseAttr || !denseAttr.isSplat())
+      return false;
+    auto splatAttr = denseAttr.getSplatValue<Attribute>();
+    if (auto fAttr = dyn_cast<FloatAttr>(splatAttr))
+      return fAttr.getValue().isZero();
+    if (auto iAttr = dyn_cast<IntegerAttr>(splatAttr))
+      return iAttr.getValue().isZero();
+    return false;
+  }
+  // Look through single-region wrapper ops whose terminator yields
+  // the inner value (e.g. triton_gcu.elementwise_fusion_region).
+  Operation *defOp = v.getDefiningOp();
+  if (!defOp || defOp->getNumRegions() != 1)
+    return false;
+  Region &region = defOp->getRegion(0);
+  if (!region.hasOneBlock())
+    return false;
+  Operation *terminator = region.front().getTerminator();
+  auto resultIdx = cast<OpResult>(v).getResultNumber();
+  if (resultIdx >= terminator->getNumOperands())
+    return false;
+  return isSplatZeroConstant(terminator->getOperand(resultIdx));
+}
+
+bool removeRedundantZeroFill(ConversionPatternRewriter &rewriter,
                              memref::AllocOp allocOp) {
   if (!allocOp)
-    return;
-  for (auto *user :
-       llvm::make_early_inc_range(allocOp.getResult().getUsers())) {
-    auto rcOp = dyn_cast<memref::ReinterpretCastOp>(user);
-    if (!rcOp)
+    return false;
+  SmallVector<Operation *> rcUsers;
+  for (Operation *user : allocOp.getResult().getUsers())
+    if (isa<memref::ReinterpretCastOp>(user))
+      rcUsers.push_back(user);
+  SmallPtrSet<Operation *, 32> eliminated;
+  for (Operation *user : rcUsers) {
+    if (eliminated.contains(user))
       continue;
+    auto rcOp = cast<memref::ReinterpretCastOp>(user);
 
     SmallVector<Operation *> chain;
     SmallPtrSet<Operation *, 16> visited;
@@ -3473,49 +4272,46 @@ void removeRedundantZeroFill(ConversionPatternRewriter &rewriter,
       continue;
 
     bool isZeroFill = true;
-    bool hasBodyOps = false;
+    bool hasKeptStore = false;
+    SmallVector<Operation *> eraseStores;
     for (auto &bodyOp : zeroFillForOp.getBody()->without_terminator()) {
-      hasBodyOps = true;
       auto tarStore = dyn_cast<gcu::TarStoreOp>(&bodyOp);
-      if (!tarStore) {
+      if (!tarStore || !isZeroConstantStore(tarStore)) {
         isZeroFill = false;
         break;
       }
-      auto bc = tarStore.getV().getDefiningOp<vector::BroadcastOp>();
-      if (!bc) {
-        isZeroFill = false;
-        break;
-      }
-      auto cst = bc.getSource().getDefiningOp<arith::ConstantOp>();
-      if (!cst) {
-        isZeroFill = false;
-        break;
-      }
-      if (auto fAttr = dyn_cast<FloatAttr>(cst.getValue())) {
-        if (!fAttr.getValue().isZero()) {
-          isZeroFill = false;
-          break;
-        }
-      } else if (auto iAttr = dyn_cast<IntegerAttr>(cst.getValue())) {
-        if (!iAttr.getValue().isZero()) {
-          isZeroFill = false;
-          break;
-        }
-      } else {
-        isZeroFill = false;
-        break;
-      }
+      // The loop can be shared with other outputs of the same constant
+      // fusion region (e.g. a zero fill value for a masked load). Only the
+      // stores targeting the buffer whose initialization is removed may go.
+      SmallPtrSet<Value, 16> addrVisited;
+      TarAddrOrigin origin =
+          resolveTarAddrBase(tarStore.getSrcAddr(), zeroFillForOp, addrVisited);
+      if (!origin.unknown && origin.base == allocOp.getOperation())
+        eraseStores.push_back(tarStore.getOperation());
+      else
+        hasKeptStore = true;
     }
 
-    if (!isZeroFill || !hasBodyOps)
+    if (!isZeroFill || eraseStores.empty())
       continue;
 
-    LLVM_DEBUG(llvm::dbgs()
-               << "removeRedundantZeroFill: removing zero-fill chain for "
-                  "constant-zero init arg\n");
-    for (auto *o : chain)
-      rewriter.eraseOp(o);
+    if (!hasKeptStore) {
+      LLVM_DEBUG(llvm::dbgs()
+                 << "removeRedundantZeroFill: removing zero-fill chain for "
+                    "constant-zero init arg\n");
+      for (auto *o : chain) {
+        eliminated.insert(o);
+        rewriter.eraseOp(o);
+      }
+    } else if (!removeZeroStoresFromSharedLoop(rewriter, zeroFillForOp,
+                                               eraseStores, eliminated)) {
+      continue;
+    }
   }
+  // The optimization is complete only when every address wrapper that pointed
+  // at the buffer has been removed; otherwise the caller must keep it alive.
+  return llvm::all_of(
+      rcUsers, [&](Operation *user) { return eliminated.contains(user); });
 }
 
 void moveDeallocOp(ConversionPatternRewriter &rewriter, Value v, Operation *pos,
@@ -3750,6 +4546,55 @@ TagInfo DTETagPool::tryGetSharedAsyncTagInfo(mlir::Operation *op) {
   }
 }
 
+int32_t DTETagPool::reserveSharedTagRun(int32_t count) {
+  // sTagsBitset is fixed-size: if no contiguous run of `count` free slots
+  // exists inside it, refuse (return -1) so the caller does not lower the
+  // multi-DTE path. Index 0 is the sync tag (getSharedSyncTagInfo), so the run
+  // starts above it and never overlaps sync loads.
+  if (count < 1 || static_cast<int32_t>(sTagsBitset.size()) <= count)
+    return -1;
+
+  // Find `count` consecutive free slots; the bits of an earlier reservation
+  // are marked used, so runs never overlap.
+  int32_t runStart = -1;
+  int32_t runLen = 0;
+  for (int32_t i = 1; i < static_cast<int32_t>(sTagsBitset.size()); ++i) {
+    if (!sTagsBitset[i]) {
+      if (runStart < 0)
+        runStart = i;
+      if (++runLen == count)
+        break;
+    } else {
+      runStart = -1;
+      runLen = 0;
+    }
+  }
+  if (runLen != count)
+    return -1;
+  for (int32_t i = runStart; i < runStart + count; ++i)
+    sTagsBitset[i] = true;
+  sTagsPeakSize =
+      sTagsPeakSize < runStart + count ? runStart + count : sTagsPeakSize;
+  return runStart;
+}
+
+int32_t DTETagPool::reserveSharedTagRunForId(int32_t id, int32_t count) {
+  auto it = copyIdToTagBase.find(id);
+  if (it != copyIdToTagBase.end())
+    return it->second;
+  int32_t base = reserveSharedTagRun(count);
+  if (base >= 0)
+    copyIdToTagBase[id] = base;
+  return base;
+}
+
+void DTETagPool::markNotifyTagRun(int32_t base, int32_t count) {
+  for (int32_t i = base; i < base + count; ++i)
+    if (std::find(notifyTagIndices.begin(), notifyTagIndices.end(), i) ==
+        notifyTagIndices.end())
+      notifyTagIndices.push_back(i);
+}
+
 void DTETagPool::setMap(Operation *op, TagInfo tagInfo) {
   op2TagInfoMap[op].push_back(tagInfo);
 }
@@ -3828,12 +4673,37 @@ void DTETagPool::updateUsedSize() {
   OpBuilder builder(pTagsAllocOp);
   auto loc = pTagsAllocOp->getLoc();
 
+  mlir::gpu::GPUModuleOp moduleOp =
+      pTagsAllocOp->getParentOfType<mlir::gpu::GPUModuleOp>();
+  if (!moduleOp) {
+    llvm::report_fatal_error("can't find GPUModuleOp for tags");
+  }
+
+  // A tag memref captured into a warp-specialize partition gets a
+  // partition-region argument created with the alloc's *original* type. When
+  // that alloc is resized here, the corresponding partition arguments must be
+  // retyped too, or the op verifier rejects the capture/arg type mismatch.
+  auto retypeCaptures = [&](Value oldTags, Type newTagsType) {
+    auto retypeOne = [&](auto wsOp) {
+      for (unsigned i = 0, e = wsOp->getNumOperands(); i < e; ++i) {
+        if (wsOp->getOperand(i) != oldTags)
+          continue;
+        for (Region *region : wsOp.getPartitionRegions())
+          if (i < region->getNumArguments())
+            region->getArgument(i).setType(newTagsType);
+      }
+    };
+    moduleOp->walk([&](mlir::gcu::WarpSpecializeOp ws) { retypeOne(ws); });
+    moduleOp->walk([&](triton::gpu::WarpSpecializeOp ws) { retypeOne(ws); });
+  };
+
   (void)useAsyncSharedTag;
   auto pTagsType =
       MemRefType::get(ArrayRef<int64_t>{pTagsPeakSize}, builder.getI32Type());
   auto newPTagsAllocOp = builder.create<memref::AllocOp>(loc, pTagsType);
   newPTagsAllocOp->setAttr("gcu_private_tag", builder.getUnitAttr());
 
+  retypeCaptures(pTagsAllocOp->getResult(0), pTagsType);
   pTagsAllocOp->getResult(0).replaceAllUsesWith(newPTagsAllocOp->getResult(0));
   pTagsAllocOp->dropAllUses();
   pTagsAllocOp->erase();
@@ -3845,36 +4715,20 @@ void DTETagPool::updateUsedSize() {
   auto newSTagsAllocOp = builder.create<memref::AllocOp>(loc, sTagsType);
   newSTagsAllocOp->setAttr("gcu_shared_tag", builder.getUnitAttr());
 
+  if (!notifyTagIndices.empty())
+    newSTagsAllocOp->setAttr(kNotifyPipelineTags,
+                             builder.getDenseI32ArrayAttr(notifyTagIndices));
+
   if (!usedSyncSharedTag) {
     newSTagsAllocOp->setAttr("unused_gcu_sync_shared_tag",
                              builder.getUnitAttr());
   }
 
+  retypeCaptures(sTagsAllocOp->getResult(0), sTagsType);
+
   sTagsAllocOp->getResult(0).replaceAllUsesWith(newSTagsAllocOp->getResult(0));
   sTagsAllocOp->dropAllUses();
   sTagsAllocOp->erase();
-
-  mlir::gpu::GPUModuleOp moduleOp =
-      newPTagsAllocOp->getParentOfType<mlir::gpu::GPUModuleOp>();
-  if (!moduleOp) {
-    llvm::report_fatal_error("can't find GPUModuleOp for tags");
-  }
-
-  moduleOp.walk([&](mlir::gcu::WarpSpecializeOp wsOp) {
-    for (Region *region : wsOp.getPartitionRegions()) {
-      for (Block &block : *region) {
-        for (auto [idx, arg] : llvm::enumerate(block.getArguments())) {
-          if (idx >= wsOp->getNumOperands())
-            continue;
-          Type captureType = wsOp->getOperand(idx).getType();
-          if (arg.getType() == captureType)
-            continue;
-          if (isa<MemRefType>(arg.getType()) && isa<MemRefType>(captureType))
-            arg.setType(captureType);
-        }
-      }
-    }
-  });
 
   auto updateFuncType = [](func::FuncOp funcOp, int32_t argPos, Type newType) {
     if (static_cast<unsigned>(argPos) >= funcOp.getNumArguments()) {
@@ -4039,6 +4893,34 @@ SmallVector<unsigned> getWarpsPerCTA(Attribute layout) {
                  dyn_cast<triton::gpu::LinearEncodingAttr>(layout)) {
     auto warpsPerCTA = linearEnc.getWarpsPerCTA();
     return SmallVector<unsigned>(warpsPerCTA.begin(), warpsPerCTA.end());
+  } else if (auto dotOparend =
+                 dyn_cast<triton::gpu::DotOperandEncodingAttr>(layout)) {
+    if (auto blockedLayout = dyn_cast<triton::gpu::BlockedEncodingAttr>(
+            dotOparend.getParent())) {
+      auto parentWarpsPerCTA = blockedLayout.getWarpsPerCTA();
+      bool isM = dotOparend.getOpIdx() == 0;
+      unsigned rank = parentWarpsPerCTA.size();
+      // rank is unsigned: with rank < 2, `rank - 2` underflows to a huge value
+      // and the loop below indexes far out of bounds. The assert alone does not
+      // protect release builds (compiled out under NDEBUG), hence the check.
+      if (rank < 2)
+        llvm::report_fatal_error(
+            "[Error] dot operand's parent layout rank must be >= 2");
+      SmallVector<unsigned> warpsPerCTA;
+      for (unsigned i = 0; i < rank - 2; ++i) {
+        warpsPerCTA.push_back(parentWarpsPerCTA[i]);
+      }
+      if (isM) {
+        warpsPerCTA.push_back(parentWarpsPerCTA[rank - 2]);
+        warpsPerCTA.push_back(1);
+      } else {
+        warpsPerCTA.push_back(1);
+        warpsPerCTA.push_back(parentWarpsPerCTA[rank - 1]);
+      }
+      return warpsPerCTA;
+    } else {
+      assert(false && "dot operand's parent is not bocked layout!!");
+    }
   } else {
     assert(false && "not supported layout");
   }
@@ -4335,10 +5217,234 @@ int64_t getOaccMaxNum(Operation *op) {
   return numWarps == 1 ? OACC_MAX_NUM * 2 : OACC_MAX_NUM;
 }
 
-// Some ops keep every input live while producing their result, and the result
-// cannot share/overwrite an input register:
-//   - multi-operand extern elementwise (mac/mas/imas/wadd/add/wmul/mul)
+// OACC slots an accumulator buffer occupies. createOaccAlloca pads a small
+// accumulator to GEMM_MIN_M x OACC_F32_LENGTH so it becomes slice-addressable,
+// so charge the padded footprint rather than the logical one.
+//
+// `ty` must be the *per-warp* memref, which is what the tensor-to-memref
+// conversion produces (TritonToGCU rebuilds the shape from getElemsPerThread,
+// so a 128x128 f32 accumulator on 4 warps arrives as memref<32x128xf32>). The
+// OACC budget is per warp as well (getOaccMaxNum halves it for numWarps > 1),
+// so both sides are measured on the same basis. Do not pass the logical tensor
+// shape here: that would charge numWarps times too much.
+static unsigned oaccSlotsForAccMemRef(MemRefType ty) {
+  auto shape = ty.getShape();
+  if (shape.size() < 2)
+    return 0;
+  int64_t rows = std::max<int64_t>(shape[shape.size() - 2], GEMM_MIN_M);
+  int64_t cols = std::max<int64_t>(shape.back(), OACC_F32_LENGTH);
+  uint64_t bytes =
+      static_cast<uint64_t>(rows) * cols * getBpe(ty.getElementType());
+  return static_cast<unsigned>((bytes + kOaccSizeInBytes - 1) /
+                               kOaccSizeInBytes);
+}
+
+// Same, for an accumulator that has not been converted yet: rebuild the
+// per-warp memref the conversion would produce and charge that.
+static unsigned oaccSlotsForAccMemRef(RankedTensorType ty) {
+  // A pointer tensor is a loop-carried address, never an accumulator;
+  // MemRefType::get would reject !tt.ptr as an element type.
+  if (!ty.getElementType().isIntOrFloat())
+    return 0;
+  auto perThread = getElemsPerThread(ty);
+  if (perThread.size() < 2)
+    return 0;
+  SmallVector<int64_t> shape(perThread.begin(), perThread.end());
+  return oaccSlotsForAccMemRef(MemRefType::get(shape, ty.getElementType()));
+}
+
+// OACC slots a published accumulator occupies. The accumulator is a
+// loop-carried value, so it reaches the region as a block argument; the
+// matmul that keeps it resident writes that argument. Returns nullopt when
+// the loop does not match or the match is ambiguous.
+static std::optional<unsigned> findLoopCarriedAccSlots(scf::ForOp loop,
+                                                       unsigned argNo) {
+  if (loop.getRegion().empty())
+    return std::nullopt;
+  Block &body = loop.getRegion().front();
+  if (body.getNumArguments() <= argNo)
+    return std::nullopt;
+  Value carried = body.getArgument(argNo);
+  auto memTy = dyn_cast<MemRefType>(carried.getType());
+  if (!memTy)
+    return std::nullopt;
+  std::optional<unsigned> slots;
+  bool ambiguous = false;
+  loop.getBody()->walk([&](::mlir::gcu::MatMulOp m) {
+    auto store = m->getAttrOfType<StringAttr>(kAccStore);
+    if (!store || store.getValue() != kAccStoreNone || m.getOut() != carried)
+      return;
+    // Charge the buffer createOaccAlloca actually allocates: it pads a small
+    // accumulator up to GEMM_MIN_M x OACC_F32_LENGTH, so the logical shape
+    // under-counts (dhu's 128x64 real slice is a 128x128 buffer = 128 slots).
+    unsigned s = oaccSlotsForAccMemRef(memTy);
+    if (slots && *slots != s)
+      ambiguous = true;
+    slots = s;
+  });
+  if (ambiguous)
+    return std::nullopt;
+  return slots;
+}
+
+// A loop-carried accumulator whose scf.for this pass already rewrote: ask the
+// rewriter what the old result became, charge the matmul's OACC footprint, and
+// return the replacement loop / iter-arg so the caller can exclude it from the
+// live set (it lives in OACC, not in a register).
+struct PublishedAcc {
+  unsigned slots;
+  scf::ForOp loop;
+  unsigned argNo;
+};
+
+static std::optional<PublishedAcc>
+findConvertedPublishedAcc(scf::ForOp oldFor, unsigned resultNo,
+                          llvm::function_ref<Value(Value)> remap) {
+  if (!remap || resultNo >= oldFor.getNumResults())
+    return std::nullopt;
+  // The rewriter maps the old result straight to the replacement loop's
+  // result; anything else means the mapping does not name a loop we can
+  // model, so leave the reservation uncharged.
+  Value mapped = remap(oldFor.getResult(resultNo));
+  if (!mapped)
+    return std::nullopt;
+  auto res = dyn_cast<OpResult>(mapped);
+  if (!res)
+    return std::nullopt;
+  auto newFor = dyn_cast<scf::ForOp>(res.getOwner());
+  if (!newFor)
+    return std::nullopt;
+  unsigned argNo = res.getResultNumber() + 1;
+  if (auto slots = findLoopCarriedAccSlots(newFor, argNo))
+    return PublishedAcc{*slots, newFor, argNo};
+  return std::nullopt;
+}
+
+// Accumulators of dots that are not region operands, resident in OACC as the
+// iter argument of an enclosing scf.for. `skip` holds the region's own
+// accumulators so they are not charged twice.
+static unsigned enclosingResidentOacc(
+    triton::gcu::ElementwiseFusionRegionOp op,
+    const llvm::SmallPtrSetImpl<Value> &skip,
+    const llvm::SmallPtrSetImpl<Value> &reserved,
+    llvm::function_ref<bool(scf::ForOp, unsigned)> isReserved) {
+  unsigned total = 0;
+  for (Operation *parent = op->getParentOp(); parent;
+       parent = parent->getParentOp()) {
+    auto loop = dyn_cast<scf::ForOp>(parent);
+    if (!loop || loop.getRegion().empty())
+      continue;
+    Block &body = loop.getRegion().front();
+    for (unsigned argNo = 1; argNo < body.getNumArguments(); ++argNo) {
+      Value carried = body.getArgument(argNo);
+      if (skip.contains(carried))
+        continue;
+      // An accumulator this region already owns (resolved through the
+      // conversion remap) must not be charged a second time.
+      if (isReserved && isReserved(loop, argNo))
+        continue;
+      // Before conversion the iter-arg is still a tensor; the same padded
+      // per-warp footprint applies either way (see oaccSlotsForAccMemRef), so
+      // admission and lowering recognise the same accumulator.
+      unsigned carriedSlots = 0;
+      if (auto memTy = dyn_cast<MemRefType>(carried.getType()))
+        carriedSlots = oaccSlotsForAccMemRef(memTy);
+      else if (auto tenTy = dyn_cast<RankedTensorType>(carried.getType()))
+        carriedSlots = oaccSlotsForAccMemRef(tenTy);
+      if (carriedSlots == 0)
+        continue;
+      bool resident = false;
+      loop.getBody()->walk([&](::mlir::gcu::MatMulOp m) {
+        if (m.getOut() != carried)
+          return;
+        auto store = m->getAttrOfType<StringAttr>(kAccStore);
+        if (!store)
+          return;
+        StringRef mode = store.getValue();
+        if (mode == kAccStoreNone || mode == kAccStoreGlobal ||
+            mode == kAccStoreCvtGlobal)
+          resident = true;
+      });
+      // The loop may not have been converted yet (the region is legalized
+      // before it), so also recognise the unconverted dot that yields this
+      // iter-arg.
+      if (!resident) {
+        Block &loopBody = loop.getRegion().front();
+        if (!loopBody.empty()) {
+          if (auto yield = dyn_cast<scf::YieldOp>(&loopBody.back())) {
+            if (argNo - 1 < yield.getNumOperands()) {
+              // The same buffer this region already charges as its own
+              // published accumulator: the yielded dot result is that value,
+              // so do not charge it twice.
+              if (reserved.contains(yield.getOperand(argNo - 1)))
+                continue;
+              if (auto dot = yield.getOperand(argNo - 1)
+                                 .getDefiningOp<triton::DotOp>()) {
+                auto store = dot->getAttrOfType<StringAttr>(kAccStore);
+                if (store && (store.getValue() == kAccStoreNone ||
+                              store.getValue() == kAccStoreGlobal ||
+                              store.getValue() == kAccStoreCvtGlobal))
+                  resident = true;
+              }
+            }
+          }
+        }
+      }
+      if (resident)
+        total += carriedSlots;
+    }
+  }
+  return total;
+}
+
+// OACC slices `copies` unrolled copies are estimated to occupy. Each further
+// copy adds the liveness peak of the lowering's materialised values; past the
+// cross-copy sharing ceiling the allocator reuses slices instead of growing.
+unsigned computeFusionUnrollOacc(const FusionUnrollPlan &plan,
+                                 unsigned copies) {
+  if (plan.oneCopy == 0)
+    return copies * std::max(1u, plan.perCopy);
+  unsigned linear = plan.oneCopy + (copies - 1) * plan.perCopy;
+  return std::min(linear, plan.pressureCap);
+}
+
+// OACC slices a value occupies once the lowering has materialised it.
+// Replication ops are charged at their result width: the backend writes
+// tt.broadcast/tt.splat results as full vectors (l.movr2oa.mode1.w); only the
+// source stays at its own width.
+static unsigned materializedValueSlots(Type type, unsigned vectorLength) {
+  auto tensorTy = dyn_cast<RankedTensorType>(type);
+  if (!tensorTy)
+    return 0;
+  Type elemTy = tensorTy.getElementType();
+  if (!elemTy.isIntOrFloat())
+    return 0;
+  unsigned bpe = getBpe(elemTy);
+  unsigned elems = getTotalElemsPerThread(tensorTy);
+  unsigned lanes = std::min(elems, vectorLength);
+  lanes = std::max(lanes, static_cast<unsigned>(kMinVecSizeInBytes / bpe));
+  uint64_t bytes = static_cast<uint64_t>(lanes) * bpe;
+  return static_cast<unsigned>((bytes + kOaccSizeInBytes - 1) /
+                               kOaccSizeInBytes);
+}
+
+// One unrolled copy of a fusion region priced the way the lowering emits it:
+// every tensor value materialises at its own width, block arguments are born
+// at entry, and a dying operand's register may be reused (see
+// opCannotReuseInputRegister).
+struct FusionCopyCost {
+  unsigned oneCopy = 0; // every value resident at once (no reuse, no sharing)
+  unsigned perCopy = 0; // liveness peak, verified reuse credited
+};
+
+// Ops whose result cannot overwrite any input register:
+//   - extern fused elementwise (mac/mas/imas/wadd/add/wmul/mul). The ISA does
+//     accumulate into the third input's register, but crediting that here
+//     reproducibly flips dv_local/dhu to a spilling unroll, so the estimate
+//     still charges the result its own register
 //   - select (condition + both arms)
+//   - comparisons (mask result, measured 0% reuse)
+//   - broadcast/splat (result is wider than every input, measured 0% reuse)
 //   - conversions (the result has a different element type/width)
 static bool opCannotReuseInputRegister(Operation *o) {
   if (auto ext = dyn_cast<triton::ExternElementwiseOp>(o)) {
@@ -4350,7 +5456,8 @@ static bool opCannotReuseInputRegister(Operation *o) {
         return true;
     return false;
   }
-  return isa<arith::SelectOp, arith::ExtFOp, arith::TruncFOp, arith::ExtSIOp,
+  return isa<arith::SelectOp, arith::CmpIOp, arith::CmpFOp, triton::BroadcastOp,
+             triton::SplatOp, arith::ExtFOp, arith::TruncFOp, arith::ExtSIOp,
              arith::ExtUIOp, arith::TruncIOp, arith::FPToSIOp, arith::SIToFPOp,
              arith::UIToFPOp, arith::FPToUIOp, arith::IndexCastOp, math::SqrtOp,
              math::RsqrtOp, math::ExpOp, math::Exp2Op, math::LogOp,
@@ -4358,130 +5465,363 @@ static bool opCannotReuseInputRegister(Operation *o) {
              math::FloorOp, math::CeilOp, math::RoundOp, math::RoundEvenOp>(o);
 }
 
-unsigned
-computeFusionLivePerStep(triton::gcu::ElementwiseFusionRegionOp op,
-                         const llvm::SmallPtrSetImpl<Value> &excluded) {
+static FusionCopyCost
+computeFusionCopyCost(triton::gcu::ElementwiseFusionRegionOp op,
+                      const llvm::SmallPtrSetImpl<Value> &excluded,
+                      unsigned vectorLength) {
+  FusionCopyCost cost;
   Block *body = op.getBody();
   SmallVector<Operation *> ops;
   for (Operation &o : body->without_terminator())
     ops.push_back(&o);
   unsigned numOps = ops.size();
 
-  // birth: index at which a tensor value starts occupying a register.
-  // Region arguments and values captured from above are materialized at region
-  // entry (birth 0), not at their first use: the lowering has to keep them
-  // available for the whole chain.
-  DenseMap<Value, unsigned> birth, death;
-  for (unsigned i = 0; i < numOps; ++i)
-    for (Value result : ops[i]->getResults())
-      if (isa<TensorType>(result.getType()) && !excluded.contains(result))
-        birth.try_emplace(result, i);
-
-  auto noteUses = [&](Operation *o, unsigned idx) {
-    for (Value operand : o->getOperands()) {
-      if (!isa<TensorType>(operand.getType()) || excluded.contains(operand))
-        continue;
-      if (!birth.count(operand))
-        birth[operand] = 0;
-      death[operand] = idx;
-    }
-  };
-  for (unsigned i = 0; i < numOps; ++i)
-    noteUses(ops[i], i);
-  noteUses(body->getTerminator(), numOps);
-
-  auto isLiveAt = [&](Value v, unsigned def, unsigned i) {
-    auto it = death.find(v);
-    unsigned end = it == death.end() ? numOps : it->second;
-    return def < i && end >= i;
-  };
-
-  // Values present at region entry.
-  unsigned liveMax = 0;
-  for (auto &entry : birth)
-    if (entry.second == 0)
-      ++liveMax;
-
-  for (unsigned i = 0; i < numOps; ++i) {
-    unsigned liveBefore = 0;
-    for (auto &[value, def] : birth)
-      if (isLiveAt(value, def, i))
-        ++liveBefore;
-
-    unsigned outs = 0;
-    for (Value result : ops[i]->getResults())
-      if (isa<TensorType>(result.getType()) && !excluded.contains(result))
-        ++outs;
-    if (outs == 0) {
-      liveMax = std::max(liveMax, liveBefore);
+  // Birth/death over the emission order. Block arguments are born before the
+  // first op (index 0) and are not conflated with the first op's results.
+  SmallVector<Value> values;
+  DenseMap<Value, unsigned> costOf;
+  DenseMap<Value, int> birth, death;
+  for (BlockArgument arg : body->getArguments()) {
+    if (!isa<RankedTensorType>(arg.getType()) || excluded.contains(arg))
       continue;
+    values.push_back(arg);
+    costOf[arg] = materializedValueSlots(arg.getType(), vectorLength);
+    birth[arg] = -1;
+    death[arg] = numOps;
+  }
+  for (unsigned i = 0; i < numOps; ++i)
+    for (Value result : ops[i]->getResults()) {
+      if (!isa<RankedTensorType>(result.getType()) || excluded.contains(result))
+        continue;
+      values.push_back(result);
+      costOf[result] = materializedValueSlots(result.getType(), vectorLength);
+      birth[result] = static_cast<int>(i);
     }
+  for (unsigned i = 0; i < numOps; ++i)
+    for (Value operand : ops[i]->getOperands())
+      if (birth.count(operand))
+        death[operand] = static_cast<int>(i);
+  for (Value operand : body->getTerminator()->getOperands())
+    if (birth.count(operand))
+      death[operand] = static_cast<int>(numOps);
 
-    unsigned pressure;
-    if (ops[i]->getNumOperands() < 3 && opCannotReuseInputRegister(ops[i])) {
-      // Every input stays live while the result is written.
-      pressure = liveBefore + outs;
-    } else {
-      // Elementwise/math ops may overwrite an operand whose last use is here.
+  for (Value v : values)
+    cost.oneCopy += costOf[v];
+
+  // Liveness walks the region in emission order; at each step the pressure is
+  // max(before, after), where an op's results can take over registers of its
+  // operands that die here -- but only when the op is emitted destructively.
+  {
+    unsigned entry = 0;
+    for (Value v : values)
+      if (birth[v] < 0)
+        entry += costOf[v];
+    unsigned peak = entry;
+    unsigned live = entry;
+    for (unsigned i = 0; i < numOps; ++i) {
+      // Dying operands are deduplicated by Value: an operand used twice by the
+      // same op frees one register, not two.
+      unsigned dyingCost = 0;
       SmallPtrSet<Value, 4> dying;
       for (Value operand : ops[i]->getOperands()) {
-        if (!isa<TensorType>(operand.getType()) || excluded.contains(operand))
+        auto it = birth.find(operand);
+        if (it == birth.end() || death[operand] != static_cast<int>(i))
           continue;
-        auto it = death.find(operand);
-        if (it != death.end() && it->second == i)
-          dying.insert(operand);
+        if (dying.insert(operand).second)
+          dyingCost += costOf[operand];
       }
-      unsigned liveAfter =
-          liveBefore - std::min(liveBefore, (unsigned)dying.size()) + outs;
-      pressure = std::max(liveBefore, liveAfter);
+      unsigned produced = 0;
+      for (Value result : ops[i]->getResults())
+        if (birth.count(result) && birth[result] == static_cast<int>(i))
+          produced += costOf[result];
+      // A destructive op writes its result into a register the dying operand
+      // just released, so the transient pressure never exceeds the operands'
+      // own footprint. Ops that keep all inputs live need a fresh register
+      // while their inputs are still live (peak = before + produced) and only
+      // then free them.
+      unsigned before = live;
+      unsigned after = before - dyingCost + produced;
+      if (opCannotReuseInputRegister(ops[i]))
+        peak = std::max(peak, before + produced);
+      else
+        peak = std::max(peak, std::max(before, after));
+      live = after;
     }
-    liveMax = std::max(liveMax, pressure);
+    cost.perCopy = peak;
   }
-  return liveMax;
+  return cost;
 }
 
-FusionUnrollPlan
-computeFusionUnrollPlan(triton::gcu::ElementwiseFusionRegionOp op,
-                        unsigned vectorLength, unsigned maxBpe,
-                        unsigned tripCount, Value forcedPublishedValue) {
+// Element types used to pick the vector length. Keep this set identical to
+// ElementwiseFusionAnalysis (the lowering) so the admission plan computed here
+// and the plan used by the lowering agree:
+//   - an i1 input is dropped only when every user is a *last-dim* broadcast;
+//     dim0 broadcasts and any other i1 use request the vbool data-layout
+//     conversion, which counts i1 towards the bpe set;
+//   - i1 results are dropped only while that conversion is not needed.
+void collectFusionElementTypes(triton::gcu::ElementwiseFusionRegionOp op,
+                               unsigned &minBpe, unsigned &maxBpe,
+                               bool *needCvtVbool) {
+  DenseSet<Type> elementTypes;
+  Block *body = op.getBody();
+  bool needCvtVboolDataLayout = false;
+  for (BlockArgument arg : body->getArguments()) {
+    auto ty = dyn_cast<RankedTensorType>(arg.getType());
+    if (!ty)
+      continue;
+    Type elem = ty.getElementType();
+    if (elem.isInteger(1)) {
+      bool lastDimBroadcastOnly =
+          !arg.getUsers().empty() &&
+          llvm::all_of(arg.getUsers(), [](Operation *user) {
+            auto bcast = dyn_cast<triton::BroadcastOp>(user);
+            if (!bcast)
+              return false;
+            auto srcTy = bcast.getSrc().getType();
+            auto resTy = bcast.getType();
+            for (int i = 0; i < srcTy.getRank(); ++i)
+              if (srcTy.getDimSize(i) != resTy.getDimSize(i))
+                return i == srcTy.getRank() - 1;
+            return false;
+          });
+      if (lastDimBroadcastOnly)
+        continue;
+      needCvtVboolDataLayout = true;
+    }
+    elementTypes.insert(elem);
+  }
+  for (Value result : op.getResults()) {
+    if (auto ty = dyn_cast<RankedTensorType>(result.getType())) {
+      if (ty.getElementType().isInteger(1) && !needCvtVboolDataLayout)
+        continue;
+      elementTypes.insert(ty.getElementType());
+    }
+  }
+  for (Operation &o : body->without_terminator()) {
+    for (Value result : o.getResults()) {
+      auto ty = dyn_cast<RankedTensorType>(result.getType());
+      if (ty && !ty.getElementType().isInteger(1))
+        elementTypes.insert(ty.getElementType());
+    }
+  }
+  minBpe = 8;
+  maxBpe = 1;
+  for (Type elem : elementTypes) {
+    unsigned bpe = triton::gcu::getBpe(elem);
+    minBpe = std::min(minBpe, bpe);
+    maxBpe = std::max(maxBpe, bpe);
+  }
+  if (needCvtVbool)
+    *needCvtVbool = needCvtVboolDataLayout;
+}
+
+static std::optional<unsigned> getInplaceIndexAttr(Operation *op,
+                                                   StringRef name) {
+  auto attr = op->getAttrOfType<IntegerAttr>(name);
+  if (!attr || attr.getInt() < 0)
+    return std::nullopt;
+  return static_cast<unsigned>(attr.getInt());
+}
+
+// Mirrors ElementwiseFusionAnalysis::analyzeOutputs. The vector length is
+// approximated with the min-bpe width the analysis starts from (broadcast /
+// preferred-vector-length inflation is not modelled here).
+bool fusionOutputUsesAlloca(triton::gcu::ElementwiseFusionRegionOp op,
+                            unsigned resultIdx, ValueRemapFn remap) {
+  if (resultIdx >= op.getNumResults())
+    return false;
+  Value result = op.getResult(resultIdx);
+  auto ty = dyn_cast<RankedTensorType>(result.getType());
+  if (!ty)
+    return false;
+  bool needCvt = false;
+  unsigned minBpe = 8, maxBpe = 1;
+  collectFusionElementTypes(op, minBpe, maxBpe, &needCvt);
+  unsigned vectorLength = kOaccSizeInBytes / minBpe;
+  unsigned totalNumElems = getTotalElemsPerThread(ty);
+  unsigned tripCount = ceilDiv(totalNumElems, vectorLength);
+
+  // A result written straight into an L1 smem tile is the tile itself, which
+  // is shared memory, not OACC. This decision runs last in analyzeOutputs and
+  // overrides the ones below.
+  if (getDirectStoreTarget(op.getOperation(), resultIdx, vectorLength))
+    return false;
+  // In-place accumulator reuse writes the result into the reused input buffer
+  // (the dot accumulator's alloca).
+  auto reuseIn =
+      getInplaceIndexAttr(op.getOperation(), kAccReuseInplaceOperand);
+  auto reuseOut =
+      getInplaceIndexAttr(op.getOperation(), kAccReuseInplaceResult);
+  if (reuseIn && reuseOut && *reuseOut == resultIdx)
+    return true;
+  auto hinted = [&](StringRef name) {
+    return llvm::is_contained(getHintedResultIndices(op.getOperation(), name),
+                              resultIdx);
+  };
+  if (hinted(kTleResultInSmemTile))
+    return false;
+  if (hinted(kTleResultInAlloca))
+    return totalNumElems >= vectorLength &&
+           mlir::triton::gcu::canUseAllocaForValue(result, remap);
+  // Default decision: the small-shape / long-loop branch never derives
+  // useAlloca from the predicate, so those outputs are syncAllocOp buffers.
+  if (totalNumElems < vectorLength || tripCount > kLoopUnrollTimes)
+    return false;
+  if (ty.getElementType().isInteger(1))
+    return !needCvt;
+  return mlir::triton::gcu::canUseAllocaForValue(result, remap);
+}
+
+// Resolve a value live across the region to its OACC backing, or {} when it
+// holds none. Only an alloca maps to OACC (memref.alloc is DSM); a not-yet-
+// materialised tensor keeps its OACC value unless it is a dot staged in local
+// memory. Scalar values live in GPR.
+static Value oaccBacking(Value v, mlir::triton::gcu::ValueRemapFn remap) {
+  // Storage-affecting facts live on the original producer (a view aliases its
+  // source, a local dot accumulator goes to DSM); resolve those before the
+  // value is remapped to its converted buffer.
+  if (auto def = v.getDefiningOp()) {
+    if (mlir::triton::gcu::isZeroCopyOp(def))
+      return oaccBacking(def->getOperand(0), remap);
+    if (auto store = def->getAttrOfType<StringAttr>(kAccStore);
+        store && store.getValue() == kAccStoreLocal)
+      return {};
+  }
+  // Inspect the *converted* value: during the fusion lowering the block still
+  // holds the original ops, and only the rewriter mapping knows what an
+  // operand became (that is also what getAllocaInputValue expects).
+  if (remap)
+    if (Value mapped = remap(v))
+      v = mapped;
+  if (isa<MemRefType>(v.getType()))
+    return mlir::triton::gcu::getAllocaInputValue(v, remap);
+  if (!isa<RankedTensorType>(v.getType()))
+    return {};
+  // A fusion output that has not been materialised yet: predict its buffer
+  // with the same decision the lowering uses for outputDesc.useAlloca.
+  if (auto region = dyn_cast_or_null<triton::gcu::ElementwiseFusionRegionOp>(
+          v.getDefiningOp())) {
+    if (!fusionOutputUsesAlloca(region, cast<OpResult>(v).getResultNumber(),
+                                remap))
+      return {};
+  }
+  return v;
+}
+
+// OACC slices a backing value occupies: the real buffer size for an alloca,
+// the value's own width for a tensor that has not been lowered yet.
+static unsigned oaccBackingSlots(Value backing, unsigned vectorLength) {
+  if (auto memTy = dyn_cast<MemRefType>(backing.getType())) {
+    uint64_t bytes = memTy.getNumElements() * getBpe(memTy.getElementType());
+    return static_cast<unsigned>((bytes + kOaccSizeInBytes - 1) /
+                                 kOaccSizeInBytes);
+  }
+  return materializedValueSlots(backing.getType(), vectorLength);
+}
+
+// OACC held across the region by values that are not part of it: defined
+// earlier in the same block, still used after the region, and backed by an
+// OACC buffer (see oaccBacking). Values that resolve to the same buffer --
+// e.g. a view and its source -- are charged once. Region operands and the
+// accumulators already charged as reserved/enclosing are excluded by identity.
+static unsigned externalLiveOacc(triton::gcu::ElementwiseFusionRegionOp op,
+                                 unsigned vectorLength,
+                                 const llvm::SmallPtrSetImpl<Value> &skip,
+                                 const llvm::SmallPtrSetImpl<Value> &resident,
+                                 mlir::triton::gcu::ValueRemapFn remap) {
+  Block *block = op->getBlock();
+  if (!block)
+    return 0;
+  SmallVector<Value> candidates;
+  for (Operation &o : *block) {
+    if (&o == op)
+      break;
+    for (Value res : o.getResults())
+      if (!skip.contains(res) && !resident.contains(res) &&
+          !llvm::is_contained(op.getOperands(), res))
+        candidates.push_back(res);
+  }
+  unsigned total = 0;
+  llvm::SmallPtrSet<Value, 8> charged;
+  for (Value v : candidates) {
+    // The rewriter may already have replaced this value's uses; check both the
+    // original value and its converted replacement for a use after the region.
+    auto crossesRegion = [&](Value val) {
+      for (Operation *user : val.getUsers()) {
+        // Climb to the user's ancestor in the region's own block; a use nested
+        // in an op after the region still keeps the value alive across it.
+        Operation *ancestor = user;
+        while (ancestor && ancestor->getBlock() != block)
+          ancestor = ancestor->getParentOp();
+        if (ancestor && ancestor != op && op->isBeforeInBlock(ancestor))
+          return true;
+      }
+      return false;
+    };
+    bool crosses = crossesRegion(v);
+    if (!crosses && remap)
+      if (Value mapped = remap(v))
+        crosses = crossesRegion(mapped);
+    if (!crosses)
+      continue;
+    Value backing = oaccBacking(v, remap);
+    if (!backing || !charged.insert(backing).second)
+      continue;
+    total += oaccBackingSlots(backing, vectorLength);
+  }
+  return total;
+}
+
+FusionUnrollPlan computeFusionUnrollPlan(
+    triton::gcu::ElementwiseFusionRegionOp op, unsigned vectorLength,
+    unsigned maxBpe, unsigned tripCount, Value forcedPublishedValue,
+    llvm::function_ref<Value(Value)> remap, bool excludePublishedFromLive) {
   FusionUnrollPlan plan;
   plan.oaccPerValue = std::max(1u, (vectorLength * maxBpe) / kOaccSizeInBytes);
 
   // A dot operand with acc_store=none stays in OACC until this region consumes
-  // it (a 128x128 f32 accumulator = 128 of the per-slot 192 OACC), so charge
-  // it against the budget and pick the largest power-of-two unroll whose
-  // live-per-copy set still fits.
+  // it, so charge it against the budget.
   unsigned reservedOacc = 0;
   SmallPtrSet<Value, 4> countedAccs;
-  SmallPtrSet<Value, 4> publishedAccSet;
-  for (Value operand : op.getOperands()) {
+  // Values already charged as accumulators; the external-live scan skips them.
+  SmallPtrSet<Value, 4> residentVals;
+  // Inside the region a loop-carried accumulator appears as the block
+  // argument, so that is the value the live scan must exclude.
+  SmallPtrSet<Value, 4> liveExcluded;
+  SmallVector<PublishedAcc, 2> convertedAccs;
+  for (auto [operandIdx, operand] : llvm::enumerate(op.getOperands())) {
     if (!countedAccs.insert(operand).second)
       continue;
-    // A loop-carried accumulator reaches the region as the enclosing
-    // scf.for's result (dot result -> scf.yield -> for result); resolve it
-    // back to the yielded value so the reservation sees the dot.
+    // Resolve a loop-carried accumulator back to the value yielded by its
+    // enclosing scf.for so the reservation sees the dot.
     Value accValue = operand;
     if (auto res = dyn_cast<OpResult>(operand)) {
       if (auto forOp = dyn_cast<scf::ForOp>(res.getOwner());
           forOp && !forOp.getRegion().empty()) {
-        // The plan also runs mid-conversion, where a loop body may not have
-        // its terminator yet -- read the block tail instead of calling
-        // getTerminator() (which asserts in that state).
+        // Mid-conversion the body may lack a terminator; read the block tail
+        // instead of getTerminator(), which asserts.
         Block &body = forOp.getRegion().front();
         unsigned resultNo = res.getResultNumber();
         if (!body.empty())
           if (auto yield = dyn_cast<scf::YieldOp>(&body.back()))
             if (resultNo < yield.getNumOperands())
               accValue = yield.getOperand(resultNo);
+      } else if (forOp) {
+        // The loop was already rewritten by this pass, so its body (and the
+        // dot inside it) is gone while its result is still used here.
+        if (auto acc = findConvertedPublishedAcc(forOp, res.getResultNumber(),
+                                                 remap)) {
+          convertedAccs.push_back(*acc);
+          liveExcluded.insert(op.getBody()->getArgument(operandIdx));
+          residentVals.insert(operand);
+        }
       }
     }
     auto dotOp = dyn_cast_or_null<triton::DotOp>(accValue.getDefiningOp());
     if (!dotOp)
       continue;
-    // The annotator asks about a dot it is about to publish; at that point
-    // acc_store is still `local`, so it names the value to model it as if it
-    // were already published. The lowering does not pass this: by then the
-    // dot carries acc_store=none and is counted by the check below.
+    // The annotator models a dot it is about to publish, when acc_store is
+    // still `local`; the lowering sees acc_store=none and matches below.
     bool forcedPublished =
         forcedPublishedValue && operand == forcedPublishedValue;
     auto accStore = dotOp->getAttrOfType<StringAttr>(kAccStore);
@@ -4490,15 +5830,40 @@ computeFusionUnrollPlan(triton::gcu::ElementwiseFusionRegionOp op,
     auto accTy = dyn_cast<RankedTensorType>(dotOp.getResult().getType());
     if (!accTy)
       continue;
-    unsigned elems = getTotalElemsPerThread(accTy);
-    unsigned bpe = getBpe(accTy.getElementType());
-    reservedOacc +=
-        llvm::divideCeil(elems * bpe, static_cast<unsigned>(kOaccSizeInBytes));
-    ++plan.publishedAccs;
-    publishedAccSet.insert(operand);
+    // Charge the buffer createOaccAlloca will allocate, i.e. padded to
+    // GEMM_MIN_M x OACC_F32_LENGTH just like the converted path does.
+    unsigned accSlots = oaccSlotsForAccMemRef(accTy);
+    reservedOacc += accSlots;
+    // Exclude the body-visible value only for a confirmed accumulator, so
+    // ordinary loop-carried tensors stay in the live set.
+    liveExcluded.insert(op.getBody()->getArgument(operandIdx));
+    residentVals.insert(operand);
+    residentVals.insert(accValue);
   }
-  plan.reservedOacc = reservedOacc;
-  plan.livePerStep = computeFusionLivePerStep(op, publishedAccSet);
+
+  // The reconstruction path already recorded its exclusion using the region's
+  // own block argument.
+  if (!excludePublishedFromLive)
+    liveExcluded.clear();
+  // Auxiliary tensors live across the region occupy OACC while it runs unless
+  // staged through private memory.
+  auto identityRemap = [](Value v) { return v; };
+  mlir::triton::gcu::ValueRemapFn remapFn = remap;
+  if (!remapFn)
+    remapFn = identityRemap;
+  plan.externalLiveOacc =
+      externalLiveOacc(op, vectorLength, liveExcluded, residentVals, remapFn);
+  // Lowering-aware per-copy cost: values at their materialised width, block
+  // arguments born at entry, dying-operand reuse credited per the rule above.
+  FusionCopyCost copyCost =
+      computeFusionCopyCost(op, liveExcluded, vectorLength);
+  plan.oneCopy = copyCost.oneCopy;
+  plan.perCopy = copyCost.perCopy;
+  // Measured plateau: both calibrated regions stop growing at 7.3-7.9x their
+  // per-copy live peak (d_hidden 109/15, d_weight 118/15).
+  plan.pressureCap =
+      std::max(std::max(1u, kLoopUnrollTimes / 2) * copyCost.perCopy,
+               2 * copyCost.perCopy);
 
   // A single-warp program can address both banks (getOaccMaxNum doubles the
   // count); two such programs then occupy the two kernel slots, so one
@@ -4506,44 +5871,53 @@ computeFusionUnrollPlan(triton::gcu::ElementwiseFusionRegionOp op,
   int64_t oaccMax = getOaccMaxNum(op.getOperation());
   unsigned oaccSlots = getNumWarps(op.getOperation()) == 1 ? 2u : 1u;
   unsigned oaccBudget = static_cast<unsigned>(oaccMax / oaccSlots);
-  plan.freeOacc = reservedOacc < oaccBudget ? oaccBudget - reservedOacc : 1u;
+
+  // Reconstructed accumulators still occupy OACC while this region runs; how
+  // much that costs the unroll is decided by the fit below.
+  for (const PublishedAcc &acc : convertedAccs)
+    reservedOacc += acc.slots;
+
+  // Accumulators of *other* dots also stay in OACC across this region. They
+  // are already allocated, so they constrain packing rather than the unroll;
+  // folding them into the unroll fit cost far more (30 OACC spills at
+  // loopCnt=4 on d_weight) than the packing they displace.
+  unsigned enclosingOacc = enclosingResidentOacc(
+      op, liveExcluded, residentVals, [&](scf::ForOp loop, unsigned argNo) {
+        return llvm::any_of(convertedAccs, [&](const PublishedAcc &acc) {
+          return acc.loop == loop && acc.argNo == argNo;
+        });
+      });
+  plan.enclosingOacc = enclosingOacc;
+  plan.reservedOacc = reservedOacc;
+  plan.oaccBudget = oaccBudget;
+  unsigned usedOacc = reservedOacc + enclosingOacc;
+  unsigned freeOacc = usedOacc < oaccBudget ? oaccBudget - usedOacc : 1u;
 
   // A published accumulator reserves OACC in front of the unrolled live set.
-  // Fit the largest power-of-two unroll into what is left, capping the base at
-  // kLoopUnrollTimes/oaccPerValue.
+  // Fit the largest power-of-two unroll whose per-copy OACC cost still fits
+  // next to every accumulator that is resident here.
   unsigned unrollLimit = kLoopUnrollTimes;
   if (plan.oaccPerValue > 1 && reservedOacc > 0) {
     unsigned base = std::max(1u, kLoopUnrollTimes / plan.oaccPerValue);
-    unsigned liveCost = std::max(1u, plan.livePerStep) * plan.oaccPerValue;
-    unsigned fit = std::max(1u, plan.freeOacc / liveCost);
-    unrollLimit = std::max(std::min(base, pow2Floor(fit)),
-                           kLoopUnrollTimes / 2 / plan.oaccPerValue);
+    // The floor scales with the per-copy width: a flat kLoopUnrollTimes/4
+    // forced a 4-copy unroll that measured 16% slower than 2 at opv=4.
+    unsigned floorCnt = std::max(1u, kLoopUnrollTimes / 2 / plan.oaccPerValue);
+
+    // One copy keeps every value resident; each further copy adds the
+    // lowering's per-copy peak. Measured on d_hidden/d_weight (trip=16):
+    // copies 1/2/4/8/16 cost 37/51/78/103/109 and 52/66/93/118/128.
+    unsigned fit = 1;
+    for (unsigned n = kLoopUnrollTimes; n >= 1; --n)
+      if (computeFusionUnrollOacc(plan, n) <= freeOacc) {
+        fit = n;
+        break;
+      }
+    unrollLimit = std::max(std::min(base, pow2Floor(fit)), floorCnt);
   }
 
   plan.loopCnt = std::min(tripCount, unrollLimit);
+  plan.unrolledOacc = computeFusionUnrollOacc(plan, plan.loopCnt);
 
-  // Silicon sweep knob: force the per-region unroll (0/absent = keep the
-  // plan).  Used to chart loopCnt against OACC spills and wall time.
-  // if (std::getenv("TRITON_GCU_FUSION_PLAN_DEBUG"))
-  //   llvm::errs() << "[FUSION-PLAN] loopCnt=" << plan.loopCnt
-  //                << " (trip=" << tripCount << ", vl=" << vectorLength
-  //                << ", maxBpe=" << maxBpe << ", opv=" << plan.oaccPerValue
-  //                << ", live=" << plan.livePerStep
-  //                << ", pub=" << plan.publishedAccs
-  //                << ", reserved=" << plan.reservedOacc
-  //                << ", free=" << plan.freeOacc << ")\n";
-  // if (const char *forced = std::getenv("TRITON_GCU_FUSION_LOOPCNT")) {
-  //   unsigned forcedCnt = static_cast<unsigned>(std::atoi(forced));
-  //   if (forcedCnt > 0) {
-  //     plan.loopCnt = std::min(tripCount, forcedCnt);
-  //     llvm::errs() << "[FUSION-PLAN] forced loopCnt=" << plan.loopCnt
-  //                  << " (trip=" << tripCount << ", vl=" << vectorLength
-  //                  << ", maxBpe=" << maxBpe << ", opv=" << plan.oaccPerValue
-  //                  << ", live=" << plan.livePerStep
-  //                  << ", pub=" << plan.publishedAccs
-  //                  << ", reserved=" << plan.reservedOacc << ")\n";
-  //   }
-  // }
   return plan;
 }
 

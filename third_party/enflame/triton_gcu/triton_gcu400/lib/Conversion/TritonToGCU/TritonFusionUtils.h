@@ -14,8 +14,8 @@
  * limitations under the License.
  */
 
-#ifndef KURAMA_TRITON_TO_GCU_FUSIONOPUTILS_H
-#define KURAMA_TRITON_TO_GCU_FUSIONOPUTILS_H
+#ifndef KURAMA_TRITON_TO_GCU_TRITONFUSIONUTILS_H
+#define KURAMA_TRITON_TO_GCU_TRITONFUSIONUTILS_H
 
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Value.h"
@@ -30,6 +30,8 @@ using ValueRemapFn = llvm::function_ref<Value(Value)>;
 Value getAllocaInputValue(Value val, ValueRemapFn remapFn);
 
 bool canUseAllocaForValue(Value val, ValueRemapFn remapFn);
+
+std::optional<unsigned> inferPreferredVectorLength(Value value);
 
 /// True when `maskType` may be a histogram mask that lives in a private
 /// per-subthread stack buffer: one subthread owns every lane, so a private copy
@@ -47,4 +49,4 @@ bool canUseAllocaForVboolValue(Value val);
 } // namespace triton
 } // namespace mlir
 
-#endif // KURAMA_TRITON_TO_GCU_FUSIONOPUTILS_H
+#endif // KURAMA_TRITON_TO_GCU_TRITONFUSIONUTILS_H

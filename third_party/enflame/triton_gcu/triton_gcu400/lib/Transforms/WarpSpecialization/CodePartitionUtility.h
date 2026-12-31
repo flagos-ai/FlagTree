@@ -32,7 +32,7 @@ namespace tt = mlir::triton;
 namespace mlir::triton::gcu {
 
 //===----------------------------------------------------------------------===//
-// Channel and CommChannel struct
+// Channel struct
 //===----------------------------------------------------------------------===//
 
 /*
@@ -69,28 +69,6 @@ public:
   unsigned numBuffers;
   unsigned numWarps;
 };
-
-/*
- * CommChannel is a pair of producer and consumers.
- * producer is the task id of the producer.
- * consumers is a list of task ids of the consumers.
- * tokens is a map of task id to token.
- * producerBarrier is the barrier for the producer.
- * consumerBarriers is a map of task id to barrier.
- */
-struct CommChannel {
-  DenseMap<int, Value> tokens;
-  // Producer barrier is only needed when the producer op itself can update the
-  // barrier inline, such as the TMA load.
-  std::optional<Value> producerBarrier;
-  // Consumer barrier is only needed when the consumer op itself can update the
-  // barrier inline, such as the TCGen5MMAOp.
-  DenseMap<int, Value> consumerBarriers;
-};
-
-//===----------------------------------------------------------------------===//
-// Channel and CommChannel struct
-//===----------------------------------------------------------------------===//
 
 RankedTensorType getTensorType(Type loadType);
 

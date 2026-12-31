@@ -39,9 +39,10 @@ LogicalResult AllocBarrierOp::verify() {
 }
 
 LogicalResult AllocPipelineOp::verify() {
-  if (getPipeline().getType().getAddressSpace().getValue() !=
-      gcu::AddressSpace::Workgroup)
-    return emitOpError() << "only supports workgroup level";
+  auto space = getPipeline().getType().getAddressSpace().getValue();
+  if (space != gcu::AddressSpace::Workgroup &&
+      space != gcu::AddressSpace::Local)
+    return emitOpError() << "only supports workgroup or local level";
   PipelineType pipelineType = getPipeline().getType();
   if (pipelineType.getStageCount() <= 0 ||
       pipelineType.getProducerCount() <= 0 ||
@@ -734,6 +735,44 @@ LogicalResult MemRefToPtrOp::verify() {
   return success();
 }
 
+namespace {
+
+/// True when this matmul is compiled for sipbench 3.0 (gcu300).  The fused
+/// epilogue emits a convgen 3.0 wrapper and is only validated there; anything
+/// else, including a module with no target information, is unsupported.
+/// `--gcu-attach-target` records the arch in the IR, so no compile-time switch
+/// is needed -- test inputs declare `[#gcu.target<arch = "gcu300">]`.
+bool targetsSipbench30(Operation *op) {
+  auto module = op->getParentOfType<gpu::GPUModuleOp>();
+  if (!module)
+    return false;
+  std::optional<ArrayAttr> targets = module.getTargets();
+  if (!targets)
+    return false;
+  // Scan EVERY entry: only an explicit gcu300 target makes this true.  A module
+  // may carry several targets, so returning on the first one would answer for
+  // the wrong target.
+  for (Attribute attr : targets->getValue()) {
+    auto target = llvm::dyn_cast<GCUTargetAttr>(attr);
+    if (!target)
+      continue;
+    if (target.getArch().starts_with("gcu300"))
+      return true;
+  }
+  return false;
+}
+
+} // namespace
+
+//===----------------------------------------------------------------------===//
+// GCU300 MatMul epilogue validation.
+//
+// convgen accepts `elemws0... -> Activation -> elemws1...` with two limits that
+// support() does not check and conv_wrapper() turns into std::out_of_range:
+// four slot-consuming entries (legacy bias included) and four address-carrying
+// operands.  Enforcing them here keeps a bad epilogue away from the lowering.
+//===----------------------------------------------------------------------===//
+
 LogicalResult MatMulOp::verify() {
   MemRefType out = getOut().getType();
   MemRefType lhs = getLhs().getType();
@@ -750,6 +789,31 @@ LogicalResult MatMulOp::verify() {
            getLhs().getType().getShape()[0] != getRhs().getType().getShape()[0])
     return emitOpError() << "lhs[dim0=b, dim1=m, dim2=k] and rhs[dim0=b, "
                             "dim1=k, dim2=n] must have the same dim0";
+  // ---- weight layout (rhsColumnMajor) ------------------------------------
+  // The default weight layout is [K, N] (rhs is the right matrix of the
+  // product).  `rhsColumnMajor` declares the weight stored TRANSPOSED, as
+  // [N, K] -- convgen calls these "01CN" and "01NC" respectively (see
+  // LowerGpuOpsToGCUOps.cpp).  Only the declared case is checked here: a
+  // buffer that is [N, K] WITHOUT the attribute is left alone, because that is
+  // how the op has always been built and rejecting it would be a behaviour
+  // change for producers that never set the attribute.
+  if (getRhsColumnMajor() && out.hasStaticShape() && lhs.hasStaticShape() &&
+      rhs.hasStaticShape()) {
+    const bool batched = out.getRank() == 3;
+    ArrayRef<int64_t> outTail = out.getShape().drop_front(batched ? 1 : 0);
+    ArrayRef<int64_t> lhsTail = lhs.getShape().drop_front(batched ? 1 : 0);
+    ArrayRef<int64_t> rhsTail = rhs.getShape().drop_front(batched ? 1 : 0);
+    const int64_t k = lhsTail[1];
+    const int64_t n = outTail[1];
+    if (rhsTail[0] != n || rhsTail[1] != k)
+      return emitOpError()
+             << "rhs has shape [" << rhsTail[0] << ", " << rhsTail[1]
+             << "] but carries `rhsColumnMajor`, which declares an [N, K] = ["
+             << n << ", " << k << "] weight (K = " << k << ", N = " << n
+             << "); stored that way the buffer would be read transposed. Drop "
+                "`rhsColumnMajor` for a [K, N] weight";
+  }
+
   // add bias check
   if (getBias()) {
     if (getBias().getType().getShape()[0] != out.getShape()[0] ||
@@ -757,6 +821,254 @@ LogicalResult MatMulOp::verify() {
       return emitOpError() << "out and bias should have same shape!!!!";
     }
   }
+
+  // ---- fused epilogue validation ----------------------------------------
+  auto verifyEpilogue = [this]() -> LogicalResult {
+    // convgen has FOUR flat positional slots, filled by walking elemws0 then
+    // elemws1 (not statically split per group).  The Activation is a separate
+    // field and takes none.
+    constexpr unsigned kMaxEntries = 4;
+    // One asm input plus one scratch GPR per pointer.  TVLDQA takes its base
+    // from tar[TAR_pos][0], and all four TAR groups (lhs/rhs/elemw/out) stay
+    // live across the Co loop, so the slots cannot each own a group and every
+    // slot needs its own GPR accumulator: the last slot is one pointer short.
+    constexpr unsigned kMaxPointerOperands = kMaxEntries - 1;
+    /// True for codes that denote an Activation rather than an Add/Mul.
+    auto isActivationCode = [](MatmulEpilogueCode code) {
+      return code != MatmulEpilogueCode::Add && code != MatmulEpilogueCode::Mul;
+    };
+    MatMulOp &op = *this; // alias, not a copy: OpState holds only Operation*
+    std::optional<ArrayAttr> epilogues = op.getEpilogues();
+    // The generated getter unwraps DenseI32ArrayAttr to
+    // std::optional<ArrayRef<int>>.
+    auto segments = op.getEpilogueOperandSegments();
+    OperandRange dynOperands = op.getEpilogueOperands();
+
+    // ---- int8 input: rejected outright ------------------------------------
+    // convgen's INT8 path has no contract for a fused epilogue and every gap
+    // appears as silently wrong numbers.  Without one the matmul still lowers.
+    if (op.getLhs().getType().getElementType().isInteger(8)) {
+      if (epilogues || op.getBias())
+        return op.emitOpError()
+               << "an int8 matmul cannot carry a fused epilogue: convgen's "
+                  "INT32 data path has no complete contract for it (no "
+                  "INT32->float conversion, no tanh/gelu/sigmoid, and "
+                  "int8+legacy-bias does not link). Drop the epilogue/bias or "
+                  "use a float input dtype";
+      // The int8 path ends in INT32 and SIP3.0 has no INT32->FP32 conversion;
+      // such a kernel is generated and returns NaN, so only i8/i32 stores.
+      Type int8Out = op.getOut().getType().getElementType();
+      if (!int8Out.isInteger(8) && !int8Out.isInteger(32))
+        return op.emitOpError()
+               << "an int8 matmul with a " << int8Out
+               << " output needs an elementwise entry: the int8 data path ends "
+                  "in INT32 and INT32->"
+               << int8Out
+               << " is not a supported conversion (use an i8 or i32 output, or "
+                  "add an elementwise operand)";
+    }
+
+    if (!epilogues) {
+      if (segments)
+        return op.emitOpError(
+            "'epilogue_operand_segments' requires 'epilogues'");
+      if (!dynOperands.empty())
+        return op.emitOpError("'epilogue_operands' requires 'epilogues'");
+      return success();
+    }
+
+    if (!segments.has_value())
+      return op.emitOpError("'epilogues' requires 'epilogue_operand_segments'");
+
+    ArrayRef<Attribute> entries = epilogues->getValue();
+    ArrayRef<int> segs = *segments;
+
+    if (entries.size() != segs.size())
+      return op.emitOpError()
+             << "'epilogues' has " << entries.size()
+             << " entries but 'epilogue_operand_segments' has " << segs.size();
+
+    // The four-slot limit is not an entry count: it is checked after the loop
+    // on the entries that consume a slot (Add/Mul plus legacy bias), because
+    // counting the Activation wrongly rejects e.g. four entries plus one.
+
+    MemRefType outType = op.getOut().getType();
+    Type outElemType = outType.getElementType();
+    int64_t dynIdx = 0;
+    unsigned numActivations = 0;
+    // Everything except the Activation and the legacy bias; per_cube counts
+    // too -- a cube occupies a slot, it just carries no pointer.
+    unsigned slotEntriesNoBias = 0;
+
+    for (auto [i, entry] : llvm::enumerate(entries)) {
+      auto epilogue = dyn_cast<MatmulEpilogueAttr>(entry);
+      if (!epilogue)
+        return op.emitOpError() << "epilogue #" << i
+                                << " is not a #gcu.matmul_epilogue attribute";
+
+      MatmulEpilogueCode code = epilogue.getCode();
+      MatmulEpilogueMode mode = epilogue.getMode();
+      bool isActivation = isActivationCode(code);
+      int32_t segment = segs[i];
+
+      if (segment != 0 && segment != 1)
+        return op.emitOpError() << "epilogue #" << i << " has operand segment "
+                                << segment << ", only 0 or 1 is supported";
+
+      if (isActivation) {
+        ++numActivations;
+        // The generated kernel has one activation point, so a second one
+        // would be dropped silently.
+        if (numActivations > 1)
+          return op.emitOpError()
+                 << "epilogue #" << i << " is a second activation ("
+                 << stringifyMatmulEpilogueCode(code)
+                 << "); at most one activation is supported per matmul "
+                    "epilogue because the kernel holds a single actv_name";
+
+        if (mode != MatmulEpilogueMode::None)
+          return op.emitOpError() << "epilogue #" << i
+                                  << " is an activation and must use mode "
+                                     "'none'";
+        if (segment != 0)
+          return op.emitOpError() << "epilogue #" << i
+                                  << " is an activation and must not consume a "
+                                     "dynamic operand";
+      } else {
+        if (mode == MatmulEpilogueMode::None)
+          return op.emitOpError() << "epilogue #" << i
+                                  << " is an Add/Mul and needs a shape mode "
+                                     "(element/channel/tensor/cube)";
+      }
+
+      switch (mode) {
+      case MatmulEpilogueMode::Cube:
+        if (!epilogue.getScalar())
+          return op.emitOpError() << "epilogue #" << i
+                                  << " uses mode 'cube' but carries no scalar";
+        if (segment != 0)
+          return op.emitOpError() << "epilogue #" << i
+                                  << " uses mode 'cube' and must not consume a "
+                                     "dynamic operand";
+        // A cube occupies a slot (its C type stays `int` in conv_wrapper).
+        ++slotEntriesNoBias;
+        break;
+      case MatmulEpilogueMode::None:
+        break;
+      case MatmulEpilogueMode::Tensor:
+        return op.emitOpError()
+               << "epilogue #" << i
+               << " uses mode 'tensor', which GCU300's convgen cannot support!";
+
+      case MatmulEpilogueMode::Element:
+      case MatmulEpilogueMode::Channel: {
+        if (segment != 1)
+          return op.emitOpError()
+                 << "epilogue #" << i << " needs exactly one dynamic operand";
+        ++slotEntriesNoBias;
+        if (dynIdx >= static_cast<int64_t>(dynOperands.size()))
+          return op.emitOpError() << "epilogue #" << i
+                                  << " expects a dynamic operand but "
+                                     "'epilogue_operands' is exhausted";
+        auto operandType = dyn_cast<MemRefType>(dynOperands[dynIdx].getType());
+        if (!operandType)
+          return op.emitOpError()
+                 << "epilogue operand #" << dynIdx << " must be a memref";
+        // TODO(mixed-precision-operand): needs the operand buffer laid out with
+        // convgen's conv-output tiling; then relax to what support() accepts.
+        Type operandElem = operandType.getElementType();
+        if (operandElem != outElemType)
+          return op.emitOpError()
+                 << "epilogue operand #" << dynIdx
+                 << " element type must match the matmul output element type ("
+                 << outElemType
+                 << "); a mixed-precision operand needs convgen's tiled "
+                    "operand layout, which this lowering does not emit yet";
+
+        ArrayRef<int64_t> outShape = outType.getShape();
+        ArrayRef<int64_t> opShape = operandType.getShape();
+        switch (mode) {
+        case MatmulEpilogueMode::Element:
+          if (opShape != outShape)
+            return op.emitOpError()
+                   << "epilogue operand #" << dynIdx
+                   << " uses mode 'element' and must have the matmul output "
+                      "shape";
+          break;
+        case MatmulEpilogueMode::Channel:
+          if (operandType.getRank() != 1 || opShape[0] != outShape[1])
+            return op.emitOpError()
+                   << "epilogue operand #" << dynIdx
+                   << " uses mode 'channel' and must be a 1-D memref of length "
+                   << outShape[1];
+          break;
+        default:
+          break;
+        }
+        ++dynIdx;
+        break;
+      }
+      }
+    }
+
+    unsigned slotEntries = slotEntriesNoBias + (op.getBias() ? 1u : 0u);
+    if (slotEntries > kMaxEntries)
+      return op.emitOpError()
+             << "at most " << kMaxEntries
+             << " slot-consuming epilogue entries are supported (Add/Mul and "
+                "legacy bias share the four kernel slots; the activation has "
+                "no "
+                "slot), got "
+             << slotEntries;
+
+    unsigned pointerEntries =
+        static_cast<unsigned>(dynIdx) + (op.getBias() ? 1u : 0u);
+    if (pointerEntries > kMaxPointerOperands)
+      return op.emitOpError()
+             << "at most " << kMaxPointerOperands
+             << " pointer epilogue operands are supported on sipbench 3.0 "
+                "(gcu300), got "
+             << pointerEntries
+             << ": each one costs an asm input plus a dedicated scratch "
+                "register, and the wrap needs more GPRs than the file has. "
+                "Use at most three operands, or stage the DTE with "
+                "gcu.memcpy_async, which needs fewer caller registers "
+                "(measured exact)";
+
+    if (dynIdx != static_cast<int64_t>(dynOperands.size()))
+      return op.emitOpError() << "'epilogue_operands' has "
+                              << dynOperands.size() << " operands but the "
+                              << "segments consume " << dynIdx;
+
+    // ---- GCU300 convgen shape contract -------------------------------------
+    // The fused path is a static, 2-D matmul-as-conv specialisation: the sizes
+    // are baked into the generated function symbol and instruction stream.
+    if (outType.getRank() != 2)
+      return op.emitOpError(
+          "a fused matmul epilogue requires a rank-2 output on GCU300");
+    if (!outType.hasStaticShape() || !op.getLhs().getType().hasStaticShape() ||
+        !op.getRhs().getType().hasStaticShape())
+      return op.emitOpError(
+          "a fused matmul epilogue requires static M/N/K on GCU300");
+
+    // ---- storage dtype contract -------------------------------------------
+    // convgen stores S8 / BF16 / FP16 / EF32 / FP32 only; i32 is not a store
+    // type even though SIP3.0 lists an INT32->INT32 bypass.
+    if (!outElemType.isF32() && !outElemType.isF16() && !outElemType.isBF16() &&
+        !outElemType.isInteger(8))
+      return op.emitOpError()
+             << "a fused matmul epilogue requires an output element type of "
+                "f32, f16, bf16 or i8 on GCU300 (convgen does not accept i32 "
+                "as a store type), got "
+             << outElemType;
+
+    return success();
+  };
+  // Every rule above describes the convgen fused path, which is gcu300-only
+  // (sipbench 3.0's wrapper, not validated on a newer generator).  Elsewhere
+  // only the pre-epilogue verification applies.
+  if (targetsSipbench30(*this))
+    return verifyEpilogue();
   return success();
 }
 

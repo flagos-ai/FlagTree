@@ -226,19 +226,30 @@ SmallVector<Value, 4> getWarpIds(OpBuilder &builder, Location loc, Type type) {
         sliceDims.push_back(curSliceDim);
         parent = innerSliceEnc.getParent();
       }
-      if (!isa<triton::gpu::BlockedEncodingAttr>(parent)) {
+      size_t rank = outShape.size();
+      SmallVector<unsigned> sizePerThread(rank, 1);
+      SmallVector<unsigned> warpsPerCTA;
+      SmallVector<unsigned> threadsPerWarp;
+      SmallVector<int64_t> shapePerCTA;
+      if (auto blockEncParent =
+              dyn_cast<triton::gpu::BlockedEncodingAttr>(parent)) {
+        warpsPerCTA = SmallVector<unsigned>(blockEncParent.getWarpsPerCTA());
+        threadsPerWarp =
+            SmallVector<unsigned>(blockEncParent.getThreadsPerWarp());
+        shapePerCTA = triton::gpu::getShapePerCTA(blockEncParent, outShape);
+      } else if (auto linearEncParent =
+                     dyn_cast<triton::gpu::LinearEncodingAttr>(parent)) {
+        warpsPerCTA = SmallVector<unsigned>(linearEncParent.getWarpsPerCTA());
+        threadsPerWarp =
+            SmallVector<unsigned>(linearEncParent.getThreadsPerWarp());
+        shapePerCTA = triton::gpu::getShapePerCTA(linearEncParent, outShape);
+      } else {
         llvm::report_fatal_error("[Error] bad slice layout parent");
         assert(false && "bad slice layout parent");
         return warpIds;
       }
-      auto blockEncParent = dyn_cast<triton::gpu::BlockedEncodingAttr>(parent);
-      size_t rank = outShape.size();
-      SmallVector<unsigned> sizePerThread(rank, 1);
-      auto warpsPerCTA = blockEncParent.getWarpsPerCTA();
-      auto threadsPerWarp = blockEncParent.getThreadsPerWarp();
-      auto shapePerCTA = triton::gpu::getShapePerCTA(blockEncParent, outShape);
       assert(rank == sizePerThread.size() &&
-             "unexpected rank in BlockedEncodingAttr::getElemsPerThread");
+             "unexpected rank in SliceEncodingAttr::getWarpIds");
       SmallVector<unsigned> parentElemsPerThread(rank);
       for (size_t i = 0; i < rank; ++i) {
         unsigned t = sizePerThread[i] * threadsPerWarp[i] * warpsPerCTA[i];

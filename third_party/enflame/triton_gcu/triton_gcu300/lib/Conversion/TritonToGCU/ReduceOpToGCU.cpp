@@ -1481,6 +1481,8 @@ private:
                                    int64_t reduceAxis) const {
     auto loc = op.getLoc();
     if (reduceDims[reduceAxis] == 1) {
+      // scalar copies must observe prior vector writes to local memory.
+      rewriter.create<gcu::MFenceOp>(loc, gcu::MFenceType::Local);
       for (auto [input, output] : llvm::zip(inputs, outputs)) {
         rewriter.create<memref::CopyOp>(loc, input, output);
       }

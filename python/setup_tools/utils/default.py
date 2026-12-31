@@ -65,7 +65,8 @@ class FlagCXRegistrar:
 
     def _get_flagcx_wheel_path(self):
         spec = PathFinder.find_spec("flagcx", sys.path)
-        return Path(spec.origin).parent if spec is not None else None
+        # A namespace package has no origin; treat it like "not installed".
+        return Path(spec.origin).parent if spec is not None and spec.origin else None
 
     def _is_cache_available(self):
         ENVS = ("FLAGCX_CACHE", "DIST_CACHE")

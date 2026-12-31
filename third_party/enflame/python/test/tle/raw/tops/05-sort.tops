@@ -1,0 +1,37 @@
+/**
+ * Copyright 2025-2026 Enflame. All Rights Reserved.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+// The device unit of the radix sort: the stable group rank (S2a count, S2c
+// rank + scatter).
+//
+// The device code is shared, so it lives in `stable_rank.h.inc` (same
+// directory) together with its Chinese contract: semantics, ABI, usage and
+// limits.  This translation unit only pins the copies
+// the tutorial compiles, so another kernel can reuse a unit by including the
+// same file instead of copying it.
+//
+// The shared file is `.h.inc`, not `.tops`: cpplint rejects including a `.tops`
+// from another file, and the repo already uses `.h.inc` for included device
+// fragments (`gcu_compiler/kernels/builtins_*.h.inc`).  Only the entry
+// translation unit the dialect is declared on has to keep the `.tops` suffix.
+//
+// The include is resolved with `-I<this directory>` (the `.tops` source is
+// compiled from a temporary copy, so the compiler cannot infer it).  The
+// deferred dialect handle in `05-sort.py` also lists `stable_rank.h.inc` in
+// `extra_source_files`, which puts its content into the Triton cache key:
+// editing the shared code invalidates the kernel cache.
+
+#include "stable_rank.h.inc"
