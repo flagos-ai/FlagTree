@@ -984,3 +984,5 @@ handle_flagtree_backend()
 
 # Trident: exported here so that setup.py and the tests share one entry point.
 # Imported last: the backend configuration it reads is resolved above.
+# F401 is suppressed: the import is the export, setup.py reads it off this module.
+from .trident_setup import TridentSetup  # noqa: E402, F401
