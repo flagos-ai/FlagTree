@@ -24,6 +24,8 @@ option(TRITON_BUILD_PROTON "Build the Triton Proton profiler" ${FLAGTREE_DEFAULT
 option(TRITON_BUILD_UT "Build C++ Triton Unit Tests" ${FLAGTREE_DEFAULT_OPTION})
 # FlagPrism: configure the external profiler/debugger in the options module.
 flagtree_configure_flagprism()
+# Trident: configure after TRITON_BUILD_PYTHON_MODULE, which it checks.
+flagtree_configure_trident()
 
 option(TRITON_BUILD_WITH_CCACHE "Build with ccache (if available)" ON)
 set(TRITON_CODEGEN_BACKENDS "" CACHE STRING "Enable different codegen backends")
@@ -211,6 +213,8 @@ if(TRITON_BUILD_PYTHON_MODULE)
 
   # FlagPrism: register component targets before backend codegen captures TRITON_LIBS.
   flagtree_add_flagprism_components()
+  # Trident: a separate CMake project, not part of this build graph's libraries.
+  flagtree_add_trident_components()
   flagtree_configure_flir_dependency()
   flagtree_configure_ascend_npu_ir_dependency()
 
@@ -342,6 +346,8 @@ if(TRITON_BUILD_PYTHON_MODULE)
   # Link triton with its dependencies
   target_link_libraries(triton PUBLIC ${TRITON_LIBRARIES})  # flagtree: PUBLIC
   flagtree_configure_backend_triton_target(triton)
+  # Trident: its results are packaged alongside the Python module.
+  flagtree_add_trident_dependency()
   if(WIN32)
     target_link_libraries(triton PRIVATE ${CMAKE_DL_LIBS})
     set_target_properties(triton PROPERTIES SUFFIX ".pyd")

@@ -21,4 +21,9 @@ prune python/triton/language/extra/*
 prune python/triton/profiler
 prune third_party/flagmega
 exclude python/triton/spec/*
+# Trident's Python sources sit behind a tracked link below python/flagtree.
+# Whether they are shipped depends on TRITON_BUILD_TRIDENT, which a static
+# manifest cannot express, so they are left out here and provided through the
+# package list (python/setup_tools/trident_setup.py) when Trident is built.
+prune python/flagtree/trident
 global-exclude *.py[cod]
