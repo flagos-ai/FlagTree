@@ -171,21 +171,9 @@ jobs:
             fi
           done
           if [[ -z "$compiler" ]]; then
-            mkdir "$workdir/lists" "$workdir/debs" "$workdir/root"
-            apt_options=(-o "Dir::State::lists=$workdir/lists" -o Acquire::Retries=2)
-            apt-get "${apt_options[@]}" update
-            (
-              cd "$workdir/debs"
-              apt-get "${apt_options[@]}" download g++-12 gcc-12 cpp-12 libgcc-12-dev libstdc++-12-dev libgcc-s1 libstdc++6
-              for package in ./*.deb; do dpkg-deb -x "$package" "$workdir/root"; done
-            )
-            compiler="$workdir/root/usr/bin/g++-12"
-            compiler_lib="$workdir/root/usr/lib/$("$compiler" -dumpmachine)"
-            export LD_LIBRARY_PATH="$compiler_lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-            printf 'FLAGMEGA_HOST_CXX_LIB=%s\n' "$compiler_lib" >> "$GITHUB_ENV"
+            echo "::error::FlagMega FTT tests require a C++20 compiler with x86 _Float16 support."
+            exit 1
           fi
-          "$compiler" -std=c++20 "$workdir/probe.cpp" -o "$workdir/probe"
-          "$workdir/probe"
           "$compiler" --version | head -1
           for name in c++ g++; do
             printf '#!/usr/bin/env bash\nexec %q "$@"\n' "$compiler" > "$workdir/bin/$name"
@@ -296,9 +284,6 @@ jobs:
           cpu_environment=("$GPU_ENV_VAR=")
           if [[ -n "${FLAGMEGA_HOST_CXX_BIN:-}" ]]; then
             cpu_environment+=("PATH=$FLAGMEGA_HOST_CXX_BIN:$PATH")
-          fi
-          if [[ -n "${FLAGMEGA_HOST_CXX_LIB:-}" ]]; then
-            cpu_environment+=("LD_LIBRARY_PATH=$FLAGMEGA_HOST_CXX_LIB${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}")
           fi
           env "${cpu_environment[@]}" python3 -m pytest "${tests[@]}" \
             -n 32 --dist worksteal -m 'not gpu and not multi_gpu' &
