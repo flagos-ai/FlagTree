@@ -5993,6 +5993,29 @@ struct TritonXPULegalizePass
   void runOnOperation() override {
     mlir::ModuleOp m = getOperation();
 
+    // Fold singleton indices on the broadcast path before classifying chains.
+    // A direct user (e.g. a scan's address or mask) still needs make_range
+    // to select the owning core. Both paths can share the same range.
+    m.walk([&](triton::MakeRangeOp range) {
+      if (range.getEnd() - range.getStart() != 1)
+        return;
+      OpBuilder builder(range);
+      Value constant;
+      for (OpOperand &use : llvm::make_early_inc_range(range->getUses())) {
+        if (!isa<triton::ExpandDimsOp, triton::xpu::BroadcastOp>(
+                use.getOwner()))
+          continue;
+        if (!constant) {
+          auto value = DenseElementsAttr::get(
+              range.getType(), builder.getI32IntegerAttr(range.getStart()));
+          constant = builder.create<arith::ConstantOp>(range.getLoc(), value);
+        }
+        use.set(constant);
+      }
+      if (range->use_empty())
+        range.erase();
+    });
+
     // Collect the SM2GM pointer/length def-chain. SM2GM (shared-memory to
     // global-memory) writes are single-core (core 0 only), so their address
     // computation must be excluded from the multi-core slicing loop and hoisted
