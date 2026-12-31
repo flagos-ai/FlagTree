@@ -9,7 +9,11 @@ namespace mlir {
 
 namespace triton::HCU {
 constexpr char AttrBypassLDS[] = "hcug.bypass_lds_load";
-}
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+constexpr char AttrPipelinedLoadDist[] = "hcug.pipelined_load_dist";
+constexpr char AttrScheduledLoads[] = "hcug.has_scheduled_loads";
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
+} // namespace triton::HCU
 
 // This function will
 // - deserialize schedule and numStages from IR.
@@ -57,6 +61,12 @@ enum SchedType {
 
 using Clusters = std::array<triton::CoarseSchedule::Cluster, SCHED_SIZE>;
 using Stages = std::array<int, SCHED_SIZE>;
+
+// Keep ScheduleLoops and LowerLoops aligned on stage stride so
+// maxDist * step < numStages - 1 for every valid (numStages, maxDist).
+inline int computeLoadStageStep(int numStages, int maxDist) {
+  return std::max(1, (numStages - 1) / (maxDist + 1));
+}
 } // namespace SingleDotSchedule
 
 namespace ChainedDotSchedule {

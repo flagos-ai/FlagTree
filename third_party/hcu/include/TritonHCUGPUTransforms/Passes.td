@@ -17,8 +17,34 @@ def TritonHCUGPUScheduleLoops : Pass<"tritonhcugpu-schedule-loops", "mlir::Modul
     Option<"numStages", "num_stages",
            "int32_t", /*default*/"2",
            "Number of Pipeline stages">
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+    , Option<"prefetchIndexLoads", "prefetch_index_loads",
+             "bool", /*default*/"true",
+             "Prefetch index loads of indirect loads too; when false, index "
+             "loads stay synchronous and data loads get full num_stages - 1 depth">
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
   ];
 }
+
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+def TritonHCUGPUMergeDuplicateLoads : Pass<"tritonhcugpu-merge-duplicate-loads", "mlir::ModuleOp"> {
+  let summary = "Merge scheduled loop loads that differ only in their layout";
+
+  let description = [{
+    Runs after tritonhcugpu-schedule-loops and before tritonhcugpu-pipeline.
+    Merges register loads in a loop body with equivalent pointers, masks,
+    other values, and attributes when no global write intervenes.
+  }];
+
+  let dependentDialects = ["mlir::triton::gpu::TritonGPUDialect"];
+
+  let options = [
+    Option<"mode", "mode", "std::string", /*default*/"\"all\"",
+           "all: merge only when every copy is scheduled; "
+           "any: also merge groups mixing scheduled and synchronous copies">
+  ];
+}
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
 
 def TritonHCUGPUPipeline : Pass<"tritonhcugpu-pipeline", "mlir::ModuleOp"> {
   let summary = "pipeline";

@@ -100,8 +100,29 @@ void init_triton_hcu_passes_ttgpuir(py::module &&m) {
   ADD_PASS_WRAPPER_0("add_fold_true_cmpi", mlir::createTritonHCUFoldTrueCmpI);
   ADD_PASS_OPTION_WRAPPER_1("add_block_pingpong",
                             mlir::createTritonHCUGPUBlockPingpong, int32_t);
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+  m.def(
+      "add_schedule_loops",
+      [](mlir::PassManager &pm, int numStages, bool prefetchIndexLoads) {
+        mlir::TritonHCUGPUScheduleLoopsOptions options;
+        options.numStages = numStages;
+        options.prefetchIndexLoads = prefetchIndexLoads;
+        pm.addPass(mlir::createTritonHCUGPUScheduleLoops(options));
+      },
+      py::arg("pm"), py::arg("num_stages"),
+      py::arg("prefetch_index_loads") = true);
+  m.def(
+      "add_merge_duplicate_loads",
+      [](mlir::PassManager &pm, const std::string &mode) {
+        mlir::TritonHCUGPUMergeDuplicateLoadsOptions options;
+        options.mode = mode;
+        pm.addPass(mlir::createTritonHCUGPUMergeDuplicateLoads(options));
+      },
+      py::arg("pm"), py::arg("mode") = "all");
+#else  // __FLAGTREE_PIPELINE_ENHANCE__
   ADD_PASS_OPTION_WRAPPER_1("add_schedule_loops",
                             mlir::createTritonHCUGPUScheduleLoops, int);
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
   ADD_PASS_OPTION_WRAPPER_2("add_pipeline", mlir::createTritonHCUGPUPipeline,
                             bool, bool);
   ADD_PASS_OPTION_WRAPPER_1("add_coalesce_async_copy",

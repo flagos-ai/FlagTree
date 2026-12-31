@@ -1,16 +1,29 @@
 #include "TritonHCUGPUTransforms/Passes.h"
 #include "mlir/Analysis/SliceAnalysis.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/LLVMIR/ROCDLDialect.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/IRMapping.h"
+#include "mlir/IR/TypeUtilities.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassManager.h"
 #include "third_party/hcu/include/Dialect/TritonHCUGPU/IR/Dialect.h"
+#include "triton/Analysis/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
+#include "triton/Dialect/TritonGPU/Transforms/PipeliningUtility.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
+#include "triton/Tools/LayoutUtils.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/TypeSwitch.h"
+#include <array>
+#include <functional>
+#include <sstream>
 
 #define DEBUG_TYPE "tritonhcugpu-block-pingpong"
 #define DBGS() (llvm::dbgs() << "[" DEBUG_TYPE "]: ")
@@ -25,6 +38,337 @@ namespace mlir {
 #include "TritonHCUGPUTransforms/Passes.h.inc"
 
 namespace {
+
+bool maySynchronize(Operation *op) {
+  if (isa<gpu::BarrierOp, ttg::LocalBarrierOp, ROCDL::SBarrierOp,
+          ROCDL::BarrierOp, tt::hcugpu::CondBarrierOp,
+          tt::hcugpu::InitBarrierOp, tt::hcugpu::WaitBarrierOp,
+          tt::hcugpu::ArriveBarrierOp, tt::hcugpu::AsyncCopyMbarrierArriveOp,
+          tt::ScanOp, tt::HistogramOp, tt::GatherOp, tt::CallOp, tt::AssertOp,
+          tt::ElementwiseInlineAsmOp, LLVM::InlineAsmOp, tt::AtomicRMWOp,
+          tt::AtomicCASOp, tt::hcugpu::BufferAtomicRMWOp,
+          tt::hcugpu::BufferAtomicCASOp, tt::hcugpu::AsyncWaitOp,
+          tt::hcugpu::BufferStoreLdsOp, ttg::LocalAllocOp, ttg::AsyncWaitOp>(
+          op) ||
+      (op->getDialect() && op->getDialect()->getNamespace() == "tle"))
+    return true;
+  if (isa<ttg::LocalLoadOp>(op) && op->hasAttr("tle.explicit_async_loop_load"))
+    return true;
+  if (auto reduce = dyn_cast<tt::ReduceOp>(op))
+    return !ReduceOpHelper(reduce).isWarpSynchronous();
+  // Even warp-synchronous scratch accesses can require a CTA barrier
+  // after OptimizeLDSUsage or during MembarAnalysis.
+  if (auto cvt = dyn_cast<ttg::ConvertLayoutOp>(op))
+    return cvtNeedsSharedMemory(cvt.getSrc().getType(), cvt.getType());
+  return false;
+}
+
+// Pointer accesses can alias LDS without declaring a shared-memory effect.
+bool hasNonGlobalPointerMemoryEffect(Operation *op) {
+  return isa<MemoryEffectOpInterface>(op) &&
+         llvm::any_of(op->getOperandTypes(), [](Type type) {
+           auto ptr = dyn_cast<tt::PointerType>(getElementTypeOrSelf(type));
+           return ptr && ptr.getAddressSpace() != 1;
+         });
+}
+
+// An extra CTA barrier would pair different synchronization points across
+// warp groups. Only waits at planned cluster boundaries are safe.
+bool hasCrossWarpSyncOp(scf::ForOp forOp,
+                        const DenseSet<Operation *> &allowedAsyncWaits = {}) {
+  auto result = forOp.getBody()->walk([&](Operation *op) -> WalkResult {
+    if (isa<ttg::AsyncWaitOp>(op) && allowedAsyncWaits.contains(op))
+      return WalkResult::advance();
+    if (maySynchronize(op) || hasNonGlobalPointerMemoryEffect(op))
+      return WalkResult::interrupt();
+    return WalkResult::advance();
+  });
+  return result.wasInterrupted();
+}
+
+bool getSharedMemoryRoots(Value value, DenseSet<Value> &roots) {
+  SmallVector<Value> pending{value};
+  DenseSet<Value> visited;
+  while (!pending.empty()) {
+    Value v = pending.pop_back_val();
+    if (!visited.insert(v).second)
+      continue;
+    if (auto arg = dyn_cast<BlockArgument>(v)) {
+      auto loop = dyn_cast<scf::ForOp>(arg.getOwner()->getParentOp());
+      if (!loop || arg.getArgNumber() < loop.getNumInductionVars())
+        return false;
+      unsigned idx = arg.getArgNumber() - loop.getNumInductionVars();
+      auto *yield = loop.getBody()->getTerminator();
+      if (idx >= loop.getInitArgs().size() || idx >= yield->getNumOperands())
+        return false;
+      pending.push_back(loop.getInitArgs()[idx]);
+      pending.push_back(yield->getOperand(idx));
+    } else if (v.getDefiningOp<ttg::LocalAllocOp>()) {
+      roots.insert(v);
+    } else if (auto *def = v.getDefiningOp();
+               isa_and_nonnull<ttg::MemDescIndexOp, ttg::MemDescSubsliceOp,
+                               ttg::MemDescTransOp, ttg::MemDescReinterpretOp>(
+                   def)) {
+      pending.push_back(def->getOperand(0));
+    } else {
+      return false;
+    }
+  }
+  return !roots.empty();
+}
+
+bool hasSafeChainedDotSharedMemSchedule(scf::ForOp forOp,
+                                        ArrayRef<tt::DotOp> dotOps,
+                                        ArrayRef<Operation *> starts) {
+  // Each compute interval overlaps both memory intervals across warp groups.
+  // Membar splits before a store or after a wait, but not at s_barrier.
+  auto segmentStart = [](Operation *op) {
+    return isa<ttg::AsyncWaitOp>(op) ? op->getNextNode() : op;
+  };
+  auto *memStart0 = segmentStart(starts[0]);
+  auto *memStart1 = segmentStart(starts[1]);
+  DenseSet<Value> reads[2], writes[2];
+  SmallVector<std::pair<ttg::AsyncCopyGlobalToLocalOp, DenseSet<Value>>>
+      asyncWrites[2];
+  SmallVector<std::pair<ttg::LocalLoadOp, DenseSet<Value>>> localReads[2];
+  auto result = forOp.getBody()->walk([&](Operation *op) -> WalkResult {
+    auto iface = dyn_cast<MemoryEffectOpInterface>(op);
+    if (!iface)
+      return WalkResult::advance();
+    SmallVector<MemoryEffects::EffectInstance> effects;
+    iface.getEffectsOnResource(ttg::SharedMemory::get(), effects);
+    auto inInterval = [&](Operation *begin, Operation *end) {
+      return !op->isBeforeInBlock(begin) && op->isBeforeInBlock(end);
+    };
+    for (auto &effect : effects) {
+      if (!isa<MemoryEffects::Read, MemoryEffects::Write>(effect.getEffect()))
+        continue;
+      DenseSet<Value> roots;
+      if (op->getBlock() != forOp.getBody() ||
+          inInterval(dotOps[0], memStart0) ||
+          inInterval(dotOps[1], memStart1) || !effect.getValue() ||
+          !getSharedMemoryRoots(effect.getValue(), roots))
+        return WalkResult::interrupt();
+      unsigned segment = inInterval(memStart0, dotOps[1]) ? 0 : 1;
+      for (Value root : roots) {
+        if (writes[segment].contains(root))
+          return WalkResult::interrupt();
+        if (isa<MemoryEffects::Write>(effect.getEffect())) {
+          if (reads[segment].contains(root))
+            return WalkResult::interrupt();
+          writes[segment].insert(root);
+        } else {
+          reads[segment].insert(root);
+        }
+      }
+      if (auto copy = dyn_cast<ttg::AsyncCopyGlobalToLocalOp>(op))
+        asyncWrites[segment].emplace_back(copy, std::move(roots));
+      else if (auto load = dyn_cast<ttg::LocalLoadOp>(op))
+        localReads[segment].emplace_back(load, std::move(roots));
+    }
+    return WalkResult::advance();
+  });
+  if (result.wasInterrupted())
+    return false;
+
+  // Cross-segment async RAW is safe only when copy advances an N>=2 ring slot
+  // while load reads the previous slot after waiting on its carried commit
+  // token.
+  auto *yield = forOp.getBody()->getTerminator();
+  auto getConstInt = [](Value v) -> std::optional<int64_t> {
+    if (auto cst = v.getDefiningOp<arith::ConstantOp>())
+      if (auto intAttr = dyn_cast<IntegerAttr>(cst.getValue()))
+        return intAttr.getInt();
+    return std::nullopt;
+  };
+  auto matchAddOneOfIterArg = [&](Value v, BlockArgument &arg) -> bool {
+    auto add = v.getDefiningOp<arith::AddIOp>();
+    if (!add || add->getBlock() != forOp.getBody())
+      return false;
+    auto checkPair = [&](Value lhs, Value rhs) {
+      auto ba = dyn_cast<BlockArgument>(lhs);
+      auto c = getConstInt(rhs);
+      if (ba && ba.getOwner() == forOp.getBody() &&
+          ba.getArgNumber() >= forOp.getNumInductionVars() && c && *c == 1) {
+        arg = ba;
+        return true;
+      }
+      return false;
+    };
+    return checkPair(add.getLhs(), add.getRhs()) ||
+           checkPair(add.getRhs(), add.getLhs());
+  };
+  auto matchRotatingRingStep = [&](Value writeIdx, int64_t numBuffers,
+                                   BlockArgument &prevIdxArg) -> bool {
+    if (numBuffers < 2)
+      return false;
+    Operation *def = writeIdx.getDefiningOp();
+    if (!def || def->getBlock() != forOp.getBody())
+      return false;
+    bool matched = false;
+    if (auto sel = dyn_cast<arith::SelectOp>(def)) {
+      auto cmp = sel.getCondition().getDefiningOp<arith::CmpIOp>();
+      if (cmp && cmp->getBlock() == forOp.getBody()) {
+        auto pred = cmp.getPredicate();
+        auto cN = getConstInt(cmp.getRhs());
+        auto cTrue = getConstInt(sel.getTrueValue());
+        auto cFalse = getConstInt(sel.getFalseValue());
+        if (cN && *cN == numBuffers) {
+          if ((pred == arith::CmpIPredicate::slt ||
+               pred == arith::CmpIPredicate::ult ||
+               pred == arith::CmpIPredicate::ne) &&
+              sel.getTrueValue() == cmp.getLhs() && cFalse && *cFalse == 0) {
+            matched = matchAddOneOfIterArg(cmp.getLhs(), prevIdxArg);
+          } else if ((pred == arith::CmpIPredicate::sge ||
+                      pred == arith::CmpIPredicate::uge ||
+                      pred == arith::CmpIPredicate::eq) &&
+                     sel.getFalseValue() == cmp.getLhs() && cTrue &&
+                     *cTrue == 0) {
+            matched = matchAddOneOfIterArg(cmp.getLhs(), prevIdxArg);
+          }
+        }
+      }
+    } else if (auto remS = dyn_cast<arith::RemSIOp>(def)) {
+      auto cN = getConstInt(remS.getRhs());
+      if (cN && *cN == numBuffers)
+        matched = matchAddOneOfIterArg(remS.getLhs(), prevIdxArg);
+    } else if (auto remU = dyn_cast<arith::RemUIOp>(def)) {
+      auto cN = getConstInt(remU.getRhs());
+      if (cN && *cN == numBuffers)
+        matched = matchAddOneOfIterArg(remU.getLhs(), prevIdxArg);
+    } else if (auto xorOp = dyn_cast<arith::XOrIOp>(def);
+               xorOp && numBuffers == 2) {
+      auto checkXor = [&](Value lhs, Value rhs) {
+        auto ba = dyn_cast<BlockArgument>(lhs);
+        auto c = getConstInt(rhs);
+        if (ba && ba.getOwner() == forOp.getBody() &&
+            ba.getArgNumber() >= forOp.getNumInductionVars() && c && *c == 1) {
+          prevIdxArg = ba;
+          return true;
+        }
+        return false;
+      };
+      matched = checkXor(xorOp.getLhs(), xorOp.getRhs()) ||
+                checkXor(xorOp.getRhs(), xorOp.getLhs());
+    }
+    if (!matched)
+      return false;
+    unsigned idxIter = prevIdxArg.getArgNumber() - forOp.getNumInductionVars();
+    if (idxIter >= yield->getNumOperands() ||
+        yield->getOperand(idxIter) != writeIdx)
+      return false;
+    auto initConst = getConstInt(forOp.getInitArgs()[idxIter]);
+    return initConst && *initConst >= 0 && *initConst < numBuffers;
+  };
+
+  for (unsigned s = 0; s < 2; ++s) {
+    unsigned other = 1 - s;
+    auto otherWait = dyn_cast<ttg::AsyncWaitOp>(starts[other]);
+    for (auto &[copy, writeRoots] : asyncWrites[s]) {
+      for (auto &[load, readRoots] : localReads[other]) {
+        bool overlaps = llvm::any_of(
+            readRoots, [&](Value root) { return writeRoots.contains(root); });
+        if (!overlaps)
+          continue;
+        if (load.getSrc() == copy.getResult())
+          return false;
+        auto writeSlot = copy.getResult().getDefiningOp<ttg::MemDescIndexOp>();
+        if (!writeSlot || writeSlot->getBlock() != forOp.getBody() ||
+            !forOp.isDefinedOutsideOfLoop(writeSlot.getSrc()))
+          return false;
+        int64_t numBuffers = writeSlot.getSrc().getType().getShape().front();
+        BlockArgument prevIdxArg;
+        if (!matchRotatingRingStep(writeSlot.getIndex(), numBuffers,
+                                   prevIdxArg))
+          return false;
+        unsigned idxIter =
+            prevIdxArg.getArgNumber() - forOp.getNumInductionVars();
+        int64_t initIdx = *getConstInt(forOp.getInitArgs()[idxIter]);
+
+        bool slotProvenDisjoint = false;
+        if (auto viewArg = dyn_cast<BlockArgument>(load.getSrc())) {
+          if (viewArg.getOwner() == forOp.getBody() &&
+              viewArg.getArgNumber() >= forOp.getNumInductionVars()) {
+            unsigned viewIter =
+                viewArg.getArgNumber() - forOp.getNumInductionVars();
+            if (viewIter < yield->getNumOperands() &&
+                yield->getOperand(viewIter) == writeSlot.getResult()) {
+              if (auto initView = forOp.getInitArgs()[viewIter]
+                                      .getDefiningOp<ttg::MemDescIndexOp>()) {
+                auto initViewIdx = getConstInt(initView.getIndex());
+                if (initView.getSrc() == writeSlot.getSrc() && initViewIdx &&
+                    *initViewIdx == initIdx)
+                  slotProvenDisjoint = true;
+              }
+            }
+          }
+        } else if (auto readSlot =
+                       load.getSrc().getDefiningOp<ttg::MemDescIndexOp>()) {
+          if (readSlot.getSrc() == writeSlot.getSrc() &&
+              readSlot.getIndex() == prevIdxArg)
+            slotProvenDisjoint = true;
+        }
+        if (!slotProvenDisjoint)
+          return false;
+
+        if (!otherWait || otherWait->getNumOperands() == 0 ||
+            !otherWait->isBeforeInBlock(load))
+          return false;
+        if (load.getToken() != otherWait.getResult())
+          return false;
+        for (Value tok : otherWait->getOperands()) {
+          auto tokArg = dyn_cast<BlockArgument>(tok);
+          if (!tokArg || tokArg.getOwner() != forOp.getBody() ||
+              tokArg.getArgNumber() < forOp.getNumInductionVars())
+            return false;
+        }
+        bool tokenProven = false;
+        for (Operation *copyUser : copy->getResult(0).getUsers()) {
+          auto commit = dyn_cast<ttg::AsyncCommitGroupOp>(copyUser);
+          if (!commit || commit->getBlock() != forOp.getBody())
+            continue;
+          for (OpOperand &use : commit.getAsyncToken().getUses()) {
+            if (use.getOwner() != yield)
+              continue;
+            BlockArgument tokArg =
+                forOp.getRegionIterArg(use.getOperandNumber());
+            if (llvm::is_contained(otherWait.getAsyncToken(), tokArg)) {
+              tokenProven = true;
+              break;
+            }
+          }
+          if (tokenProven)
+            break;
+        }
+        if (!tokenProven)
+          return false;
+      }
+    }
+  }
+  return true;
+}
+
+bool hasSafeAsyncSharedMemSchedule(
+    scf::ForOp forOp, ArrayRef<ttg::AsyncCopyGlobalToLocalOp> copies) {
+  DenseSet<Value> destinations;
+  for (auto copy : copies)
+    destinations.insert(copy.getResult());
+  auto result = forOp.getBody()->walk([&](Operation *op) -> WalkResult {
+    if (auto load = dyn_cast<ttg::LocalLoadOp>(op);
+        load && destinations.contains(load.getSrc()))
+      return WalkResult::interrupt();
+    if (op->getBlock() == forOp.getBody())
+      return WalkResult::advance();
+    if (auto iface = dyn_cast<MemoryEffectOpInterface>(op)) {
+      SmallVector<MemoryEffects::EffectInstance> effects;
+      iface.getEffectsOnResource(ttg::SharedMemory::get(), effects);
+      if (!effects.empty())
+        return WalkResult::interrupt();
+    }
+    return WalkResult::advance();
+  });
+  return !result.wasInterrupted();
+}
 
 // This pass transforms a for-loop calculating a GEMM. Main purpose of the
 // transform is improve the efficiency of the GPU dot instruction (mfma)
@@ -50,6 +394,7 @@ class Pingponger {
   SmallVector<Operation *> dotSliceOps;
   SmallVector<int64_t> constOffsets;
   Operation *lastInsertedOp;
+  DenseMap<Operation *, SmallVector<Operation *>> movePredecessors;
 
   // rocdl.s.setprio will be mapped to `s_setprio` instruction which set the
   // priority of the warp within a SIMD, determines which warp to occupy the
@@ -62,23 +407,26 @@ class Pingponger {
   int highPriority = 1;
   int32_t kWidth;
   int32_t numWarps;
+  int32_t threadsPerWarp;
   int32_t numStages;
+  bool isGfx936;
   bool useAsyncCopy;
 
 public:
-  Pingponger(scf::ForOp forOp, int32_t numWarps, int32_t numStages)
-      : forOp(forOp), numWarps(numWarps), numStages(numStages) {}
+  Pingponger(scf::ForOp forOp, int32_t numWarps, int32_t threadsPerWarp,
+             int32_t numStages, bool isGfx936)
+      : forOp(forOp), numWarps(numWarps), threadsPerWarp(threadsPerWarp),
+        numStages(numStages), isGfx936(isGfx936) {}
   void getDotPingponged();
 
 private:
   void genOffsetConstants(Location loc, OpBuilder &builder, unsigned numSlices,
                           int64_t sliceWidth);
-  LogicalResult genLocalSlice(OpBuilder &builder, Value v,
-                              Attribute dotEncoding, unsigned opIdx,
-                              unsigned numSlices, int64_t sliceWidth);
+  void genLocalSlice(OpBuilder &builder, Value v, Attribute dotEncoding,
+                     unsigned opIdx, unsigned numSlices, int64_t sliceWidth);
   LogicalResult sliceDot(OpBuilder &builder, Location loc, tt::DotOp op,
                          unsigned numSlices);
-  void transformOnePPClusters(OpBuilder &builder, Location loc);
+  LogicalResult transformOnePPClusters(OpBuilder &builder, Location loc);
   LogicalResult transformFourPPClusters(OpBuilder &builder, Location loc);
   LogicalResult transformTwoPPClusters(OpBuilder &builder, Location loc);
   LogicalResult transformTwoClusterWithLocalLoadAndAll(OpBuilder &builder,
@@ -86,11 +434,15 @@ private:
   LogicalResult transformTwoClusterWithAsyncAndAll(OpBuilder &builder,
                                                    Location loc);
   LogicalResult transformChainedDotSchedule(OpBuilder &builder, Location loc);
+  LogicalResult
+  waitForOwnPreviousAsyncGroups(ArrayRef<Operation *> memoryClusterStarts);
   void addAsymmetricSyncToLoop(OpBuilder &builder, Location loc);
   void updateOpInsertion(Operation *Op);
   void appendOp(Operation *Op);
   void prependOp(Operation *Op, bool moveBackwards);
-  void moveOpAndPredecessorsUpSameBlock(Operation *Op);
+  LogicalResult planMoves(Operation *anchor, ArrayRef<Operation *> order,
+                          ArrayRef<Operation *> withPredecessors = {});
+  void moveOpAndPredecessorsUpSameBlock(Operation *op);
   void appendSlicedLoadAB(int slice);
   SmallVector<Operation *> genClusterBarrier(OpBuilder &builder, Location loc);
   void appendClusterBarrier(OpBuilder &builder, Location loc);
@@ -122,42 +474,158 @@ void Pingponger::prependOp(Operation *op, bool moveBackwards) {
     lastInsertedOp = op;
 }
 
-// Move the given operations and any predecessors upon which it depends
-// up in the block to the last inserted operation. This does not move
-// operations that reaches the last inserted operation or
-// are not in the same block. The exception is op, which is always moved
-// to the new location (can move down or up).
-void Pingponger::moveOpAndPredecessorsUpSameBlock(Operation *op) {
-  assert(lastInsertedOp != nullptr);
-  // TODO: Enable moving ops across blocks
-  assert(op->getBlock() == lastInsertedOp->getBlock());
-  Operation *checkedOp = lastInsertedOp;
-  // Check if we are moving the op up, if so we may need to
-  // move additional ops up to maintain correctness.
-  if (lastInsertedOp->isBeforeInBlock(op)) {
-    SetVector<Operation *> backwardSlice;
-    BackwardSliceOptions opt;
-    opt.omitBlockArguments = true;
-    opt.filter = [&checkedOp](Operation *op) {
-      return op->getBlock() == checkedOp->getBlock() &&
-             checkedOp->isBeforeInBlock(op);
-    };
-    (void)getBackwardSlice(op, &backwardSlice, opt);
-    for (auto predOp : backwardSlice)
-      appendOp(predOp);
-    appendOp(op);
-  } else {
-    auto hasUnsafeUser = [&checkedOp](auto &&user) {
-      return user != checkedOp && user->getBlock() == checkedOp->getBlock() &&
-             user->isBeforeInBlock(checkedOp);
-    };
-    if (std::any_of(op->user_begin(), op->user_end(), hasUnsafeUser))
-      LDBG("Unable to move operation "
-           << op << " due to use before intended move location");
-    else
-      appendOp(op);
+bool mayAliasLocalAlloc(Value value, Value alloc) {
+  SmallVector<Value> pending{value};
+  DenseSet<Value> visited;
+  while (!pending.empty()) {
+    Value v = pending.pop_back_val();
+    if (!visited.insert(v).second)
+      continue;
+    if (v == alloc)
+      return true;
+    if (auto arg = dyn_cast<BlockArgument>(v)) {
+      Operation *parent = arg.getOwner()->getParentOp();
+      if (isa<tt::FuncOp>(parent) && arg.getOwner()->isEntryBlock())
+        continue;
+      auto loop = dyn_cast<scf::ForOp>(parent);
+      if (!loop || arg.getArgNumber() < loop.getNumInductionVars())
+        return true;
+      unsigned idx = arg.getArgNumber() - loop.getNumInductionVars();
+      auto *yield = loop.getBody()->getTerminator();
+      if (idx >= loop.getInitArgs().size() || idx >= yield->getNumOperands())
+        return true;
+      pending.push_back(loop.getInitArgs()[idx]);
+      pending.push_back(yield->getOperand(idx));
+    } else if (v.getDefiningOp<ttg::LocalAllocOp>()) {
+      continue;
+    } else if (auto *def = v.getDefiningOp();
+               isa_and_nonnull<ttg::MemDescIndexOp, ttg::MemDescSubsliceOp,
+                               ttg::MemDescTransOp, ttg::MemDescReinterpretOp>(
+                   def)) {
+      pending.push_back(def->getOperand(0));
+    } else {
+      return true;
+    }
   }
+  return false;
 }
+
+bool canCrossLocalLoad(ttg::LocalLoadOp load, Operation *other,
+                       scf::ForOp forOp, bool movingLoadBeforeOther) {
+  if (isa<ttg::AsyncCommitGroupOp>(other))
+    return true;
+  auto copy = dyn_cast<ttg::AsyncCopyGlobalToLocalOp>(other);
+  if (!copy || load.getSrc() == copy.getResult())
+    return false;
+  DenseSet<Value> reads, writes;
+  if (getSharedMemoryRoots(load.getSrc(), reads) &&
+      getSharedMemoryRoots(copy.getResult(), writes) &&
+      llvm::none_of(reads, [&](Value root) { return writes.contains(root); }))
+    return true;
+  auto slot = copy.getResult().getDefiningOp<ttg::MemDescIndexOp>();
+  if (!slot || slot.getSrc().getType().getShape().front() < 2)
+    return false;
+  if (movingLoadBeforeOther) {
+    // Loop-carried read moved before an earlier unwaited copy stays disjoint.
+    auto arg = dyn_cast<BlockArgument>(load.getSrc());
+    return arg && arg.getOwner() == forOp.getBody() &&
+           arg.getArgNumber() >= forOp.getNumInductionVars();
+  }
+  return slot.getSrc().getDefiningOp<ttg::LocalAllocOp>() &&
+         !mayAliasLocalAlloc(load.getSrc(), slot.getSrc());
+}
+
+LogicalResult Pingponger::planMoves(Operation *anchor,
+                                    ArrayRef<Operation *> order,
+                                    ArrayRef<Operation *> withPredecessors) {
+  movePredecessors.clear();
+  Block *body = forOp.getBody();
+  DenseMap<Operation *, unsigned> positions;
+  for (Operation *op : order) {
+    if (anchor->isBeforeInBlock(op) &&
+        (withPredecessors.empty() ||
+         llvm::is_contained(withPredecessors, op))) {
+      SetVector<Operation *> slice;
+      BackwardSliceOptions opt;
+      opt.omitBlockArguments = true;
+      opt.filter = [&](Operation *pred) {
+        return pred->getBlock() == body && anchor->isBeforeInBlock(pred) &&
+               !positions.contains(pred);
+      };
+      if (failed(getBackwardSlice(op, &slice, opt)))
+        return failure();
+      for (Operation *pred : slice) {
+        if (llvm::is_contained(order, pred) || pred->getNumRegions() ||
+            maySynchronize(pred) ||
+            (!isMemoryEffectFree(pred) &&
+             !isa<tt::LoadOp, ttg::LocalLoadOp, ttg::AsyncCopyGlobalToLocalOp>(
+                 pred)))
+          return failure();
+        positions.try_emplace(pred, positions.size() + 1);
+        movePredecessors[op].push_back(pred);
+      }
+    }
+    positions.try_emplace(op, positions.size() + 1);
+  }
+
+  auto position = [&](Operation *op) -> unsigned {
+    auto it = positions.find(op);
+    if (it != positions.end())
+      return it->second;
+    return anchor->isBeforeInBlock(op) ? positions.size() + 1 : 0;
+  };
+  for (auto [op, pos] : positions) {
+    for (Value operand : op->getOperands()) {
+      auto *def = operand.getDefiningOp();
+      if (def && def->getBlock() == body && position(def) >= pos)
+        return failure();
+    }
+    for (Operation *user : op->getUsers()) {
+      auto *parent = body->findAncestorOpInBlock(*user);
+      if (!parent || position(parent) <= pos)
+        return failure();
+    }
+    if (isMemoryEffectFree(op))
+      continue;
+    for (Operation &other : body->without_terminator()) {
+      if (op == &other)
+        continue;
+      bool wasBefore = op->isBeforeInBlock(&other);
+      if (wasBefore == (pos < position(&other)))
+        continue;
+      // Planned token waits may cross unrelated async copies/commits.
+      Operation *earlier = wasBefore ? op : &other;
+      Operation *later = wasBefore ? &other : op;
+      if (isa<ttg::AsyncWaitOp>(later) && later->getNumOperands() &&
+          llvm::is_contained(order, later) &&
+          isa<ttg::AsyncCopyGlobalToLocalOp, ttg::AsyncCommitGroupOp>(earlier))
+        continue;
+      if (other.getNumRegions() || maySynchronize(&other))
+        return failure();
+      if (auto load = dyn_cast<ttg::LocalLoadOp>(later);
+          load && canCrossLocalLoad(load, earlier, forOp,
+                                    /*movingLoadBeforeOther=*/true))
+        continue;
+      if (auto load = dyn_cast<ttg::LocalLoadOp>(earlier);
+          load && canCrossLocalLoad(load, later, forOp,
+                                    /*movingLoadBeforeOther=*/false))
+        continue;
+      if (isMemoryEffectFree(&other) ||
+          (hasSingleEffect<MemoryEffects::Read>(op) &&
+           hasSingleEffect<MemoryEffects::Read>(&other)))
+        continue;
+      return failure();
+    }
+  }
+  return success();
+}
+
+void Pingponger::moveOpAndPredecessorsUpSameBlock(Operation *op) {
+  for (Operation *pred : movePredecessors[op])
+    appendOp(pred);
+  appendOp(op);
+}
+
 void Pingponger::appendSlicedLoadAB(int slice) {
   appendOp(subViewOps[0][slice]);
   appendOp(loadSliceOps[0][slice]);
@@ -250,9 +718,11 @@ bool Pingponger::isPersistentGemm(size_t num_dots) {
 template <typename T>
 void Pingponger::findClosestPredOps(Value v, DenseSet<T> &matchingOps) {
   // Create a cache so we can traverse across block arguments.
-  DenseSet<Operation *> visitedOps;
+  DenseSet<Value> visitedValues;
   std::function<void(Value)> impl;
-  impl = [&matchingOps, &visitedOps, &impl](Value v) {
+  impl = [&matchingOps, &visitedValues, &impl](Value v) {
+    if (!visitedValues.insert(v).second)
+      return;
     // If we encounter a block argument we only look at the terminators of the
     // current block
     if (auto blockArg = dyn_cast<BlockArgument>(v)) {
@@ -266,15 +736,13 @@ void Pingponger::findClosestPredOps(Value v, DenseSet<T> &matchingOps) {
             return;
           operandNumber -= forOp.getNumInductionVars();
         }
-        impl(yield->getOperand(operandNumber));
+        if (operandNumber < yield->getNumOperands())
+          impl(yield->getOperand(operandNumber));
       }
     } else {
       auto definingOp = v.getDefiningOp();
       if (!definingOp)
         return;
-      else if (visitedOps.contains(definingOp))
-        return;
-      visitedOps.insert(definingOp);
       if (auto matchOp = dyn_cast<T>(definingOp))
         matchingOps.insert(matchOp);
       else
@@ -340,8 +808,6 @@ size_t Pingponger::estimateNonDotMemoryImpact(T *start, T *end,
 //    the local loads.
 // 3. Determine which global loads are used to populate the inputs to
 //    the local stores.
-// Note: This function currently depends on num_stages=2, which is a
-// precondition for the pingpong scheduling.
 void Pingponger::determineDotMemoryOps(
     tt::DotOp dotOp, DenseSet<tt::LoadOp> &dotGlobalLoads,
     DenseSet<ttg::LocalLoadOp> &dotLocalLoads,
@@ -382,13 +848,14 @@ void Pingponger::determineDotMemoryOps(
 // sched.barriers with 0 mask were used to enforce the boundary of the
 // high-level operations, inserting `setPrio` also has a same effect of
 // instruction scheduling boundary, too.
-void Pingponger::transformOnePPClusters(OpBuilder &builder, Location loc) {
-  auto dotLoc = dotOps[0]->getPrevNode();
+LogicalResult Pingponger::transformOnePPClusters(OpBuilder &builder,
+                                                 Location loc) {
+  if (failed(planMoves(lLoadOps[0], {gLoadOps[0], lLoadOps[1], gLoadOps[1]})))
+    return failure();
+  builder.setInsertionPoint(dotOps[0]);
   // sched barrier to prevent memory ops from cross but leave other ops to be
   // scheduled across the barrier.
   auto preDotBar = ROCDL::SchedBarrier::create(builder, loc, 1);
-  updateOpInsertion(dotLoc);
-  appendOp(preDotBar);
 
   // Memory cluster #0
   updateOpInsertion(lLoadOps[0]);
@@ -404,6 +871,7 @@ void Pingponger::transformOnePPClusters(OpBuilder &builder, Location loc) {
   appendOpWithPrio(builder, dotOps[0], loc);
   // Add a remark for user feedback
   dotOps[0]->emitRemark() << "Performed one ping pong cluster transformation\n";
+  return success();
 }
 
 void Pingponger::genOffsetConstants(Location loc, OpBuilder &builder,
@@ -414,28 +882,18 @@ void Pingponger::genOffsetConstants(Location loc, OpBuilder &builder,
   }
 }
 
-// Splits given local_loads for dot into multiple subviews and local_loads. This
-// function tries to slice the local_load into the given number of the slices,
-// generates ops when succeed, return fail() otherwise.
-LogicalResult Pingponger::genLocalSlice(OpBuilder &builder, Value v,
-                                        Attribute dotEncoding, unsigned opIdx,
-                                        unsigned numSlices,
-                                        int64_t sliceWidth) {
+void Pingponger::genLocalSlice(OpBuilder &builder, Value v,
+                               Attribute dotEncoding, unsigned opIdx,
+                               unsigned numSlices, int64_t sliceWidth) {
   SmallVector<Operation *> slices;
   SmallVector<Operation *> subviews;
-  // TODO: support transformed input to dot
   auto localLoad = v.getDefiningOp<ttg::LocalLoadOp>();
-  if (!localLoad)
-    return failure();
   auto memDesc = localLoad.getSrc();
   auto type = cast<ttg::MemDescType>(memDesc.getType());
   SmallVector<int64_t> shape = llvm::to_vector(type.getShape());
   Type elementType = type.getElementType();
   int64_t kIdx = opIdx == 0 ? 1 : 0;
   shape[kIdx] = sliceWidth;
-  // Each slice cannot be smaller than the smallest supported mfma width.
-  if (sliceWidth < 16)
-    return failure();
   auto dotOperandEnc = ttg::DotOperandEncodingAttr::get(
       builder.getContext(), opIdx, dotEncoding, kWidth);
   auto subviewDescType = ttg::MemDescType::get(
@@ -458,7 +916,39 @@ LogicalResult Pingponger::genLocalSlice(OpBuilder &builder, Value v,
   }
   subViewOps.push_back(subviews);
   loadSliceOps.push_back(slices);
-  return success();
+}
+
+// Mirror MemDescSubsliceOp::verify() swizzling split checks before mutating IR.
+bool canSubsliceMemDesc(ttg::MemDescType srcTy, unsigned splitDim,
+                        int64_t sliceWidth) {
+  if (srcTy.getRank() != 2 || splitDim >= 2 || sliceWidth <= 0 ||
+      srcTy.getDimSize(splitDim) % sliceWidth != 0)
+    return false;
+  MLIRContext *ctx = srcTy.getContext();
+  tt::LinearLayout ll;
+  if (auto padded =
+          dyn_cast<ttg::PaddedSharedEncodingAttr>(srcTy.getEncoding())) {
+    if (padded.getRank() < srcTy.getRank())
+      return false;
+    ll = padded.getLinearComponent();
+  } else {
+    ll = ttg::toLinearLayout(srcTy);
+  }
+  auto kBlock = StringAttr::get(ctx, "block");
+  if (ll.getInDimSize(kBlock) != 1)
+    return false;
+  auto llInv = ll.invert();
+  auto kDim = StringAttr::get(ctx, "dim" + llvm::Twine(splitDim));
+  SmallVector<std::pair<StringAttr, int32_t>> namedOffsets;
+  for (auto d : tt::standardOutDimNames(ctx, srcTy.getRank()))
+    namedOffsets.push_back({d, 0});
+  for (int64_t dimSize = sliceWidth; dimSize < srcTy.getDimSize(splitDim);
+       dimSize *= 2) {
+    namedOffsets[splitDim] = {kDim, static_cast<int32_t>(dimSize)};
+    if (!llvm::isPowerOf2_32(llInv.apply(namedOffsets)[0].second))
+      return false;
+  }
+  return true;
 }
 
 // Split dot into 'numSlices' pieces. This is required by pingpong scheduling
@@ -466,20 +956,44 @@ LogicalResult Pingponger::genLocalSlice(OpBuilder &builder, Value v,
 // create corresponding local_load slices.
 LogicalResult Pingponger::sliceDot(OpBuilder &builder, Location loc,
                                    tt::DotOp op, unsigned numSlices) {
-  builder.setInsertionPointToStart(forOp.getBody());
+  // Original loads are erased, so they must be single-use and token-free.
+  for (Value v : {op.getA(), op.getB()}) {
+    auto load = v.getDefiningOp<ttg::LocalLoadOp>();
+    if (!load || !llvm::is_contained(lLoadOps, load) || !v.hasOneUse() ||
+        load->getNumOperands() != 1)
+      return failure();
+  }
+  if (numSlices == 4) {
+    if (Operation *cDef = op.getC().getDefiningOp()) {
+      if (cDef->getBlock() == forOp.getBody() &&
+          (!cDef->isBeforeInBlock(gLoadOps[1]) || cDef == lLoadOps[0] ||
+           cDef == lLoadOps[1]))
+        return failure();
+    }
+  }
+  SmallVector<Operation *> order{lLoadOps[0], lLoadOps[1]};
+  if (numSlices == 2)
+    order.push_back(gLoadOps[0]);
+  order.append({gLoadOps[1], lStoreOps[0], lStoreOps[1], op});
+  if (failed(planMoves(gLoadOps[1], order, {lStoreOps[0], lStoreOps[1]})))
+    return failure();
   auto typeB = op.getB().getType();
   auto shapeB = typeB.getShape();
   int64_t sliceWidth = shapeB[0] / numSlices;
-  if (shapeB[0] % numSlices != 0)
+  if (shapeB[0] % numSlices != 0 || sliceWidth < 16)
+    return failure();
+  auto loadA = op.getA().getDefiningOp<ttg::LocalLoadOp>();
+  auto loadB = op.getB().getDefiningOp<ttg::LocalLoadOp>();
+  if (!canSubsliceMemDesc(cast<ttg::MemDescType>(loadA.getSrc().getType()),
+                          /*splitDim=*/1, sliceWidth) ||
+      !canSubsliceMemDesc(cast<ttg::MemDescType>(loadB.getSrc().getType()),
+                          /*splitDim=*/0, sliceWidth))
     return failure();
   genOffsetConstants(loc, builder, numSlices, sliceWidth);
   builder.setInsertionPointAfter(gLoadOps[0]);
   auto dotEncoding = op.getType().getEncoding();
-  if (genLocalSlice(builder, op.getA(), dotEncoding, 0, numSlices, sliceWidth)
-          .failed() ||
-      genLocalSlice(builder, op.getB(), dotEncoding, 1, numSlices, sliceWidth)
-          .failed())
-    return failure();
+  genLocalSlice(builder, op.getA(), dotEncoding, 0, numSlices, sliceWidth);
+  genLocalSlice(builder, op.getB(), dotEncoding, 1, numSlices, sliceWidth);
 
   // Clone dots to consume all the slices
   Operation *prevDot = op;
@@ -644,7 +1158,12 @@ LogicalResult Pingponger::transformTwoPPClusters(OpBuilder &builder,
 // the first mfma group.
 LogicalResult Pingponger::transformTwoClusterWithAsyncAndAll(OpBuilder &builder,
                                                              Location loc) {
-  if (asyncCopyOps.size() == 0)
+  if (asyncCopyOps.empty() || asyncCommitOps.empty() ||
+      asyncWaitOps.size() != 1 || hasCrossWarpSyncOp(forOp, {asyncWaitOps[0]}))
+    return failure();
+  SmallVector<Operation *> order(asyncCommitOps.begin(), asyncCommitOps.end());
+  llvm::append_range(order, gLoadOps);
+  if (failed(planMoves(asyncWaitOps[0], order)))
     return failure();
   builder.setInsertionPointAfter(asyncWaitOps[0]);
   updateOpInsertion(asyncWaitOps[0]);
@@ -664,6 +1183,61 @@ LogicalResult Pingponger::transformTwoClusterWithAsyncAndAll(OpBuilder &builder,
   // lowering pass.
   scaledDotOps[0]->setAttr("pingpong_2step", builder.getUnitAttr());
 
+  return success();
+}
+
+// The other warp group may read this cluster's previous copies before its
+// next wait. Include the corresponding loop-carried commit tokens here.
+LogicalResult Pingponger::waitForOwnPreviousAsyncGroups(
+    ArrayRef<Operation *> memoryClusterStarts) {
+  SmallVector<std::pair<ttg::AsyncWaitOp, Value>> pending;
+  for (size_t idx = 0; idx < memoryClusterStarts.size(); ++idx) {
+    Operation *start = memoryClusterStarts[idx];
+    auto waitOp = dyn_cast_or_null<ttg::AsyncWaitOp>(start);
+    if (waitOp && waitOp->getNumOperands() == 0) {
+      if (waitOp.getNum() != 0)
+        return failure();
+      continue;
+    }
+    auto recordCommit = [&](Operation *op, bool prefixBeforeDot0) {
+      auto commit = dyn_cast<ttg::AsyncCommitGroupOp>(op);
+      if (!commit)
+        return success();
+      if (!waitOp)
+        return failure();
+      if (prefixBeforeDot0) {
+        pending.emplace_back(waitOp, commit.getAsyncToken());
+        return success();
+      }
+      bool carried = false;
+      for (OpOperand &use : commit.getAsyncToken().getUses()) {
+        auto yield = dyn_cast<scf::YieldOp>(use.getOwner());
+        if (!yield || yield->getParentOp() != forOp)
+          continue;
+        carried = true;
+        pending.emplace_back(waitOp,
+                             forOp.getRegionIterArg(use.getOperandNumber()));
+      }
+      return success(carried);
+    };
+    for (Operation *op = start ? start->getNextNode() : nullptr;
+         op && !op->hasTrait<OpTrait::IsTerminator>() && !isa<tt::DotOp>(op);
+         op = op->getNextNode()) {
+      if (failed(recordCommit(op, /*prefixBeforeDot0=*/false)))
+        return failure();
+    }
+    if (idx == 1) {
+      for (Operation &op : *forOp.getBody()) {
+        if (&op == dotOps[0])
+          break;
+        if (failed(recordCommit(&op, /*prefixBeforeDot0=*/true)))
+          return failure();
+      }
+    }
+  }
+  for (auto [wait, token] : pending)
+    if (!llvm::is_contained(wait.getAsyncToken(), token))
+      wait.getAsyncTokenMutable().append(token);
   return success();
 }
 
@@ -757,11 +1331,25 @@ LogicalResult Pingponger::transformChainedDotSchedule(OpBuilder &builder,
                                       findNextMemoryCluster(dotOps[1])};
 
   if (llvm::is_contained(memoryClusterStartOps, nullptr) ||
-      memoryClusterStartOps[0] == memoryClusterStartOps[1]) {
+      !dotOps[0]->isBeforeInBlock(memoryClusterStartOps[0]) ||
+      !memoryClusterStartOps[0]->isBeforeInBlock(dotOps[1]) ||
+      !dotOps[1]->isBeforeInBlock(memoryClusterStartOps[1])) {
     LDBG("ChainedDot pingpong requires memory operations in both memory "
          "clusters");
     return failure();
   }
+
+  // Bail out before mutating IR if asymmetric sync cannot be applied safely
+  // (on gfx936 UpdateAsyncWaitCount may lower async copies to sync barriers).
+  bool canAddAsymmetricSync =
+      numWarps >= 2 && numWarps % 2 == 0 &&
+      !(isGfx936 && !asyncCopyOps.empty()) &&
+      !hasCrossWarpSyncOp(
+          forOp, {memoryClusterStartOps[0], memoryClusterStartOps[1]}) &&
+      hasSafeChainedDotSharedMemSchedule(forOp, dotOps, memoryClusterStartOps);
+  if (!canAddAsymmetricSync ||
+      failed(waitForOwnPreviousAsyncGroups(memoryClusterStartOps)))
+    return failure();
 
   builder.setInsertionPointToStart(forOp.getBody());
   // ComputeCluster 1
@@ -839,6 +1427,7 @@ LogicalResult Pingponger::transformChainedDotSchedule(OpBuilder &builder,
                 /* ds= */ dsAttr),
             false);
 
+  addAsymmetricSyncToLoop(builder, loc);
   return success();
 }
 
@@ -849,8 +1438,21 @@ LogicalResult Pingponger::transformChainedDotSchedule(OpBuilder &builder,
 LogicalResult
 Pingponger::transformTwoClusterWithLocalLoadAndAll(OpBuilder &builder,
                                                    Location loc) {
-  Operation *gLoadRhs = useAsyncCopy ? asyncCopyOps[1] : gLoadOps[1];
-  builder.setInsertionPointAfter(gLoadRhs);
+  if (asyncCopyOps.size() != 2 || asyncCommitOps.size() != 2 ||
+      asyncWaitOps.empty() || lLoadOps.size() != 2)
+    return failure();
+  DenseSet<Operation *> allowedAsyncWaits(asyncWaitOps.begin(),
+                                          asyncWaitOps.end());
+  if (hasCrossWarpSyncOp(forOp, allowedAsyncWaits))
+    return failure();
+  Operation *gLoadRhs = asyncCopyOps[1];
+  SmallVector<Operation *> order{lLoadOps[0], lLoadOps[1], asyncCopyOps[0],
+                                 asyncCommitOps[0]};
+  llvm::append_range(order, asyncWaitOps);
+  order.append({asyncCopyOps[1], asyncCommitOps[1], dotOps[0]});
+  if (failed(planMoves(gLoadRhs, order, {lLoadOps[0], lLoadOps[1]})))
+    return failure();
+  builder.setInsertionPoint(forOp.getBody()->getTerminator());
   updateOpInsertion(gLoadRhs);
 
   // Combine asyncWaitOps.
@@ -860,8 +1462,16 @@ Pingponger::transformTwoClusterWithLocalLoadAndAll(OpBuilder &builder,
   auto newAsyncWaitOp = asyncWaitOps[0];
   if (asyncWaitOps.size() > 1) {
     SmallVector<Value> tokens;
+    bool countOnly = newAsyncWaitOp->getNumOperands() == 0;
     for (auto asyncWaitOp : asyncWaitOps) {
+      if ((asyncWaitOp->getNumOperands() == 0) != countOnly ||
+          (countOnly && asyncWaitOp.getNum() != 0))
+        return failure();
       for (auto token : asyncWaitOp.getAsyncToken()) {
+        // Merging dependent waits would make the new wait consume itself.
+        if (auto wait = token.getDefiningOp<ttg::AsyncWaitOp>();
+            wait && wait->getBlock() == forOp.getBody())
+          return failure();
         tokens.push_back(token);
       }
     }
@@ -920,11 +1530,16 @@ void Pingponger::addAsymmetricSyncToLoop(OpBuilder &builder, Location loc) {
   builder.setInsertionPointAfter(preBarrier);
 
   // Insert condbarrier::second_half before starting the loop
+  assert(numWarps >= 2 && (numWarps % 2 == 0) &&
+         "asymmetric sync requires an even number of warps >= 2");
+  int32_t halfThreads = (numWarps * threadsPerWarp) / 2;
   auto i32ty = builder.getIntegerType(32);
   auto workIDX = ROCDL::ThreadIdXOp::create(builder, loc, i32ty);
   auto constZero = arith::ConstantIntOp::create(builder, loc, 0, 32);
-  auto constWarpSize = arith::ConstantIntOp::create(builder, loc, 256, 32);
-  auto warpIDX = arith::DivSIOp::create(builder, loc, workIDX, constWarpSize);
+  auto constHalfThreads =
+      arith::ConstantIntOp::create(builder, loc, halfThreads, 32);
+  auto warpIDX =
+      arith::DivSIOp::create(builder, loc, workIDX, constHalfThreads);
   auto warpLow = arith::CmpIOp::create(builder, loc, arith::CmpIPredicate::eq,
                                        warpIDX, constZero);
   auto warpHigh = arith::CmpIOp::create(builder, loc, arith::CmpIPredicate::ne,
@@ -947,7 +1562,6 @@ void Pingponger::getDotPingponged() {
   }
 
   OpBuilder builder(forOp);
-  MLIRContext *ctx = forOp.getContext();
   Location loc = forOp.getLoc();
 
   forOp->walk([&](Operation *op) {
@@ -961,9 +1575,9 @@ void Pingponger::getDotPingponged() {
           // their source is from loop carried values
           auto src = lLoad.getSrc();
           if (auto arg = mlir::dyn_cast<BlockArgument>(src))
-            if (auto tiedLoopInit = forOp.getTiedLoopInit(arg))
-              if (tiedLoopInit->get())
-                lLoadOps.push_back(lLoad);
+            if (arg.getOwner() == forOp.getBody() &&
+                arg.getArgNumber() >= forOp.getNumInductionVars())
+              lLoadOps.push_back(lLoad);
         })
         .Case<ttg::LocalStoreOp>(
             [&](auto lStore) { lStoreOps.push_back(lStore); })
@@ -971,8 +1585,6 @@ void Pingponger::getDotPingponged() {
             [&](auto pingpongDot) { dotOps.push_back(pingpongDot); })
         .Case<tt::DotScaledOp>(
             [&](auto pingpongDot) { scaledDotOps.push_back(pingpongDot); })
-        .Case<ttg::AsyncCopyGlobalToLocalOp>(
-            [&](auto asyncOp) { asyncCopyOps.push_back(asyncOp); })
         .Case<ttg::AsyncCommitGroupOp>([&](auto asyncCommitGroupOp) {
           asyncCommitOps.push_back(asyncCommitGroupOp);
         })
@@ -994,7 +1606,10 @@ void Pingponger::getDotPingponged() {
   }
 
   if (numOfDotLikeOps == 2) {
-    if (numStages != 4)
+    if (numStages != 4 || dotOps.size() != 2)
+      return;
+    if (dotOps[0]->getBlock() != forOp.getBody() ||
+        dotOps[1]->getBlock() != forOp.getBody())
       return;
 
     if (transformChainedDotSchedule(builder, loc).failed()) {
@@ -1002,10 +1617,41 @@ void Pingponger::getDotPingponged() {
            "cluster transformation");
       return;
     }
-    addAsymmetricSyncToLoop(builder, loc);
+    return;
   }
 
-  useAsyncCopy = (asyncCopyOps.size() > 0);
+  // Skip single-dot 8-warp ping-pong on gfx936 (1 CTA/CU, 64 KiB LDS).
+  bool skipSingleDotNw8PP = isGfx936 && numWarps == 8;
+  if (skipSingleDotNw8PP)
+    return;
+
+  auto direct = [&](Operation *op) {
+    return op->getBlock() == forOp.getBody();
+  };
+  auto supportedDot = [&](auto dot) {
+    return direct(dot) && dot.getType().getRank() == 2 &&
+           dot.getA().getType().getRank() == 2 &&
+           dot.getB().getType().getRank() == 2;
+  };
+  auto directMemoryOps = [&] {
+    return llvm::all_of(gLoadOps, direct) && llvm::all_of(lLoadOps, direct) &&
+           llvm::all_of(lStoreOps, direct) &&
+           llvm::all_of(asyncCopyOps, direct) &&
+           llvm::all_of(asyncCommitOps, direct) &&
+           llvm::all_of(asyncWaitOps, direct);
+  };
+  useAsyncCopy = !asyncCopyOps.empty();
+  if (!llvm::all_of(dotOps, supportedDot) ||
+      !llvm::all_of(scaledDotOps, supportedDot) ||
+      (useAsyncCopy && (!directMemoryOps() || !lStoreOps.empty() ||
+                        !hasSafeAsyncSharedMemSchedule(forOp, asyncCopyOps))) ||
+      llvm::any_of(gLoadOps,
+                   [](tt::LoadOp op) { return op.getIsVolatile(); }) ||
+      llvm::any_of(asyncCopyOps, [](ttg::AsyncCopyGlobalToLocalOp op) {
+        return op.getIsVolatile();
+      }))
+    return;
+
   int64_t gloadSize = useAsyncCopy ? asyncCopyOps.size() : gLoadOps.size();
   int64_t dotSize =
       scaledDotOps.size() > 0 ? scaledDotOps.size() : dotOps.size();
@@ -1025,7 +1671,6 @@ void Pingponger::getDotPingponged() {
     auto scaledDotType = scaledDotOps[0].getType();
     auto scaledDotShape = scaledDotType.getShape();
     auto aType = scaledDotOps[0].getA().getType();
-    auto aShape = aType.getShape();
     auto elemWidth = aType.getElementTypeBitWidth();
 
     // MxN = 256x256
@@ -1062,29 +1707,35 @@ void Pingponger::getDotPingponged() {
   const int64_t largeTile = 67108864;  // e.g. 256x256x64x16bit
 
   auto encoding = cast<RankedTensorType>(aType).getEncoding();
-  auto srcEncoding = cast<ttg::DotOperandEncodingAttr>(encoding);
+  auto srcEncoding = dyn_cast_or_null<ttg::DotOperandEncodingAttr>(encoding);
+  if (!srcEncoding) {
+    LDBG("Encountered non-DotOperand layout");
+    return;
+  }
   kWidth = srcEncoding.getKWidth();
-  auto mfmaEncoding = cast<ttg::AMDMfmaEncodingAttr>(srcEncoding.getParent());
-  SmallVector<int64_t> intShape;
-  auto mnkDim = mfmaEncoding.getInstrShape();
-  intShape.push_back(mnkDim[0]);
-  intShape.push_back(mnkDim[1]);
+  auto mfmaEncoding =
+      dyn_cast<ttg::AMDMfmaEncodingAttr>(srcEncoding.getParent());
+  if (!mfmaEncoding) {
+    LDBG("Encountered non-MFMA layout");
+    return;
+  }
+  auto intShape = mfmaEncoding.getInstrShape();
 
-  if (dotOps.size() == 1 && useAsyncCopy) {
+  if (useAsyncCopy) {
     if (numWarps != 8) {
       LDBG("Currently only support num_warp=8 for async PP");
       return;
     }
-    if (numStages > 2 && dotOps.size() == 1 && dotShape[0] > 64 &&
-        dotShape[1] > 64 && (elemWidth == 16 || elemWidth == 8)) {
+    if (numStages > 2 && dotShape[0] > 64 && dotShape[1] > 64 &&
+        (elemWidth == 16 || elemWidth == 8)) {
       if (transformTwoClusterWithLocalLoadAndAll(builder, loc).failed()) {
         LDBG("Encountered failure when trying to execute the "
              "TwoClusterWithLocalLoadAndAll transformation");
         return;
       }
       addAsymmetricSyncToLoop(builder, loc);
-      return;
     }
+    return;
   }
   // The existing code depends on the loads being targeted being safe to move,
   // which will not hold if we do not properly have a GEMM. As a result, we
@@ -1142,7 +1793,7 @@ void Pingponger::getDotPingponged() {
   lStoreOps.erase(lStoreIt, lStoreOps.end());
   // All PingPong Scheduler assumes there are 2 movable global loads and 2
   // movable local loads.
-  if (gLoadOps.size() != 2 || lLoadOps.size() != 2) {
+  if (gLoadOps.size() != 2 || lLoadOps.size() != 2 || !directMemoryOps()) {
     std::stringstream message;
     message << "Unable to match ping pong slicing pattern. Details: "
             << gLoadOps.size() << " global loads in dot computation, "
@@ -1179,17 +1830,20 @@ void Pingponger::getDotPingponged() {
   // N.B., Tile size smaller than 128x128x64_FP16 is likely not compute-bound
   // that pingpong scheduling doesn't help much.
 
-  if (numWarps == 4) { // Pingpong between warps from different blocks
+  if (numWarps == 4) {
     // Transform a loop with small tile size.
     // We've observed that this small tile size spent almost equivalent cycle
     // times for issuing the memory operations and issuing dot operations,
     // smaller tile sizes are not likely to get any advantage from current dot
     // centric pingpong scheduling.
-    if (tileSize <= smallTile && tileSize >= minTile)
-      transformOnePPClusters(builder, loc);
+    if (tileSize <= smallTile && tileSize >= minTile &&
+        failed(transformOnePPClusters(builder, loc)))
+      LDBG("Unsafe single-cluster memory reordering");
     // numWarps=4 doesn't need asymmetric sync, return.
     return;
   } else if (numWarps == 8 && numStages == 2) {
+    if (hasCrossWarpSyncOp(forOp))
+      return;
     // Pingpong between warps from the same block
     if (lStoreOps.size() != 2) {
       std::stringstream message;
@@ -1237,9 +1891,14 @@ struct TritonHCUGPUBlockPingpongPass
 
   void runOnOperation() override {
     ModuleOp m = getOperation();
+    int32_t threadsPerWarp = ttg::TritonGPUDialect::getThreadsPerWarp(m);
+    auto arch = getHCUArch(m);
+    bool isGfx936 = arch && arch->split(':').first == "gfx936";
     for (auto funcOp : m.getOps<tt::FuncOp>()) {
       funcOp.walk([&](scf::ForOp forOp) {
-        Pingponger pingponger(forOp, ttg::lookupNumWarps(forOp), numStages);
+        int32_t loopNumStages = tt::getNumStagesOrDefault(forOp, numStages);
+        Pingponger pingponger(forOp, ttg::lookupNumWarps(forOp), threadsPerWarp,
+                              loopNumStages, isGfx936);
         pingponger.getDotPingponged();
       });
     }
