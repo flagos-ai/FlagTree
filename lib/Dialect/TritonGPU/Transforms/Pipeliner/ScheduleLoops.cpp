@@ -32,6 +32,9 @@
 #include "triton/Dialect/TritonGPU/Transforms/Schedule.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
+#ifdef __TLE__
+#include "tle/dialect/include/IR/Dialect.h"
+#endif
 #include "llvm/Support/Debug.h"
 
 #define DEBUG_TYPE "triton-loop-pipeline"
@@ -287,12 +290,18 @@ CoarseSchedule getInitialSchedule(scf::ForOp forOp,
     // have a partial view of the original loop stages. Re-schedule the loop
     // root at the stages of the latency ops to prune unnecessary stages.
     auto isLatencyOp = [&](Operation &op) {
-      return opLatency.count(&op) ||
-             isa<LoadOp, DescriptorLoadOp, DescriptorGatherOp, LocalStoreOp,
-                 LocalLoadOp, ttng::TMEMLoadOp, ttng::TMEMStoreOp,
-                 AsyncCopyGlobalToLocalOp, ttng::AsyncTMACopyGlobalToLocalOp,
-                 ttng::AsyncTMAGatherOp, ttng::MMAv5OpInterface,
-                 ttng::WaitBarrierOp, ttng::ArriveBarrierOp>(op);
+      if (opLatency.count(&op) ||
+          isa<LoadOp, DescriptorLoadOp, DescriptorGatherOp, LocalStoreOp,
+              LocalLoadOp, ttng::TMEMLoadOp, ttng::TMEMStoreOp,
+              AsyncCopyGlobalToLocalOp, ttng::AsyncTMACopyGlobalToLocalOp,
+              ttng::AsyncTMAGatherOp, ttng::MMAv5OpInterface,
+              ttng::WaitBarrierOp, ttng::ArriveBarrierOp>(op))
+        return true;
+#ifdef __TLE__
+      return isa<tt::tle::ExtractTileStoreOp>(op);
+#else
+      return false;
+#endif
     };
 
     // If there are no latency ops or all latency ops are in the same stage, we

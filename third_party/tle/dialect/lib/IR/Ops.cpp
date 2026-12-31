@@ -803,6 +803,52 @@ void PipeDrainOp::getEffects(
   }
 }
 
+LogicalResult ExtractTileStoreOp::verify() {
+  auto srcTy = dyn_cast<RankedTensorType>(getSrc().getType());
+  auto dstTy = dyn_cast<triton::gpu::MemDescType>(getDst().getType());
+  if (!srcTy || !dstTy)
+    return emitOpError("expects a ranked tensor source and memdesc destination");
+
+  if (!isa<triton::gpu::SharedMemorySpaceAttr>(dstTy.getMemorySpace()))
+    return emitOpError("expects the destination to reside in shared memory");
+  if (!dstTy.getMutableMemory())
+    return emitOpError("expects a mutable destination memdesc");
+  if (srcTy.getElementType() != dstTy.getElementType())
+    return emitOpError("source and destination element types must match");
+  if (srcTy.getRank() != dstTy.getRank())
+    return emitOpError("source and destination ranks must match");
+
+  ArrayRef<int64_t> tileShape = getTileShape();
+  if (tileShape.size() != static_cast<size_t>(srcTy.getRank()))
+    return emitOpError("tile_shape rank must match source rank");
+  if (!llvm::equal(tileShape, dstTy.getShape()))
+    return emitOpError("tile_shape must match destination shape");
+
+  for (size_t dim = 0; dim < tileShape.size(); ++dim) {
+    int64_t srcExtent = srcTy.getShape()[dim];
+    int64_t tileExtent = tileShape[dim];
+    if (tileExtent <= 0)
+      return emitOpError("tile_shape must be positive at dimension ") << dim;
+    if (srcExtent % tileExtent != 0)
+      return emitOpError("source shape must be divisible by tile_shape at "
+                         "dimension ")
+             << dim;
+  }
+
+  if (auto constant = getIndex().getDefiningOp<arith::ConstantOp>()) {
+    auto indexAttr = dyn_cast<IntegerAttr>(constant.getValue());
+    if (!indexAttr)
+      return emitOpError("constant index must be an integer");
+    int64_t tileCount = 1;
+    for (size_t dim = 0; dim < tileShape.size(); ++dim)
+      tileCount *= srcTy.getShape()[dim] / tileShape[dim];
+    int64_t index = indexAttr.getInt();
+    if (index < 0 || index >= tileCount)
+      return emitOpError("constant tile index is out of bounds");
+  }
+  return success();
+}
+
 // ============================================================================
 // InsertTileOp Type Inference + Verification
 // ============================================================================
