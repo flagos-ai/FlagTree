@@ -189,6 +189,8 @@ def TritonHCUGPUBlockPingpong: Pass<"tritonhcugpu-block-pingpong", "mlir::Module
     Option<"numStages", "num-stages",
         "int32_t", /*default*/"2",
         "Number of Pipeline stages">,
+    Option<"fp8SingleSlot", "fp8-single-slot", "bool", "false",
+        "Leave asymmetric FP8 loops available for single-slot reuse.">,
     ];
 }
 

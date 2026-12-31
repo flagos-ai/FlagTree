@@ -173,7 +173,10 @@ class HIPOptions:
     mmac_layout_force: int = -1
 
     async_copy_use_single_buffer: bool = True
+    # Unroll only after scheduling (tl.range unroll runs before it).
+    fp8_prefetch_unroll: int = 1
     # Ordinary GEMM, independent of the MLS-specific option above.
+    # Only single requests contraction, subject to the slot reuse proof.
     gemm_buffer_mode: str = "default"
     # Number of compute waves along M. Zero keeps the automatic MMA layout.
     fp8_warps_m: int = 0
@@ -190,6 +193,8 @@ class HIPOptions:
     #                 Kernel library. Note, this variant requires the use of buffer load/store ops
     #                 and a special software pipelining style - i.e., 1x LDS and 1x register
     #                 prefetch buffers for each GEMM tile.
+    #                 On gfx938, two-stage FP8 staging with operand folding
+    #                 can prefetch a private K fragment independently of LDS depth.
     # attention: enables a bunch of optimizations for attention kernels, including:
     #            - iglp 2 and sched.barrier around it
     #            - sink-insts-to-avoid-spills flag to avoid register spills
@@ -315,6 +320,9 @@ class HIPBackend(BaseBackend):
         mode = args.get("gemm_buffer_mode", "default")
         if mode not in ("default", "sync", "double", "single"):
             raise ValueError(f"Invalid gemm_buffer_mode: {mode}")
+        unroll = args.get("fp8_prefetch_unroll", 1)
+        if type(unroll) is not int or not 1 <= unroll <= 128:
+            raise ValueError("fp8_prefetch_unroll must be an integer in [1, 128]")
         wm = args.get("fp8_warps_m", 0)
         if wm and (wm < 1 or wm & (wm - 1) or args.get("num_warps", 4) % wm):
             raise ValueError("fp8_warps_m must be zero or a power-of-two divisor of num_warps")
@@ -665,6 +673,10 @@ class HIPBackend(BaseBackend):
         # The `local-prefetch` scheduling variant requires turning on buffer ops.
         if options.schedule_hint == "local-prefetch":
             global_prefetch = 1
+            if (fp8_layouts and knobs.hcu.use_buffer_ops and options.fold_load_to_dot_operand
+                    and options.num_stages == 2 and mode in ("single", "double")
+                    and not hasattr(hcu.passes.ttgpuir, "add_stream_pipeline")):
+                mod.set_attr("hcug.fp8_private_prefetch", ir.builder(mod.context).get_unit_attr())
 
         async_copy_single_buffer = options.async_copy_use_single_buffer and (options.num_stages == 2
                                                                              and not global_prefetch)
@@ -695,7 +707,8 @@ class HIPBackend(BaseBackend):
             passes.ttgpuir.add_remove_layout_conversions(pm)
         hcu.passes.ttgpuir.add_reorder_instructions(pm)
         if use_block_pingpong and options.num_stages > 1:
-            hcu.passes.ttgpuir.add_block_pingpong(pm, options.num_stages)
+            hcu.passes.ttgpuir.add_block_pingpong(pm, options.num_stages, fp8_single_slot=fp8_layouts
+                                                  and mode == "single")
 
         if options.wasp_enabled:
             passes.ttgpuir.add_warp_specialize_hcu(pm, 2, options.wdra_enabled, options.wasp_num_load_warps,
@@ -730,6 +743,27 @@ class HIPBackend(BaseBackend):
         pm.run(mod, 'make_ttgir')
         if fp8_layouts:
             metadata["fp8_lds_slots"] = mod.get_int_attr("hcug.fp8_lds_slots") or 0
+            metadata["fp8_asymmetric_pingpong"] = bool(
+                mod.get_operation().get_bool_attr("hcug.fp8_asymmetric_pingpong"))
+            metadata["fp8_prefetched"] = bool(mod.get_operation().get_bool_attr("hcug.fp8_prefetched"))
+            reasons = []
+            if mode == "single" and metadata["fp8_lds_slots"] != 1:
+                reasons.append("single:requires_legal_unmasked_slot_reuse")
+            if options.schedule_hint == "local-prefetch" and not metadata["fp8_prefetched"]:
+                if not knobs.hcu.use_buffer_ops:
+                    reasons.append("prefetch:buffer_ops_disabled")
+                elif not options.fold_load_to_dot_operand:
+                    reasons.append("prefetch:private_layout_disabled")
+                elif options.num_stages != 2 or mode not in ("single", "double"):
+                    reasons.append("prefetch:requires_two_stage_async_pipeline")
+                else:
+                    reasons.append("prefetch:no_eligible_private_async_pair")
+            if metadata["fp8_prefetched"] and metadata["fp8_lds_slots"] not in (1, 2):
+                reasons.append("schedule:unknown_or_mixed_lds_slots")
+            if use_block_pingpong and not metadata["fp8_asymmetric_pingpong"]:
+                reasons.append("asymmetric_pingpong:prefetch_active"
+                               if metadata["fp8_prefetched"] else "asymmetric_pingpong:no_eligible_double_buffer_loop")
+            metadata["fp8_pipeline_fallback"] = ",".join(reasons)
         diagnostics = mod.get_operation().get_str_attr("hcug.async_load_diagnostics")
         if diagnostics:
             warnings.warn(diagnostics, UserWarning)
@@ -947,6 +981,14 @@ class HIPBackend(BaseBackend):
             default_libdir = Path(__file__).parent / 'lib'
             llvm.link_extern_libs(llvm_mod, [str(default_libdir / "libnvshmem_device.bc")])
 
+        # The handoff protocol must be known before either LLVM transform.
+        # A kernel with mixed ring depths has no module-wide schedule.
+        slots = metadata.get("fp8_lds_slots", 0)
+        prefetch = (options.schedule_hint == "local-prefetch" and metadata.get("fp8_prefetched", False)
+                    and slots in (1, 2))
+        if prefetch:
+            metadata["fp8_protected_loops"] = hcu.add_protect_fp8_prefetch_llvm_pass(fns[0])
+
         llvm.optimize_module(llvm_mod, llvm.OPTIMIZE_O3, options.arch, '', [], options.enable_fp_fusion)
 
         # Architectures with architected SGPRs store the workgroup id in ttmp9 (X) and ttmp7 (Y[15:0], Z[31:16]).
@@ -957,6 +999,12 @@ class HIPBackend(BaseBackend):
             fns[0].remove_fn_attr("amdgpu-no-workgroup-id-x")
             fns[0].remove_fn_attr("amdgpu-no-workgroup-id-y")
             fns[0].remove_fn_attr("amdgpu-no-workgroup-id-z")
+
+        if prefetch:
+            factor = options.fp8_prefetch_unroll if slots == 2 else 1
+            scheduled, unrolled = hcu.add_schedule_fp8_prefetch_llvm_pass(fns[0], factor, slots == 1)
+            metadata["fp8_scheduled_loops"] = scheduled
+            metadata["fp8_paired_loops"] = unrolled
 
         # Keep masked BF16 offsets close to their stores after O3 has
         # exposed the single-use address chains. Preserve the TTGIR layout.
@@ -1077,6 +1125,18 @@ class HIPBackend(BaseBackend):
             for file in [llir_file, asm_file]:
                 if os.path.exists(file):
                     os.remove(file)
+        if "fp8_pipeline_fallback" in metadata:
+            metadata.setdefault("fp8_protected_loops", 0)
+            metadata.setdefault("fp8_scheduled_loops", 0)
+            metadata.setdefault("fp8_paired_loops", 0)
+            metadata["fp8_schedule_hints"] = src.count("call void @llvm.amdgcn.sched.group.barrier")
+            metadata["fp8_matrix_reads"] = amdgcn.count("ds_read_m32x32_b8")
+            for name in ("vgpr_count", "vgpr_spill_count", "sgpr_spill_count"):
+                field = re.search(r"\." + name + r":\s+(\d+)", amdgcn)
+                metadata["hcu_" + name] = int(field[1]) if field else None
+            if options.fp8_prefetch_unroll > 1 and not metadata["fp8_paired_loops"]:
+                metadata["fp8_pipeline_fallback"] = ",".join(
+                    filter(None, (metadata["fp8_pipeline_fallback"], "unroll:no_eligible_scheduled_loop")))
         if knobs.hcu.dump_amdgcn:
             print("// -----// HCUGCN Dump //----- //")
             print(amdgcn)

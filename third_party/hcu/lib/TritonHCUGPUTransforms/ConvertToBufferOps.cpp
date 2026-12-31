@@ -295,7 +295,27 @@ static void tagFp8CacheStride(tt::hcugpu::BufferLoadOp load, bool enableA,
       !isa<Float8E4M3FNType>(type.getElementType()) || load.getMask() ||
       load.getOther() || !load->hasOneUse())
     return;
-  auto cvt = dyn_cast<ttg::ConvertLayoutOp>(*load->getUsers().begin());
+  // A prefetched load feeds the loop init or yield. Follow that exact
+  // iter_arg to the conversion so the same dot-side checks still apply.
+  Value fragment = load.getResult();
+  auto &use = *fragment.getUses().begin();
+  if (isa<scf::ForOp, scf::YieldOp>(use.getOwner()) &&
+      !load->getParentOfType<ModuleOp>()->hasAttr("hcug.fp8_prefetched"))
+    return;
+  if (auto loop = dyn_cast<scf::ForOp>(use.getOwner())) {
+    if (use.getOperandNumber() < loop.getNumControlOperands())
+      return;
+    fragment = loop.getRegionIterArg(use.getOperandNumber() -
+                                     loop.getNumControlOperands());
+  } else if (auto yield = dyn_cast<scf::YieldOp>(use.getOwner())) {
+    auto loop = dyn_cast<scf::ForOp>(yield->getParentOp());
+    if (!loop)
+      return;
+    fragment = loop.getRegionIterArg(use.getOperandNumber());
+  }
+  if (!fragment.hasOneUse())
+    return;
+  auto cvt = dyn_cast<ttg::ConvertLayoutOp>(*fragment.getUsers().begin());
   if (!cvt || !cvt->hasOneUse())
     return;
   auto dot = dyn_cast<tt::DotOp>(*cvt->getUsers().begin());

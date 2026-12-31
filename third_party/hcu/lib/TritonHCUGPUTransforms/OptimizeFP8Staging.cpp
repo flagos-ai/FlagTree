@@ -157,8 +157,8 @@ static void collapseRing(StagingRing ring) {
   ring.next->setOperand(1, zero);
 }
 
-// Fold only the two independent FP8 staging rings of a uniform GEMM.
-// Keep the existing wait for RAW and release the slot after both reads.
+// Fold the shared rings of a uniform GEMM, including one private operand.
+// Keep the existing wait for RAW and release slots after all shared reads.
 static void trySingleSlot(scf::ForOp loop) {
   if (!isa<tt::FuncOp>(loop->getParentOp()))
     return;
@@ -166,6 +166,7 @@ static void trySingleSlot(scf::ForOp loop) {
   SmallVector<ttg::LocalLoadOp> reads;
   hcugpu::AsyncWaitOp wait;
   tt::DotOp dot;
+  hcugpu::BufferLoadOp direct;
   for (Operation &op : loop.getBody()->without_terminator()) {
     if (auto w = dyn_cast<hcugpu::AsyncWaitOp>(op)) {
       if (wait || w.getNumInst() != 0)
@@ -175,16 +176,36 @@ static void trySingleSlot(scf::ForOp loop) {
       copies.push_back(c);
     else if (auto r = dyn_cast<ttg::LocalLoadOp>(op))
       reads.push_back(r);
-    else if (auto d = dyn_cast<tt::DotOp>(op)) {
+    else if (auto ld = dyn_cast<hcugpu::BufferLoadOp>(op)) {
+      if (direct || ld.getMask() || !ld->hasOneUse())
+        return;
+      direct = ld;
+    } else if (auto d = dyn_cast<tt::DotOp>(op)) {
       if (dot)
         return;
       dot = d;
     } else if (!isa<ttg::AsyncCommitGroupOp>(op) && !isPure(&op))
       return;
   }
-  if (!wait || !dot || reads.size() != 2 || copies.size() != 2)
+  if (!wait || !dot || reads.size() != copies.size() ||
+      reads.size() != (direct ? 1u : 2u))
     return;
-  // Prove both operands legal before modifying either allocation.
+  // Accept only the private dot operand or its loop-carried prefetch.
+  if (direct) {
+    Value v = direct.getResult();
+    auto yield = loop.getBody()->getTerminator();
+    if (*v.getUsers().begin() == yield) {
+      unsigned idx = v.use_begin()->getOperandNumber();
+      v = loop.getRegionIterArg(idx);
+    }
+    if (!v.hasOneUse())
+      return;
+    auto cvt = dyn_cast<ttg::ConvertLayoutOp>(*v.getUsers().begin());
+    if (!cvt || !cvt->hasOneUse() ||
+        *cvt->getUsers().begin() != dot.getOperation())
+      return;
+  }
+  // Prove all rings legal before modifying any allocation.
   SmallVector<StagingRing, 2> rings;
   for (auto [copy, read] : llvm::zip(copies, reads)) {
     if (!wait->isBeforeInBlock(copy) || !copy->isBeforeInBlock(dot) ||
@@ -208,12 +229,14 @@ static void trySingleSlot(scf::ForOp loop) {
   for (auto ring : rings)
     collapseRing(ring);
 
-  // The existing wait makes the previous copies visible. All waves must
-  // finish both reads before any wave overwrites the shared slot.
-  reads[0]->moveAfter(wait);
-  reads[1]->moveAfter(reads[0]);
+  // All waves must finish reading the old panel before any overwrites it.
+  Operation *last = wait;
+  for (auto read : reads) {
+    read->moveAfter(last);
+    last = read;
+  }
   OpBuilder b(loop.getContext());
-  b.setInsertionPointAfter(reads[1]);
+  b.setInsertionPointAfter(last);
   gpu::BarrierOp::create(b, loop.getLoc());
 }
 

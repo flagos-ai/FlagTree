@@ -19,6 +19,7 @@ def test_legacy_pass_bindings():
     passes = libtriton.hcu.passes.ttgpuir
     # Existing callers omit the optional FP8 controls.
     passes.add_accelerate_matmul(pm, "gfx938", 0, 1, -1)
+    passes.add_block_pingpong(pm, 2)
     passes.add_optimize_epilogue(pm)
     passes.add_optimize_dot_operands(pm, "gfx938", False)
     passes.add_convert_to_buffer_ops(pm, "gfx938", False, False)
@@ -200,14 +201,14 @@ def test_buffer_offsets(gfx938, m, n, wm, stride, valid):
 
 
 @triton.jit
-def _scaled_grid(A, B, C, SA, SB, N: tl.constexpr, MASK: tl.constexpr):
+def _scaled_grid(A, B, C, SA, SB, N: tl.constexpr, MASK: tl.constexpr, BK: tl.constexpr = 128):
     i = tl.program_id(0) * 128
     j = tl.program_id(1) * 256
     m = tl.arange(0, 128)
     n = tl.arange(0, 256)
     acc = tl.full((128, 256), 0., tl.float32)
-    for t in range(10):
-        k = t * 128 + tl.arange(0, 128)
+    for t in range(1280 // BK):
+        k = t * BK + tl.arange(0, BK)
         a = tl.load(A + i * 1280 + m[:, None] * 1280 + k[None, :])
         b = tl.load(B + j * 1280 + n[None, :] * 1280 + k[:, None])
         acc = tl.dot(a, b, acc)
@@ -302,3 +303,409 @@ def test_fp8_cache_swizzle(gfx938, test_b, k, step, masked, expected):
         assert f"0x{(0x4000 | k) << 16:x}" in f.asm["amdgcn"]
         assert re.search(r"buffer_load_dwordx4 (?!.* lds).*offen", f.asm["amdgcn"])
         assert f.n_spills == 0
+
+
+def _prefetch_options(wm, waves):
+    return dict(num_warps=waves, num_stages=2, kpack=2, gemm_buffer_mode="double", fp8_warps_m=wm,
+                fold_load_to_dot_operand=True, fold_buffer_offsets=True, fp8_warp_epilogue=True,
+                optimize_epilogue=False, fp8_a_cache_swizzle=True, fp8_b_cache_swizzle=True)
+
+
+@pytest.mark.parametrize("wm,waves,pack", [(4, 4, 2), (1, 8, 2), (4, 4, 1)])
+def test_fp8_prefetch_codegen(monkeypatch, wm, waves, pack):
+    from triton.compiler import ASTSource
+    monkeypatch.setenv("AMDGCN_USE_BUFFER_OPS", "1")
+    target = GPUTarget("hip", "gfx938", 64)
+    if not hasattr(make_backend(target).parse_options({}), "fp8_b_cache_swizzle"):
+        pytest.skip("HCU compiler required")
+    sig = dict(zip(_scaled_grid.arg_names, ["*fp8e4nv", "*fp8e4nv", "*bf16", "*fp32", "*fp32"] + ["constexpr"] * 3))
+    attrs = {(i, ): [["tt.divisibility", 16], ["tt.pointer_range", 32]] for i in range(5)}
+    opts = _prefetch_options(wm, waves)
+    opts["kpack"] = pack
+    for hint in ("none", "local-prefetch"):
+        src = ASTSource(_scaled_grid, sig, {"N": 512, "MASK": False, "BK": 128}, attrs)
+        f = triton.compile(src, target=target, options=dict(opts, schedule_hint=hint))
+        prefetched = hint == "local-prefetch"
+        assert f.metadata.fp8_prefetched == prefetched
+        assert ("hcug.fp8_prefetched = true" in f.asm["ttgir"]) == prefetched
+        enabled = prefetched and pack == 2
+        assert ("call void @llvm.amdgcn.sched.group.barrier" in f.asm["llir"]) == enabled
+        if enabled:
+            assert "llvm.loop.unroll.disable" in f.asm["llir"]
+            assert "phi <4 x i8>" not in f.asm["llir"]
+            assert f.asm["ttgir"].count("hcug.fp8_cache_stride = 1280") == 2
+            assert "0x45000000" in f.asm["amdgcn"]
+            # The 1x8 grid still exchanges output fragments in the epilogue.
+            main, last, _ = f.asm["amdgcn"].rpartition("v_mmac")
+            assert last and "ds_write" not in main
+
+
+@pytest.mark.parametrize("wm,waves", [(4, 4), (1, 8)])
+def test_fp8_private_prefetch(gfx938, wm, waves):
+    m, n = 128, 512
+    a, b = [torch.randn((d, 1280), device="cuda").to(torch.float8_e4m3fn) for d in (m, n)]
+    sa, sb = [torch.rand(d, device="cuda") * .06 for d in (m, n)]
+    ref = ((a.float() @ b.float().T) * (sa[:, None] * sb[None, :])).bfloat16()
+    result = []
+    for hint in ("none", "local-prefetch"):
+        buf = torch.full((m * n + 512, ), -7., dtype=torch.bfloat16, device="cuda")
+        c = buf[256:-256].view(m, n)
+        c.fill_(float("nan"))
+        f = _scaled_grid[(1, 2)](a, b, c, sa, sb, n, False, schedule_hint=hint, **_prefetch_options(wm, waves))
+        torch.testing.assert_close(c, ref, rtol=.01, atol=.01)
+        assert (buf[:256] == -7).all() and (buf[-256:] == -7).all()
+        assert f.n_spills == 0
+        assert ("hcug.fp8_prefetched = true" in f.asm["ttgir"]) == (hint == "local-prefetch")
+        result.append(c)
+    assert torch.equal(*result)
+
+
+@pytest.mark.parametrize("wm,waves", [(4, 4), (1, 8)])
+@pytest.mark.parametrize("steps", [1, 2, 3, 5, 9, 10, 11])
+def test_prefetch_drain(gfx938, wm, waves, steps):
+    # Only the final K tile contributes. A missing fill or an early slot
+    # overwrite cannot hide behind the tolerance of the other tiles.
+    m, n, k = 128, 256, steps * 128
+    a, b = [torch.zeros((d, k), device="cuda") for d in (m, n)]
+    a[:, -128:] = (1 + torch.arange(m, device="cuda") % 7)[:, None]
+    b[:, -128:] = (1 + torch.arange(n, device="cuda") % 5)[:, None]
+    expected = 128 * a[:, -1:] * b[:, -1:].T
+    a, b = a.to(torch.float8_e4m3fn), b.to(torch.float8_e4m3fn)
+    buf = torch.full((m * n + 512, ), -7., device="cuda")
+    c = buf[256:-256].view(m, n)
+    f = _loop[(1, )](a, b, c, m, n, k, 128, 1, 0, schedule_hint="local-prefetch", **_prefetch_options(wm, waves))
+    torch.testing.assert_close(c, expected, atol=0., rtol=0.)
+    assert (buf[:256] == -7).all() and (buf[-256:] == -7).all()
+    assert ("hcug.fp8_prefetched = true" in f.asm["ttgir"]) == (steps > 1)
+    if steps >= 5:
+        assert "llvm.loop.unroll.disable" in f.asm["llir"]
+        assert f.asm["llir"].count("call void @llvm.amdgcn.sched.group.barrier") == 5
+
+
+@pytest.mark.parametrize("wm,waves", [(4, 4), (1, 8)])
+@pytest.mark.parametrize("bk,stride,valid", [(128, 1, 123), (128, 2, 0)])
+def test_prefetch_guards(gfx938, wm, waves, bk, stride, valid):
+    m, n, k = 128, 128, 1280
+    a = torch.randn((m, k), device="cuda").to(torch.float8_e4m3fn)
+    b = torch.randn((n, k * stride), device="cuda").to(torch.float8_e4m3fn)
+    c = torch.full((m, n), float("nan"), device="cuda")
+    f = _loop[(1, )](a, b, c, m, n, k, bk, stride, valid, schedule_hint="local-prefetch",
+                     **_prefetch_options(wm, waves))
+    ref = a.cpu().float() @ b.cpu().float()[:, ::stride].T
+    if valid:
+        ref[valid:] = 0
+    torch.testing.assert_close(c.cpu(), ref, atol=.01, rtol=.01)
+    # A loop-invariant mask is safe on the shared operand only.
+    enabled = bool(valid) and wm == 1
+    assert ("hcug.fp8_prefetched" in f.asm["ttgir"]) == enabled
+    if not enabled:
+        assert "call void @llvm.amdgcn.sched.group.barrier" not in f.asm["llir"]
+
+
+@triton.jit
+def _prefetch_pair(A, B, C, D, E, F, REVERSE: tl.constexpr):
+    if REVERSE:
+        _loop(D, E, F, 128, 128, 1280, 128, 1, 119)
+    _loop(A, B, C, 128, 128, 1280, 128, 1, 0)
+    if not REVERSE:
+        _loop(D, E, F, 128, 128, 1280, 128, 1, 119)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("mode", ["single", "double"])
+def test_mixed_prefetch_loops(gfx938, reverse, mode):
+
+    def inputs():
+        a, b = [torch.randn((d, 1280), device="cuda").to(torch.float8_e4m3fn) for d in (128, 128)]
+        c = torch.full((128, 128), float("nan"), device="cuda")
+        return a, b, c
+
+    a, b, c = inputs()
+    d, e, f = inputs()
+    # The masked A tile stays double buffered when it is shared. The
+    # other loop can reuse a single slot, in either program order.
+    opts = _prefetch_options(1, 8) if mode == "single" else _prefetch_options(4, 4)
+    opts["gemm_buffer_mode"] = mode
+    compiled = _prefetch_pair[(1, )](a, b, c, d, e, f, reverse, schedule_hint="local-prefetch", **opts)
+    for x, y, z, valid in [(a, b, c, 128), (d, e, f, 119)]:
+        ref = x.cpu().float() @ y.cpu().float().T
+        ref[valid:] = 0
+        torch.testing.assert_close(z.cpu(), ref, atol=.01, rtol=.01)
+    if mode == "single":
+        md = compiled.metadata
+        assert md.fp8_prefetched and md.fp8_lds_slots == -1
+        assert md.fp8_protected_loops == md.fp8_scheduled_loops == 0
+        assert "schedule:unknown_or_mixed_lds_slots" in md.fp8_pipeline_fallback
+        assert "call void @llvm.amdgcn.sched.group.barrier" not in compiled.asm["llir"]
+        return
+    assert compiled.asm["llir"].count("call void @llvm.amdgcn.sched.group.barrier") == 5
+    assert compiled.asm["ttgir"].count("hcug.fp8_cache_stride = 1280") == 2
+
+
+@triton.jit
+def _two_dots(A, B, D, C, F, UNROLL: tl.constexpr, DUAL: tl.constexpr):
+    m = tl.arange(0, 64)
+    n = tl.arange(0, 128)
+    acc = tl.full((64, 128), 0., tl.float32)
+    acc2 = tl.full((64, 128), 0., tl.float32)
+    for i in tl.range(0, 10, loop_unroll_factor=UNROLL):
+        k = i * 128 + tl.arange(0, 128)
+        a = tl.load(A + m[:, None] * 1280 + k[None, :])
+        b = tl.load(B + n[None, :] * 1280 + k[:, None])
+        acc = tl.dot(a, b, acc)
+        if DUAL:
+            d = tl.load(D + m[:, None] * 1280 + k[None, :])
+            acc2 = tl.dot(d, b, acc2)
+    tl.store(C + m[:, None] * 128 + n[None, :], acc)
+    if DUAL:
+        tl.store(F + m[:, None] * 128 + n[None, :], acc2)
+
+
+@pytest.mark.parametrize("unroll,dual", [(1, True), (1, False), (2, False)])
+def test_extra_prefetch_multi_dot(gfx938, unroll, dual):
+    a, b, d = [torch.randn((x, 1280), device="cuda").to(torch.float8_e4m3fn) for x in (64, 128, 64)]
+    c, f = [torch.full((64, 128), float("nan"), device="cuda") for _ in range(2)]
+    kernel = _two_dots[(1, )](a, b, d, c, f, unroll, dual, schedule_hint="local-prefetch", **_prefetch_options(4, 4))
+    torch.testing.assert_close(c.cpu(), a.cpu().float() @ b.cpu().float().T, atol=.01, rtol=.01)
+    if dual:
+        torch.testing.assert_close(f.cpu(), d.cpu().float() @ b.cpu().float().T, atol=.01, rtol=.01)
+    if dual or unroll == 2:
+        assert "hcug.fp8_prefetched" not in kernel.asm["ttgir"]
+        assert "call void @llvm.amdgcn.sched.group.barrier" not in kernel.asm["llir"]
+
+
+@pytest.mark.parametrize("wm,waves", [(4, 4), (1, 8)])
+@pytest.mark.parametrize("bk", [32, 64, 128, 256])
+@pytest.mark.parametrize("mode", ["single", "double"])
+def test_asymmetric_panels(gfx938, wm, waves, bk, mode):
+    m, n, k = 128, 128, bk * 5
+    a, b = [torch.randn((d, k), device="cuda").to(torch.float8_e4m3fn) for d in (m, n)]
+    c = torch.full((m, n), float("nan"), device="cuda")
+    opts = _prefetch_options(wm, waves)
+    opts["gemm_buffer_mode"] = mode
+    f = _loop[(1, )](a, b, c, m, n, k, bk, 1, 0, schedule_hint="local-prefetch", **opts)
+    torch.testing.assert_close(c.cpu(), a.cpu().float() @ b.cpu().float().T, atol=.01, rtol=.01)
+    assert "hcug.fp8_prefetched" in f.asm["ttgir"]
+    if mode == "double":
+        assert f.metadata.fp8_lds_slots == 2
+    if bk == 32:
+        assert "kWidth = 8" in f.asm["ttgir"]
+    if mode == "single" and bk >= 128:
+        assert f.metadata.fp8_lds_slots == 1
+        assert "gpu.barrier" in f.asm["ttgir"]
+        # Kernel-wide LDS includes scratch used by the FP32 store.
+        assert "ttg.memdesc<1x128x" in f.asm["ttgir"] or f"ttg.memdesc<1x{bk}x128x" in f.asm["ttgir"]
+
+
+@pytest.mark.parametrize("bk", [64, 128, 256])
+def test_prefetch_issue_groups(gfx938, bk):
+    a, b = [torch.randn((d, 1280), device="cuda").to(torch.float8_e4m3fn) for d in (128, 256)]
+    c = torch.empty((128, 256), device="cuda", dtype=torch.bfloat16)
+    sa, sb = [torch.rand(d, device="cuda") * .06 for d in (128, 256)]
+    f = _scaled_grid[(1, 1)](a, b, c, sa, sb, 256, False, bk, schedule_hint="local-prefetch", **_prefetch_options(1, 8))
+    ref = ((a.float() @ b.float().T) * (sa[:, None] * sb[None, :])).bfloat16()
+    torch.testing.assert_close(c, ref, atol=.01, rtol=.01)
+    assert f.asm["llir"].count("call void @llvm.amdgcn.sched.group.barrier") == 2 * (bk // 64) + 1
+
+
+@triton.jit
+def _matrix_ring(A, B, C, K: tl.constexpr):
+    m = tl.arange(0, 64)
+    acc = tl.full((64, 64), 0., tl.float32)
+    for i in range(K // 128):
+        k = i * 128 + tl.arange(0, 128)
+        a = tl.load(A + m[:, None] * K + k[None, :])
+        b = tl.load(B + k[:, None] * 64 + m[None, :])
+        acc = tl.dot(a, b, acc)
+    tl.store(C + m[:, None] * 64 + m[None, :], acc)
+
+
+@pytest.mark.parametrize("wm", [0, 1, 4])
+@pytest.mark.parametrize("steps", [5, 10])
+def test_matrix_ring(gfx938, wm, steps):
+    k = steps * 128
+    a = torch.randn((64, k), device="cuda").to(torch.float8_e4m3fn)
+    b = torch.randn((k, 64), device="cuda").to(torch.float8_e4m3fn)
+    c = torch.full((64, 64), float("nan"), device="cuda")
+    f = _matrix_ring[(1, )](a, b, c, k, num_warps=4, num_stages=2, kpack=1, fp8_warps_m=wm, lds_dot_operands=True,
+                            gemm_buffer_mode="double")
+    torch.testing.assert_close(c.cpu(), a.cpu().float() @ b.cpu().float(), atol=.01, rtol=.01)
+    assert f.metadata.fp8_matrix_reads == f.asm["amdgcn"].count("ds_read_m32x32_b8") > 0
+    assert f.n_spills == 0
+
+
+@pytest.mark.parametrize("wm,waves", [(4, 4), (1, 8)])
+@pytest.mark.parametrize("mode", ["single", "double"])
+def test_asymmetric_pingpong(gfx938, wm, waves, mode):
+    a, b = [torch.randn((d, 1280), device="cuda").to(torch.float8_e4m3fn) for d in (128, 256)]
+    c = torch.empty((128, 256), device="cuda", dtype=torch.bfloat16)
+    sa, sb = [torch.rand(d, device="cuda") * .06 for d in (128, 256)]
+    opts = _prefetch_options(wm, waves)
+    opts["gemm_buffer_mode"] = mode
+    with triton.knobs.hcu.scope():
+        triton.knobs.hcu.use_block_pingpong = True
+        f = _scaled_grid[(1, 1)](a, b, c, sa, sb, 256, False, **opts)
+    ref = ((a.float() @ b.float().T) * (sa[:, None] * sb[None, :])).bfloat16()
+    torch.testing.assert_close(c, ref, atol=.01, rtol=.01)
+    # The pingpong transform runs before single-slot contraction.
+    if mode == "single":
+        assert f.metadata.fp8_lds_slots == 1
+        assert not f.metadata.fp8_asymmetric_pingpong
+        assert "gpu.barrier" in f.asm["ttgir"]
+    else:
+        assert f.metadata.fp8_lds_slots == 2
+        assert "s_setprio" in f.asm["amdgcn"]
+        assert f.metadata.fp8_asymmetric_pingpong
+    # A legal schedule can still spill. Report the actual allocation.
+    spills = re.search(r"\.vgpr_spill_count:\s+(\d+)", f.asm["amdgcn"])
+    assert f.metadata.hcu_vgpr_spill_count == int(spills[1])
+
+
+@pytest.mark.parametrize("steps", [2, 5, 10, 11])
+@pytest.mark.parametrize("wm,waves", [(4, 4), (1, 8)])
+def test_paired_rounds(gfx938, steps, wm, waves):
+    k = 128 * steps
+    a, b = [torch.randn((d, k), device="cuda").to(torch.float8_e4m3fn) for d in (128, 256)]
+    ref = a.cpu().float() @ b.cpu().float().T
+    results = []
+    for unroll in (1, 2):
+        buf = torch.full((128 * 256 + 512, ), -7., device="cuda")
+        c = buf[256:-256].view(128, 256)
+        f = _loop[(1, )](a, b, c, 128, 256, k, 128, 1, 0, schedule_hint="local-prefetch", fp8_prefetch_unroll=unroll,
+                         **_prefetch_options(wm, waves))
+        torch.testing.assert_close(c.cpu(), ref, atol=.01, rtol=.01)
+        assert (buf[:256] == -7).all() and (buf[-256:] == -7).all()
+        results.append(c)
+        if unroll == 1 or steps == 2:
+            assert f.metadata.fp8_paired_loops == 0
+        if steps >= 5 and unroll == 2:
+            assert f.metadata.fp8_paired_loops == 1
+            assert "llvm.loop.unroll.disable" in f.asm["llir"]
+            assert f.metadata.fp8_schedule_hints == (15 if steps % 2 == 0 else 10)
+    assert torch.equal(*results)
+
+
+def test_prefetch_unroll_option():
+    backend = make_backend(GPUTarget("hip", "gfx938", 64))
+    if not hasattr(backend.parse_options({}), "fp8_prefetch_unroll"):
+        pytest.skip("HCU compiler required")
+    for bad in (0, True, -1, 129, 2.0):
+        with pytest.raises(ValueError, match="fp8_prefetch_unroll"):
+            backend.parse_options({"fp8_prefetch_unroll": bad})
+
+
+def test_pipeline_fallback_metadata(monkeypatch):
+    from triton.compiler import ASTSource
+    monkeypatch.setenv("AMDGCN_USE_BUFFER_OPS", "1")
+    target = GPUTarget("hip", "gfx938", 64)
+    if not hasattr(make_backend(target).parse_options({}), "fp8_prefetch_unroll"):
+        pytest.skip("HCU compiler required")
+    sig = dict(zip(_scaled_grid.arg_names, ["*fp8e4nv", "*fp8e4nv", "*bf16", "*fp32", "*fp32"] + ["constexpr"] * 3))
+    attrs = {(i, ): [["tt.divisibility", 16], ["tt.pointer_range", 32]] for i in range(5)}
+    opts = _prefetch_options(4, 4)
+    opts.update(schedule_hint="local-prefetch", fp8_prefetch_unroll=2, gemm_buffer_mode="single")
+    src = ASTSource(_scaled_grid, sig, {"N": 512, "MASK": False, "BK": 128}, attrs)
+    f = triton.compile(src, target=target, options=opts)
+    assert f.metadata.fp8_lds_slots == 1
+    assert f.metadata.fp8_prefetched and not f.metadata.fp8_paired_loops
+    assert "unroll:" in f.metadata.fp8_pipeline_fallback
+    assert "gpu.barrier" in f.asm["ttgir"]
+
+
+@triton.jit
+def _long_grid(A, B, C, SA, SB, N: tl.constexpr, BK: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, K: tl.constexpr):
+    m = tl.program_id(0) * BM + tl.arange(0, BM)
+    n = tl.program_id(1) * BN + tl.arange(0, BN)
+    acc = tl.full((BM, BN), 0., tl.float32)
+    for i in range(K // BK):
+        k = i * BK + tl.arange(0, BK)
+        a = tl.load(A + m[:, None] * K + k[None, :])
+        b = tl.load(B + n[None, :] * K + k[:, None])
+        acc = tl.dot(a, b, acc)
+    scale = tl.load(SA + m)[:, None] * tl.load(SB + n)[None, :]
+    tl.store(C + m[:, None] * N + n[None, :], (acc * scale).to(tl.bfloat16))
+
+
+@pytest.mark.parametrize("bk,factor,short_n", [
+    (128, 3, None),
+    (128, 5, None),
+    (64, 127, None),
+    (128, 5, 4096),
+    (128, 5, 32768),
+])
+def test_scoped_rounds(gfx938, bk, factor, short_n):
+    # Nine steady-state rounds with factor five peel four iterations.
+    # The remaining group has no backedge to protect the drain.
+    m, n, k = (16, short_n, 1280) if short_n else (512, 5120, 8192)
+    bm, bn, waves = (16, 64, 4) if short_n else (128, 256, 8)
+    a, b = [torch.randn((d, k), device="cuda").to(torch.float8_e4m3fn) for d in (m, n)]
+    sa, sb = [torch.rand(d, device="cuda") * .06 for d in (m, n)]
+    buf = torch.full((m * n + 2 * n, ), -7., dtype=torch.bfloat16, device="cuda")
+    c = buf[n:-n].view(m, n)
+    opts = _prefetch_options(1, waves)
+    opts["schedule_hint"] = "local-prefetch"
+    ref = torch.empty_like(c)
+    grid = (m // bm, n // bn)
+    _long_grid[grid](a, b, ref, sa, sb, n, bk, bm, bn, k, **opts)
+    for _ in range(3):
+        c.fill_(float("nan"))
+        f = _long_grid[grid](a, b, c, sa, sb, n, bk, bm, bn, k, fp8_prefetch_unroll=factor, **opts)
+        assert torch.equal(c, ref)
+        assert (buf[:n] == -7).all() and (buf[-n:] == -7).all()
+    assert f.metadata.fp8_lds_slots == 2 and f.metadata.fp8_paired_loops == 1
+    scopes = re.findall(r"call void @llvm.experimental.noalias.scope.decl\(metadata !(\d+)\)", f.asm["llir"])
+    assert len(scopes) == len(set(scopes)) == factor + (k // bk - 1) % factor
+    if (k // bk - 1) // factor == 1:
+        assert "br i1 true" in f.asm["llir"]
+    if factor == k // bk - 1:
+        # The last panel must be read before waves reuse LDS for writeback.
+        before_store = f.asm["amdgcn"].split("ds_write", 1)[0]
+        assert "ds_read" in before_store and "s_barrier" in before_store.rsplit("ds_read", 1)[1]
+
+
+@pytest.mark.parametrize("wm,waves", [(1, 8), (4, 4)])
+@pytest.mark.parametrize("bk,mode,factor", [
+    (32, "double", 1),
+    (64, "double", 3),
+    (128, "single", 1),
+    (256, "single", 1),
+])
+def test_prefetch_schedule_boundaries(gfx938, wm, waves, bk, mode, factor):
+    # Exercise a compact loop previously unrolled by O3 and the two possible
+    # operand orientations. Integer FP8 values make races visible without atol.
+    m = n = 128
+    k = 10 * bk
+    a, b = [torch.randint(-3, 4, (d, k), device="cuda").to(torch.float8_e4m3fn) for d in (m, n)]
+    ref = a.cpu().float() @ b.cpu().float().T
+    buf = torch.full((m * n + 512, ), -7., device="cuda")
+    c = buf[256:-256].view(m, n)
+    opts = _prefetch_options(wm, waves)
+    opts.update(gemm_buffer_mode=mode, schedule_hint="local-prefetch", fp8_prefetch_unroll=factor)
+    for _ in range(8):
+        c.fill_(float("nan"))
+        f = _loop[(1, )](a, b, c, m, n, k, bk, 1, 0, **opts)
+        torch.testing.assert_close(c.cpu(), ref, atol=0., rtol=0.)
+    assert (buf[:256] == -7).all() and (buf[-256:] == -7).all()
+    md = f.metadata
+    assert md.fp8_prefetched
+    # A dwordx2 load can be paired into a single DS instruction. Do not
+    # assume one scheduler group entry per IR read for that lowering.
+    if bk == 32:
+        assert md.fp8_protected_loops == md.fp8_scheduled_loops == 0
+        assert md.fp8_schedule_hints == 0
+        return
+    assert md.fp8_protected_loops == md.fp8_scheduled_loops == 1
+    assert md.fp8_paired_loops == int(factor > 1)
+    assert md.fp8_schedule_hints == (2 * (bk // 64) + 1) * factor
+    assert md.hcu_vgpr_spill_count == 0
+    if mode == "single":
+        assert md.fp8_lds_slots == 1
+        # Check the machine schedule, not just LLVM IR: the last LDS
+        # read must precede release and the first refill must follow it.
+        asm = f.asm["amdgcn"]
+        loop = asm.split("Inner Loop Header", 1)[1].split("s_cbranch", 1)[0]
+        before, current, refill = loop.split("s_barrier")
+        assert "ds_read" in current and "ds_read" not in before + refill
+        assert "lgkmcnt(0)" in current.rsplit("ds_read", 1)[1]
+        copies = r"buffer_load\w*[^\n]*\blds\b"
+        assert re.search(copies, refill) and not re.search(copies, before + current)

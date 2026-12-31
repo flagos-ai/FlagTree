@@ -14,6 +14,7 @@
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/Transforms/DecomposeScaledBlocked.h"
 #include "triton/Dialect/TritonGPU/Transforms/LayoutPropagationUtility.h"
+#include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Tools/LayoutUtils.h"
 #include "triton/Tools/LinearLayout.h"
 #include "llvm/ADT/TypeSwitch.h"
@@ -1024,6 +1025,23 @@ public:
     auto isDotChainTail = isChainDotTail(dotOp);
     if (!isDotChainTail)
       kWidth *= kPack;
+
+    // Packing consecutive MMACs must not duplicate a lane's K slice.
+    // A legal packed fragment spans whole instructions, divides the K
+    // panel and fits in a single 128-bit vector.
+    if (!isDotChainTail && isa<Float8E4M3FNType>(aElemType) &&
+        aElemType == bElemType && kDim && kBase) {
+      auto arch = getHCUArch(dotOp->getParentOfType<ModuleOp>());
+      if (arch && arch->split(':').first == "gfx938") {
+        int64_t bk = oldAType.getShape().back();
+        unsigned vectorElems = 128 / aElemType.getIntOrFloatBitWidth();
+        unsigned pack =
+            kPack > 0 ? std::min<unsigned>(kPack, vectorElems / kBase) : 1;
+        if (!pack || bk <= 0 || bk % (int64_t(kDim) * pack))
+          pack = 1;
+        kWidth = kBase * pack;
+      }
+    }
 
     // For FA fwd kernel with f16 elementTy, we limit the 2nd dot to have
     // kWidth = 4 so that the coversion from #mma (result of 1st dot)

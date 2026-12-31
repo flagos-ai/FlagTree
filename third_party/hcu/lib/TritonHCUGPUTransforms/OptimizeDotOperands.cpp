@@ -1,6 +1,7 @@
 #include "GemmOperandAnalysis.h"
 #include "TritonHCUGPUToLLVM/TargetUtils.h"
 #include "TritonHCUGPUTransforms/Passes.h"
+#include "hcu/lib/TritonHCUGPUToLLVM/TargetInfo.h"
 #include "mlir/IR/TypeUtilities.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Support/LogicalResult.h"
@@ -233,7 +234,7 @@ static bool allLanesActive(Value pred, unsigned depth = 0) {
 
 // Plan on the actual consumer grid, never on the number of producer waves.
 // A split-K/batched contraction has additional dimensions and falls through.
-static void planFP8(ModuleOp m, bool rewrite, bool dump) {
+static void planFP8(ModuleOp m, bool rewrite, bool dump, int64_t ldsCapacity) {
   using namespace gemm_plan;
   triton::HCU::ModuleAxisInfoAnalysis axis(m);
   SmallVector<OperandPlan, 4> selected;
@@ -265,14 +266,14 @@ static void planFP8(ModuleOp m, bool rewrite, bool dump) {
     int64_t acc = out.getNumElements() / (64 * w[0] * w[1]);
     int64_t bytes = a.ldsBytes + b.ldsBytes;
     // A shared operand can be consumed one K fragment at a time.
-    // Report the full footprint too. Only prune on the live lower bound.
+    // Report register estimates, but leave profitability to the caller.
     auto live = [](const OperandPlan &p) {
       return p.path == TransferPath::Shared
                  ? std::min<int64_t>(p.fragmentVGPR, 4)
                  : p.fragmentVGPR;
     };
     int64_t pressure = acc + live(a) + live(b);
-    bool feasible = pressure < 256 && bytes <= 65536;
+    bool feasible = bytes <= ldsCapacity;
     if (dump) {
       Object o;
       o["grid"] = Array{w[0], w[1]};
@@ -355,7 +356,8 @@ public:
       });
     bool dump = mlir::triton::tools::getBoolEnv("HCU_DUMP_GEMM_PLAN");
     if (fp8Direct || dump)
-      planFP8(m, fp8Direct, dump);
+      planFP8(m, fp8Direct, dump,
+              tt::HCU::TargetInfo(archGenerationName).getSharedMemorySize());
   }
 };
 

@@ -122,8 +122,13 @@ void init_triton_hcu_passes_ttgpuir(py::module &&m) {
   ADD_PASS_WRAPPER_0("add_reorder_instructions",
                      mlir::createTritonHCUGPUReorderInstructions);
   ADD_PASS_WRAPPER_0("add_fold_true_cmpi", mlir::createTritonHCUFoldTrueCmpI);
-  ADD_PASS_OPTION_WRAPPER_1("add_block_pingpong",
-                            mlir::createTritonHCUGPUBlockPingpong, int32_t);
+  m.def(
+      "add_block_pingpong",
+      [](mlir::PassManager &pm, int32_t stages, bool fp8SingleSlot) {
+        pm.addPass(
+            mlir::createTritonHCUGPUBlockPingpong({stages, fp8SingleSlot}));
+      },
+      py::arg("pm"), py::arg("num_stages"), py::arg("fp8_single_slot") = false);
   ADD_PASS_OPTION_WRAPPER_1("add_schedule_loops",
                             mlir::createTritonHCUGPUScheduleLoops, int);
   ADD_PASS_OPTION_WRAPPER_2("add_pipeline", mlir::createTritonHCUGPUPipeline,
@@ -621,6 +626,11 @@ void init_triton_hcu(py::module &&m) {
                                      inPath + " into object file " + outPath +
                                      " because " + errString.value());
         });
+
+  m.def("add_protect_fp8_prefetch_llvm_pass",
+        &mlir::triton::HCU::protectFP8Prefetch);
+  m.def("add_schedule_fp8_prefetch_llvm_pass",
+        &mlir::triton::HCU::scheduleFP8Prefetch);
 
   m.def("sink_fp8_store_addresses", &mlir::triton::HCU::sinkFP8StoreAddresses);
 
