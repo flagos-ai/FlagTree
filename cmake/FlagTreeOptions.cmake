@@ -277,18 +277,28 @@ macro(flagtree_configure_trident)
     # instead of deriving it itself, so the location is defined here only.
     set(TRIDENT_INSTALL_DIR_FILE "${CMAKE_BINARY_DIR}/trident-install-dir.txt")
 
-    # LLVM/MLIR for Trident. FlagTree's LLVM location is deliberately not
-    # passed on: the projects pin different LLVM revisions, so which tree
-    # Trident uses is decided by Trident's own CMake (TRIDENT_MLIR_ROOT,
-    # TRIDENT_LLVM_SYSPATH), not inherited from FlagTree.
-    if(NOT TRIDENT_MLIR_ROOT AND TRIDENT_LLVM_SYSPATH)
-      set(TRIDENT_MLIR_ROOT "${TRIDENT_LLVM_SYSPATH}")
+    # LLVM/MLIR for Trident. Trident no longer builds LLVM itself, so it must
+    # be pointed at an installation. TRIDENT_MLIR_ROOT / TRIDENT_LLVM_SYSPATH
+    # select one explicitly; without them Trident uses the tree FlagTree uses.
+    # FlagTree's location is exported by setup.py in the environment
+    # (LLVM_SYSPATH), it is not a CMake variable here.
+    if(NOT TRIDENT_MLIR_ROOT)
+      if(TRIDENT_LLVM_SYSPATH)
+        set(TRIDENT_MLIR_ROOT "${TRIDENT_LLVM_SYSPATH}")
+      elseif(DEFINED ENV{LLVM_SYSPATH} AND NOT "$ENV{LLVM_SYSPATH}" STREQUAL "")
+        set(TRIDENT_MLIR_ROOT "$ENV{LLVM_SYSPATH}")
+        set(TRIDENT_MLIR_ROOT_FROM_FLAGTREE TRUE)
+      endif()
     endif()
 
     message(STATUS "Trident: source ${TRIDENT_SOURCE_DIR}")
     message(STATUS "Trident: build ${TRIDENT_BINARY_DIR}")
     if(TRIDENT_MLIR_ROOT)
-      message(STATUS "Trident: LLVM/MLIR ${TRIDENT_MLIR_ROOT}")
+      if(TRIDENT_MLIR_ROOT_FROM_FLAGTREE)
+        message(STATUS "Trident: LLVM/MLIR ${TRIDENT_MLIR_ROOT} (FlagTree's; override with TRIDENT_MLIR_ROOT)")
+      else()
+        message(STATUS "Trident: LLVM/MLIR ${TRIDENT_MLIR_ROOT}")
+      endif()
     else()
       message(STATUS "Trident: LLVM/MLIR is selected by Trident's own CMake (TRIDENT_MLIR_ROOT unset)")
     endif()
@@ -297,15 +307,18 @@ endmacro()
 
 # Trident: build Trident as a separate CMake project.
 #
-# Trident is not added with add_subdirectory(): it has its own LLVM/MLIR tree
-# and its own MLIR Python bindings. Configuring it in FlagTree's process would
-# let one project resolve the other's packages, include paths or compile
-# definitions. A separate cmake process keeps the two apart.
+# Trident is not added with add_subdirectory(): it has its own MLIR Python
+# bindings and may use a different LLVM/MLIR tree than FlagTree. Configuring it
+# in FlagTree's process would let one project resolve the other's packages,
+# include paths or compile definitions. A separate cmake process keeps the two
+# apart.
 #
 # The Python package build exports FlagTree's LLVM location in the environment
 # (LLVM_SYSPATH, LLVM_INCLUDE_DIRS, LLVM_LIBRARY_DIR). Trident's top-level
-# CMake reads LLVM_SYSPATH, so those variables are unset for its configure and
-# build steps.
+# CMake reads LLVM_SYSPATH, and LLVM_INCLUDE_DIRS / LLVM_LIBRARY_DIR are what
+# find_package(MLIR) sets, so they are unset for Trident's configure and build
+# steps. The tree Trident is to use is passed explicitly as TRIDENT_MLIR_ROOT
+# instead (see flagtree_configure_trident).
 macro(flagtree_add_trident_components)
   if(TRITON_BUILD_TRIDENT)
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
@@ -356,6 +369,12 @@ macro(flagtree_add_trident_components)
       "-DPython3_EXECUTABLE:FILEPATH=${Python3_EXECUTABLE}"
       "-DPython_EXECUTABLE:FILEPATH=${Python3_EXECUTABLE}"
       "-DTRIDENT_PYTHON_PACKAGE_PREFIX=${TRIDENT_PYTHON_PACKAGE_PREFIX}")
+    # The backend, as a CMake variable as well as through the environment:
+    # Trident's CMake decides the HCU runtime on it, and a manual cmake run
+    # that only passes -DFLAGTREE_BACKEND would otherwise leave Trident on CUDA.
+    if(FLAGTREE_BACKEND)
+      list(APPEND _trident_cmake_args "-DFLAGTREE_BACKEND=${FLAGTREE_BACKEND}")
+    endif()
     if(CMAKE_GENERATOR STREQUAL "Ninja" AND CMAKE_MAKE_PROGRAM)
       list(APPEND _trident_cmake_args "-DCMAKE_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}")
     endif()

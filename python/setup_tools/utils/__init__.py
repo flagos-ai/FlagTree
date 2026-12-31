@@ -79,7 +79,7 @@ submodule_registrar = SubmoduleRegistrar(submodules=(
     # relative imports and TRIDENT_PYTHON_PACKAGE_PREFIX support in its checkout.
     {
         "name": "Trident", "url": "https://github.com/flagos-ai/Trident.git", "commit_id":
-        "1987bfa664f40e4bbe02b984ba10215af6aa339e"
+        "97eebad09ec3b3f0512f5acdfcbfefda225cce04"
     },
     {
         "name": "AscendNPU-IR", "url": "https://github.com/Ascend/AscendNPU-IR.git", "relative_path":
