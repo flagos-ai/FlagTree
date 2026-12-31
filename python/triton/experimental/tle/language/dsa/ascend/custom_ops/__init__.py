@@ -5,6 +5,8 @@ from .common import (
     SORT_IMPL_BASE,
     SORT_IMPL_S4096_K129_512,
     SORT_IMPL_S4096_K1_128_K2048,
+    FIXPIPE_RELU_NONE,
+    FIXPIPE_RELU_ENABLE,
 )
 # 面向用户的 custom op
 from .registry import (
@@ -21,6 +23,14 @@ from .registry import (
     unpack_sort,
     compare_scalar,
     cast_int4_to_fp16,
+    copy_gm_to_l1,
+    load3d_l1_to_l0a,
+    load3d_l1_to_l0b,
+    load2d_l1_to_l0a,
+    load2d_l1_to_l0b,
+    mmad_l0,
+    fixpipe_l0c_to_gm,
+    fixpipe_l0c_to_l1,
 )
 
 __all__ = [
@@ -40,4 +50,14 @@ __all__ = [
     "unpack_sort",
     "compare_scalar",
     "cast_int4_to_fp16",
+    "FIXPIPE_RELU_NONE",
+    "FIXPIPE_RELU_ENABLE",
+    "copy_gm_to_l1",
+    "load3d_l1_to_l0a",
+    "load3d_l1_to_l0b",
+    "load2d_l1_to_l0a",
+    "load2d_l1_to_l0b",
+    "mmad_l0",
+    "fixpipe_l0c_to_gm",
+    "fixpipe_l0c_to_l1",
 ]

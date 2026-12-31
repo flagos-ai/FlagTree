@@ -8,6 +8,7 @@ from .pipe import (PipeScheduler, pipe_reader, pipe_slot, pipe_value, pipe_wait_
 from .distributed import (MeshConfig, device_mesh, remote, shard_id, distributed_barrier, swizzle2d_Nz,
                           gemm_swizzle2d_Nz)
 from triton.language.extra.cann.extension.scope import scope
+from .cube import (copy_gm_to_l1, load3d, load2d, mmad, fixpipe)
 from . import custom_ops
 
 # ``custom_ops`` and ``core`` import the CANN language extension, which
@@ -57,5 +58,10 @@ __all__ = [
     "distributed_barrier",
     "swizzle2d_Nz",
     "gemm_swizzle2d_Nz",
+    "copy_gm_to_l1",
+    "load3d",
+    "load2d",
+    "mmad",
+    "fixpipe",
     "custom_ops",
 ]
