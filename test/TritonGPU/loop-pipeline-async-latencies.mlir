@@ -16,8 +16,8 @@ tt.func public @matmul_kernel_tma_persistent(%arg0: !tt.tensordesc<tensor<128x64
   %cst = arith.constant dense<0.000000e+00> : tensor<128x256xf32, #mma>
   %0 = arith.subi %arg3, %c2_i32 : i32
 
-  // CHECK: [[LHS_BUFFERS:%.*]] = ttg.local_alloc : () -> !ttg.memdesc<2x128x64xf16,
-  // CHECK: [[RHS_BUFFERS:%.*]] = ttg.local_alloc : () -> !ttg.memdesc<4x256x64xf16,
+  // CHECK: [[LHS_BUFFERS:%.*]] = ttg.local_alloc {ttg.pipeline_load_buffer} : () -> !ttg.memdesc<2x128x64xf16,
+  // CHECK: [[RHS_BUFFERS:%.*]] = ttg.local_alloc {ttg.pipeline_load_buffer} : () -> !ttg.memdesc<4x256x64xf16,
 
   // CHECK: [[LHS_BARS:%.*]] = ttg.local_alloc : () -> !ttg.memdesc<2x1xi64,
   // CHECK-NEXT: [[LHS_BAR0:%.*]] = ttg.memdesc_index [[LHS_BARS]]{{\[}}%c0_i32{{\]}}

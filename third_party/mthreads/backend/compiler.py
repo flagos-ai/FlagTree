@@ -960,6 +960,17 @@ def _mubin_private_memory_bytes(mubin_bytes: bytes) -> int:
     return 0
 
 
+def _codegen_opt_level(options: "MUSAOptions", metadata: Dict[str, object], capability: int,
+                       llc_major: Optional[int]) -> str:
+    # MP31 llc 14 fails to select a system-scope atomic i64 load at -O0.
+    # Use normal optimized lowering for that operation. Other FlagCX kernels
+    # keep the existing workaround for optimized codegen crashes.
+    needs_optimized_load = capability == 31 and llc_major == 14 and metadata.get("flagcx_system_i64_load")
+    if metadata.get("uses_flagcx") and not needs_optimized_load:
+        return "-O0"
+    return _llc_opt_level(options)
+
+
 def _llc_opt_level(options: "MUSAOptions") -> str:
     """Return the effective llc pass-manager optimization level."""
     level = "-O2"
@@ -1624,6 +1635,8 @@ class MUSABackend(BaseBackend):
         maxntidx = max(1, int(launch_num_warps) * int(options.warp_size))
         kernel_name_hint = src.get_entry_func_name() if hasattr(src, "get_entry_func_name") else ""
         mthreads.decorate_kernel_abi(llvm_mod, kernel_name_hint, maxntidx)
+        if capability == 31 and metadata.get("uses_flagcx"):
+            metadata["flagcx_system_i64_load"] = mthreads.has_musa_system_i64_load(llvm_mod)
         metadata["uses_mulhi_helper"] = mthreads.module_uses_mulhi_helper(llvm_mod)
 
         metadata["shared"] = src.get_int_attr("ttg.shared")
@@ -1691,14 +1704,11 @@ class MUSABackend(BaseBackend):
             print(ir_text)
 
         capability = _capability_from_arch(arch)
-        # FlagCX-linked kernels: bundled llc crashes in MachineDominatorTree / ISel
-        # at -O1/-O2; -O0 is a known-good workaround until the bitcode/llc gap closes.
-        llc_opt_level = "-O0" if metadata.get("uses_flagcx") else _llc_opt_level(opt)
         llc_opts = [
             "-march=mtgpu",
             f"-mcpu=mp_{capability}",
             *_llc_opaque_pointer_options(llc_major),
-            llc_opt_level,
+            _codegen_opt_level(opt, metadata, capability, llc_major),
             "-filetype=obj",
         ]
         if not metadata.get("uses_flagcx"):
@@ -1729,7 +1739,7 @@ class MUSABackend(BaseBackend):
                     "-march=mtgpu",
                     f"-mcpu=mp_{capability}",
                     *_llc_opaque_pointer_options(llc_asm_major),
-                    llc_opt_level,
+                    _codegen_opt_level(opt, metadata, capability, llc_asm_major),
                     "-filetype=asm",
                     "-o",
                     str(asm_file),

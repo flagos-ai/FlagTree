@@ -75,6 +75,28 @@ def test_unsupported_scalar_storage_reports_before_flir(lower, element, message,
     assert message in stderr
 
 
+@pytest.mark.parametrize("store", [False, True])
+def test_unsupported_tensor_i64_storage_reports_before_flir(lower, store):
+    body = ("%zero = arith.constant dense<0> : tensor<4xi64>\n"
+            "tt.store %ptrs, %zero : tensor<4x!tt.ptr<i64>>"
+            if store else "%loaded = tt.load %ptrs : tensor<4x!tt.ptr<i64>>\n"
+            "%narrow = arith.trunci %loaded : tensor<4xi64> to tensor<4xi32>\n"
+            "%out_base = tt.splat %out : !tt.ptr<i32> -> tensor<4x!tt.ptr<i32>>\n"
+            "%out_ptrs = tt.addptr %out_base, %range : tensor<4x!tt.ptr<i32>>, tensor<4xi32>\n"
+            "tt.store %out_ptrs, %narrow : tensor<4x!tt.ptr<i32>>")
+    stderr = lower(
+        f"""module {{
+      tt.func @unsupported_tensor(%pointer: !tt.ptr<i64>, %out: !tt.ptr<i32>) {{
+        %range = tt.make_range {{start = 0 : i32, end = 4 : i32}} : tensor<4xi32>
+        %base = tt.splat %pointer : !tt.ptr<i64> -> tensor<4x!tt.ptr<i64>>
+        %ptrs = tt.addptr %base, %range : tensor<4x!tt.ptr<i64>>, tensor<4xi32>
+        {body}
+        tt.return
+      }}
+    }}""", expected=1)
+    assert "does not preserve i64 tensor memory" in stderr
+
+
 def test_partial_singleton_control_read_materializes_real_mm(lower):
     text = lower("""module {
       tt.func @read(%input: !tt.ptr<i32>) -> i32 {

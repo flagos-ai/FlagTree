@@ -258,3 +258,89 @@ module {
     return %r : tensor<4xf64>
   }
 }
+
+// -----
+
+// 64-bit integer kernel elementwise ops and kernel.range are bridged through
+// i32 at the SDK boundary so ev-rewrite-data-type leaves their regions valid.
+// CHECK-LABEL: func.func @wide_integer_kernel_ops
+// CHECK: "kernel.bitwise_and"({{.*}}) <{operandSegmentSizes = array<i32: 2, 1>}> ({
+// CHECK: ^bb0({{.*}}: i32, {{.*}}: i32, {{.*}}: i32):
+// CHECK: -> tensor<4xi32>
+// CHECK: "kernel.shift_left"({{.*}}) <{operandSegmentSizes = array<i32: 2, 1>}> ({
+// CHECK: -> tensor<4xi32>
+// CHECK: "kernel.truncdiv"({{.*}}) <{operandSegmentSizes = array<i32: 2, 1>}> ({
+// CHECK: -> tensor<4xi32>
+// CHECK: "kernel.mod"({{.*}}) <{operandSegmentSizes = array<i32: 2, 1>}> ({
+// CHECK: -> tensor<4xi32>
+// CHECK: "kernel.range"({{.*}}) <{operandSegmentSizes = array<i32: 2, 1>}> ({
+// CHECK: -> tensor<4xi32>
+module {
+  func.func @wide_integer_kernel_ops(%a: tensor<4xi64>, %b: tensor<4xi64>, %start: i64, %step: i64) -> (tensor<4xi64>, tensor<4xi64>) {
+    %i0 = bufferization.alloc_tensor() : tensor<4xi64>
+    %and = "kernel.bitwise_and"(%a, %b, %i0) <{operandSegmentSizes = array<i32: 2, 1>}> ({
+    ^bb0(%x: i64, %y: i64, %out: i64):
+      %v = arith.andi %x, %y : i64
+      linalg.yield %v : i64
+    }) : (tensor<4xi64>, tensor<4xi64>, tensor<4xi64>) -> tensor<4xi64>
+    %i1 = bufferization.alloc_tensor() : tensor<4xi64>
+    %shl = "kernel.shift_left"(%and, %b, %i1) <{operandSegmentSizes = array<i32: 2, 1>}> ({
+    ^bb0(%x: i64, %y: i64, %out: i64):
+      %v = arith.shli %x, %y : i64
+      linalg.yield %v : i64
+    }) : (tensor<4xi64>, tensor<4xi64>, tensor<4xi64>) -> tensor<4xi64>
+    %i2 = bufferization.alloc_tensor() : tensor<4xi64>
+    %div = "kernel.truncdiv"(%shl, %b, %i2) <{operandSegmentSizes = array<i32: 2, 1>}> ({
+    ^bb0(%x: i64, %y: i64, %out: i64):
+      %v = arith.divsi %x, %y : i64
+      linalg.yield %v : i64
+    }) : (tensor<4xi64>, tensor<4xi64>, tensor<4xi64>) -> tensor<4xi64>
+    %i3 = bufferization.alloc_tensor() : tensor<4xi64>
+    %mod = "kernel.mod"(%div, %b, %i3) <{operandSegmentSizes = array<i32: 2, 1>}> ({
+    ^bb0(%x: i64, %y: i64, %out: i64):
+      %v = arith.remsi %x, %y : i64
+      linalg.yield %v : i64
+    }) : (tensor<4xi64>, tensor<4xi64>, tensor<4xi64>) -> tensor<4xi64>
+    %i4 = bufferization.alloc_tensor() : tensor<4xi64>
+    %rng = "kernel.range"(%start, %step, %i4) <{operandSegmentSizes = array<i32: 2, 1>}> ({
+    ^bb0(%s: i64, %st: i64, %out: i64):
+      %idx = linalg.index 0 : index
+      %idx64 = arith.index_cast %idx : index to i64
+      %mul = arith.muli %idx64, %st : i64
+      %add = arith.addi %s, %mul : i64
+      linalg.yield %add : i64
+    }) : (i64, i64, tensor<4xi64>) -> tensor<4xi64>
+    return %mod, %rng : tensor<4xi64>, tensor<4xi64>
+  }
+}
+
+// -----
+
+// Static tensor loop-carried values in scf.while are staged in a memref.alloc
+// outside the loop so scf.condition carries only scalar operands.
+// CHECK-LABEL: func.func @while_tensor_accumulator
+// CHECK: %[[BUF:.*]] = memref.alloc() : memref<1xf32>
+// CHECK: bufferization.materialize_in_destination %arg0 in writable %[[BUF]]
+// CHECK: scf.while (%[[I:.*]] = %arg1) : (i32) -> i32
+// CHECK: scf.condition({{.*}}) %[[I]] : i32
+// CHECK: bufferization.to_tensor %[[BUF]] restrict : memref<1xf32> to tensor<1xf32>
+// CHECK: bufferization.materialize_in_destination {{.*}} in writable %[[BUF]]
+// CHECK: scf.yield {{.*}} : i32
+// CHECK: %[[OUT:.*]] = bufferization.to_tensor %[[BUF]] restrict writable : memref<1xf32> to tensor<1xf32>
+// CHECK: return %[[OUT]] : tensor<1xf32>
+module {
+  func.func @while_tensor_accumulator(%init: tensor<1xf32>, %start: i32, %limit: i32, %delta: tensor<1xf32>) -> tensor<1xf32> {
+    %c1 = arith.constant 1 : i32
+    %res:2 = scf.while (%acc = %init, %i = %start) : (tensor<1xf32>, i32) -> (tensor<1xf32>, i32) {
+      %cond = arith.cmpi slt, %i, %limit : i32
+      scf.condition(%cond) %acc, %i : tensor<1xf32>, i32
+    } do {
+    ^bb0(%acc: tensor<1xf32>, %i: i32):
+      %empty = bufferization.alloc_tensor() : tensor<1xf32>
+      %next = linalg.add ins(%acc, %delta : tensor<1xf32>, tensor<1xf32>) outs(%empty : tensor<1xf32>) -> tensor<1xf32>
+      %next_i = arith.addi %i, %c1 : i32
+      scf.yield %next, %next_i : tensor<1xf32>, i32
+    }
+    return %res#0 : tensor<1xf32>
+  }
+}

@@ -44,6 +44,14 @@ def _read_peer(source, out, mesh: tl.constexpr, peer: tl.constexpr):
 
 
 @triton.jit
+def _remote_with_node_options(source, local, mesh: tl.constexpr, signal: tl.constexpr):
+    if signal:
+        tle.remote(source, 1, scope=mesh, signal_slot=0)
+    else:
+        tle.remote(source, 1, scope=mesh, local_mem=local)
+
+
+@triton.jit
 def _barrier(mesh: tl.constexpr, space: tl.constexpr):
     tle.distributed_barrier(mesh, space=space)
 
@@ -84,6 +92,13 @@ def test_ascend_remote_accepts_compile_time_device_coordinate():
     mesh = tle.device_mesh({"device": 2})
     ttir = _compile_ttir(_read_peer, {"source": "*fp32", "out": "*fp32"}, mesh=mesh, peer=(1, ))
     assert '"dist.aclshmem_ptr_float"' in ttir
+
+
+@pytest.mark.parametrize("signal", [True, False], ids=["slot-zero", "local-mem"])
+def test_ascend_remote_rejects_node_options(signal):
+    with pytest.raises(CompilationError, match="require node space"):
+        _compile_ttir(_remote_with_node_options, {"source": "*fp32", "local": "u64"},
+                      mesh=tle.device_mesh({"device": 2}), signal=signal)
 
 
 @pytest.mark.parametrize("peer, error", [

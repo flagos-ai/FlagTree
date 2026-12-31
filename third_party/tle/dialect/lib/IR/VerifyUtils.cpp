@@ -115,6 +115,13 @@ llvm::LogicalResult verifyTransferMarker(RemotePointersOp op) {
       return op.emitOpError() << space
                               << " remote pointer marker element type must be "
                                  "byte-addressable";
+    if (Value slot = op.getSignalSlot()) {
+      if (auto value = getConstantIntValue(slot); value && *value < 0)
+        return op.emitOpError("expects constant signal_slot to be >= 0");
+      if (op.getOrderAttr() &&
+          op.getOrderAttr().getValue() != MemoryOrder::RELAXED)
+        return op.emitOpError("a signaled network PUT requires relaxed order");
+    }
     if (std::optional<int64_t> peer = getConstantIntValue(op.getShardId());
         peer && *peer < 0)
       return op.emitOpError() << "expects constant peer to be >= 0";
@@ -169,6 +176,9 @@ LogicalResult verifyRemoteTransfer(Operation *op, Value src, Value dstMem,
       constant && *constant <= 0)
     return emitError() << "expects constant nelems to be > 0";
 
+  if (auto put = dyn_cast<RemotePutOp>(op); put && put.getSignalSlot())
+    if (failed(verifyNonNegativeConstant(put.getSignalSlot(), "signal_slot")))
+      return failure();
   if (failed(verifyNonNegativeConstant(peer, "peer")) ||
       failed(verifyNonNegativeConstant(srcOffset, "src_offset")) ||
       failed(verifyNonNegativeConstant(dstOffset, "dst_offset")))

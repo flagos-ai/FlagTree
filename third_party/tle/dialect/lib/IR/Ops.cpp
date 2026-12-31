@@ -1322,6 +1322,12 @@ LogicalResult DistributedBarrierOp::verify() {
 }
 
 LogicalResult RemotePutOp::verify() {
+  if (getSignalSlot()) {
+    if (getTeamKind() != FlagCXTeamKind::WORLD)
+      return emitOpError("signal_slot requires a WORLD peer");
+    if (getOrder() != MemoryOrder::RELAXED)
+      return emitOpError("a signaled network PUT requires relaxed order");
+  }
   return verifyRemoteTransfer(getOperation(), getSrc(), getDstMem(), getComm(),
                               getPeer(), getSrcOffset(), getDstOffset(),
                               getNelems(), getContextIdAttr(),
@@ -1337,6 +1343,8 @@ LogicalResult RemoteGetOp::verify() {
 
 LogicalResult RemotePointersOp::verify() {
   StringRef spaceAttr = getSpace();
+  if (spaceAttr != "node" && (getSignalSlot() || getLocalMem()))
+    return emitOpError("signal_slot and local_mem require node space");
 
   if (getTransfer() && spaceAttr != "device")
     return emitOpError() << "transfer marker attribute requires device space";

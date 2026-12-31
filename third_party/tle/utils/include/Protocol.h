@@ -35,138 +35,90 @@
 
 namespace ttg = mlir::triton::gpu;
 
-/* --------------- Definitions --------------- */
-
 namespace mlir::triton::tle::protocol {
 
-/* --------------- Protocol  --------------- */
+struct Protocol {
+  using Result = FailureOr<SmallVector<Value>>;
 
-struct Protocol {};
+  template <typename T, typename = void> struct CheckRequires {
+    static constexpr bool satisfied = false;
+  };
 
-template <typename T> struct ProtocolT : public Protocol {
-  using E = T;
-  static SmallVector<Value> apply(TritonOpBuilder &builder, TypeRange &tgts,
-                                  TypedValue<E> src);
+  template <typename T>
+  struct CheckRequires<T,
+                       std::void_t<typename T::Source, decltype(&T::apply)>> {
+    using Expected = Result (*)(TritonOpBuilder &, TypeRange &,
+                                TypedValue<typename T::Source>);
+    static constexpr bool satisfied =
+        std::is_base_of_v<Protocol, T> &&
+        std::is_same_v<decltype(&T::apply), Expected>;
+  };
+};
+
+// The source type selects a single protocol. A target mismatch is terminal.
+// Only successful conversions consume a prefix of the remaining target types.
+template <typename First, typename... Rest> struct Protocols {
+  static_assert(Protocol::CheckRequires<First>::satisfied &&
+                    (Protocol::CheckRequires<Rest>::satisfied && ...),
+                "Protocol requires a Source type and a static apply function");
+
+  static Protocol::Result apply(TritonOpBuilder &builder, TypeRange &tgts,
+                                Value src) {
+    using Source = typename First::Source;
+    if (auto value = dyn_cast<TypedValue<Source>>(src))
+      return First::apply(builder, tgts, value);
+
+    if constexpr (sizeof...(Rest) > 0)
+      return Protocols<Rest...>::apply(builder, tgts, src);
+    else
+      return failure();
+  }
+};
+
+template <typename T> struct Scalar : Protocol {
+  using Source = T;
+
+  static Result apply(TritonOpBuilder &, TypeRange &tgts, TypedValue<T> src) {
+    if (tgts.empty() || tgts.front() != src.getType())
+      return failure();
+    tgts = tgts.drop_front();
+    return SmallVector<Value>{src};
+  }
 };
 
 namespace signature {
-struct RankedTensorPattern final : public ProtocolT<RankedTensorType> {
-  static SmallVector<Value> apply(TritonOpBuilder &builder, TypeRange &tgts,
-                                  TypedValue<E> src);
+struct RankedTensor : Protocol {
+  using Source = RankedTensorType;
+  static Result apply(TritonOpBuilder &builder, TypeRange &tgts,
+                      TypedValue<Source> src);
 };
 
-struct MemDescPattern final : public ProtocolT<ttg::MemDescType> {
-  static SmallVector<Value> apply(TritonOpBuilder &builder, TypeRange &tgts,
-                                  TypedValue<E> src);
+struct MemDesc : Protocol {
+  using Source = ttg::MemDescType;
+  static Result apply(TritonOpBuilder &builder, TypeRange &tgts,
+                      TypedValue<Source> src);
 };
 
-struct PointerPattern : public ProtocolT<PointerType> {
-  static SmallVector<Value> apply(TritonOpBuilder &builder, TypeRange &tgts,
-                                  TypedValue<E> src);
+struct Pointer : Protocol {
+  using Source = PointerType;
+  static Result apply(TritonOpBuilder &builder, TypeRange &tgts,
+                      TypedValue<Source> src);
 };
-
 } // namespace signature
 
 namespace ret {
-
-struct LLVMStructurePattern final : public ProtocolT<LLVM::LLVMStructType> {
-  static SmallVector<Value> apply(TritonOpBuilder &builder, TypeRange &tgts,
-                                  TypedValue<E> src);
+struct LLVMStructure : Protocol {
+  using Source = LLVM::LLVMStructType;
+  static Result apply(TritonOpBuilder &builder, TypeRange &tgts,
+                      TypedValue<Source> src);
 };
-
 } // namespace ret
 
-struct IntegerPattern final : public ProtocolT<IntegerType> {
-  static SmallVector<Value> apply(TritonOpBuilder &builder, TypeRange &tgts,
-                                  TypedValue<E> src);
-};
-
-struct FloatPattern final : public ProtocolT<FloatType> {
-  static SmallVector<Value> apply(TritonOpBuilder &builder, TypeRange &tgts,
-                                  TypedValue<E> src);
-};
-
-/* --------------- ProtocolPattern --------------- */
-
-struct ProtocolPattern {};
-
-template <typename... Ps> struct ProtocolPatternT : public ProtocolPattern {
-  static SmallVector<Value> apply(TritonOpBuilder &builder, TypeRange &tgts,
-                                  Value src);
-};
-
-template <> struct ProtocolPatternT<> {
-  static SmallVector<Value> apply(TritonOpBuilder &builder, TypeRange &tgts,
-                                  Value src);
-};
-
-template <typename P, typename... Ps> struct ProtocolPatternT<P, Ps...> {
-  static SmallVector<Value> apply(TritonOpBuilder &builder, TypeRange &tgts,
-                                  Value src);
-};
-
-using SignaturePattern =
-    ProtocolPatternT<signature::RankedTensorPattern, signature::MemDescPattern,
-                     signature::PointerPattern, IntegerPattern, FloatPattern>;
-using ReturnPattern =
-    ProtocolPatternT<ret::LLVMStructurePattern, IntegerPattern, FloatPattern>;
-
-/* --------------- PatternUtils --------------- */
-
-template <typename P, typename = void> struct ProtocolPatternImpl {
-  static SmallVector<Value> apply(TritonOpBuilder &builder, TypeRange &tgts,
-                                  Value src);
-};
-
-template <typename P>
-struct ProtocolPatternImpl<P,
-                           std::enable_if_t<std::is_base_of_v<Protocol, P>>> {
-  static SmallVector<Value> apply(TritonOpBuilder &builder, TypeRange &tgts,
-                                  Value src);
-};
-
-template <typename P>
-struct ProtocolPatternImpl<
-    P, std::enable_if_t<std::is_base_of_v<ProtocolPattern, P>>> {
-  static SmallVector<Value> apply(TritonOpBuilder &builder, TypeRange &tgts,
-                                  Value src);
-};
-
-/* --------------- Implementatoins --------------- */
-
-/* --------------- ProtocolPattern --------------- */
-
-template <typename P, typename... Ps>
-SmallVector<Value> ProtocolPatternT<P, Ps...>::apply(TritonOpBuilder &builder,
-                                                     TypeRange &tgts,
-                                                     Value src) {
-  using E = typename P::E;
-  SmallVector<Value> rets = ProtocolPatternImpl<P>::apply(builder, tgts, src);
-  rets.append(ProtocolPatternT<Ps...>::apply(builder, tgts, src));
-  return rets;
-}
-
-/* --------------- PatternUtils --------------- */
-
-template <typename P>
-SmallVector<Value>
-ProtocolPatternImpl<P, std::enable_if_t<std::is_base_of_v<Protocol, P>>>::apply(
-    TritonOpBuilder &builder, TypeRange &tgts, Value src) {
-  using E = typename P::E;
-  if (TypedValue<E> v = dyn_cast<TypedValue<E>>(src)) {
-    return P::apply(builder, tgts, v);
-  } else {
-    return {};
-  }
-}
-
-template <typename P>
-SmallVector<Value>
-ProtocolPatternImpl<P,
-                    std::enable_if_t<std::is_base_of_v<ProtocolPattern, P>>>::
-    apply(TritonOpBuilder &builder, TypeRange &tgts, Value src) {
-  return P::apply(builder, tgts, src);
-}
+using SignatureProtocols =
+    Protocols<signature::RankedTensor, signature::MemDesc, signature::Pointer,
+              Scalar<IntegerType>, Scalar<FloatType>>;
+using ReturnProtocols =
+    Protocols<ret::LLVMStructure, Scalar<IntegerType>, Scalar<FloatType>>;
 
 } // namespace mlir::triton::tle::protocol
 
