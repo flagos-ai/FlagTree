@@ -596,7 +596,8 @@ def test_paired_rounds(gfx938, steps, wm, waves):
     assert torch.equal(*results)
 
 
-def test_block_pingpong_option():
+def test_block_pingpong_option(monkeypatch):
+    monkeypatch.delenv("TRITON_HIP_USE_BLOCK_PINGPONG", raising=False)
     backend = make_backend(GPUTarget("hip", "gfx938", 64))
     default = backend.parse_options({})
     if not hasattr(default, "fp8_prefetch_unroll"):
@@ -613,6 +614,85 @@ def test_block_pingpong_option():
     for bad in (0, 1, "false"):
         with pytest.raises(ValueError, match="use_block_pingpong"):
             backend.parse_options({"use_block_pingpong": bad})
+
+
+@pytest.mark.parametrize("name", ["use_block_pingpong", "use_in_thread_transpose", "use_async_copy"])
+def test_hcu_pipeline_snapshot(monkeypatch, name):
+    backend = make_backend(GPUTarget("hip", "gfx938", 64))
+    if not hasattr(backend.parse_options({}), "env_options_resolved"):
+        pytest.skip("HCU compiler required")
+    env = "TRITON_HIP_" + name.upper()
+    monkeypatch.setenv(env, "0")
+    before = {}
+    backend.set_env_option_defaults(before)
+    monkeypatch.setenv(env, "1")
+    after = {}
+    backend.set_env_option_defaults(after)
+    assert before != after
+    frozen = backend.parse_options(before)
+    assert getattr(frozen, name) is False
+    assert backend.parse_options(vars(frozen).copy()).hash() == frozen.hash()
+    current = backend.parse_options({})
+    assert getattr(current, name) is True
+    assert current.hash() != frozen.hash()
+    assert current.hash() == backend.parse_options(after).hash()
+    with pytest.raises(ValueError, match=name):
+        backend.parse_options({name: "false"})
+
+
+def test_block_pingpong_jit_cache(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from types import SimpleNamespace
+
+    target = GPUTarget("hip", "gfx938", 64)
+    if not hasattr(make_backend(target).parse_options({}), "env_options_resolved"):
+        pytest.skip("HCU compiler required")
+    driver = SimpleNamespace(get_current_target=lambda: target, get_current_device=lambda: 0,
+                             get_current_stream=lambda device: 0)
+    monkeypatch.setattr(triton.runtime.driver, "_active", driver)
+    monkeypatch.setattr(_scaled_grid, "device_caches", _scaled_grid.device_caches.copy())
+    _scaled_grid.device_caches.clear()
+    monkeypatch.setenv("AMDGCN_USE_BUFFER_OPS", "1")
+    env = "TRITON_HIP_USE_BLOCK_PINGPONG"
+    monkeypatch.delenv(env, raising=False)
+
+    def warmup():
+        return _scaled_grid.warmup(torch.float8_e4m3fn, torch.float8_e4m3fn, torch.bfloat16, torch.float32,
+                                   torch.float32, 256, False, grid=(1, 1), use_block_pingpong=False,
+                                   **_prefetch_options(4, 4))
+
+    specializations = []
+
+    def capture(**kwargs):
+        specializations.append(kwargs["compile"]["specialization_data"])
+
+    monkeypatch.setattr(triton.knobs.runtime, "jit_cache_hook", capture)
+    # Delay compilation until after the process override changes.
+    gate = Event()
+    with ThreadPoolExecutor(max_workers=1) as pool, triton.AsyncCompileMode(pool):
+        pool.submit(gate.wait, 30)
+        try:
+            pending = warmup()
+        finally:
+            monkeypatch.setenv(env, "1")
+            gate.set()
+    disabled = pending.result()
+    assert not disabled.metadata.fp8_asymmetric_pingpong
+    enabled = warmup()
+    assert enabled.metadata.fp8_asymmetric_pingpong
+    assert warmup() is enabled
+    monkeypatch.delenv(env)
+    assert warmup() is disabled
+    assert len(specializations) == 2
+
+    # A serialized specialization retains its original key and schedule.
+    monkeypatch.setenv(env, "1")
+    _scaled_grid.device_caches[0][0].clear()
+    restored = _scaled_grid.preload(specializations[0])
+    assert not restored.metadata.fp8_asymmetric_pingpong
+    monkeypatch.delenv(env)
+    assert warmup() is restored
 
 
 def test_block_pingpong_codegen(monkeypatch):

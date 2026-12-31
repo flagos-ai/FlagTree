@@ -81,23 +81,19 @@ def _make_resolve_dot_scaled(arch: str):
 
 
 def is_pingpong_schedule_enabled(arch, use_async_copy, option=None):
-    # Preserve the process override for debugging and existing deployments.
-    override = knobs.hcu.use_block_pingpong
-    if override is not None:
-        return override
     if option is not None:
         return option
     return arch == "gfx942" or (arch == "gfx950" and use_async_copy is True)
 
 
-def is_in_thread_transpose_enabled(arch, in_thread_transpose=False):
+def is_in_thread_transpose_enabled(arch, in_thread_transpose=False, override=None):
     # gfx938 reads a transposed dot operand out of LDS two bytes at a time
     # otherwise; transposing in registers first keeps both the local stores and
     # the local loads wide (1.17-1.35x on sparse MLA prefill). It is opt-in
     # there rather than on by default, because it also costs up to 9% on
     # kernels whose transposed operand is already read efficiently.
-    if knobs.hcu.use_in_thread_transpose is not None:
-        return knobs.hcu.use_in_thread_transpose
+    if override is not None:
+        return override
     return arch == "gfx942" or (arch == "gfx938" and in_thread_transpose)
 
 
@@ -179,6 +175,9 @@ class HIPOptions:
 
     # Request BlockPingpong for this kernel. None keeps the architecture default.
     use_block_pingpong: Optional[bool] = None
+    use_in_thread_transpose: Optional[bool] = None
+    use_async_copy: bool = False
+    env_options_resolved: bool = False
     async_copy_use_single_buffer: bool = True
     # Unroll only after scheduling (tl.range unroll runs before it).
     fp8_prefetch_unroll: int = 1
@@ -231,8 +230,13 @@ class HIPOptions:
     wdra_num_mma_regs_tail: int = None
 
     def __post_init__(self):
-        if self.use_block_pingpong is not None and not isinstance(self.use_block_pingpong, bool):
-            raise ValueError("use_block_pingpong must be a bool or None")
+        for name in ("use_block_pingpong", "use_in_thread_transpose"):
+            value = getattr(self, name)
+            if value is not None and not isinstance(value, bool):
+                raise ValueError(f"{name} must be a bool or None")
+        for name in ("use_async_copy", "env_options_resolved"):
+            if not isinstance(getattr(self, name), bool):
+                raise ValueError(f"{name} must be a bool")
         gfx_major = int(self.arch[3:-2])  # Drop "gfx" prefix and minor/patch number
         warp_size = 32 if gfx_major >= 10 else 64
         object.__setattr__(self, 'warp_size', warp_size)
@@ -261,9 +265,15 @@ class HIPOptions:
 
     def hash(self):
         values = dict(self.__dict__)
-        # Keep the pre-existing option hash for kernels that omit the switch.
+        # Resolution state does not affect codegen. Preserve the original
+        # hash for kernels using the default HCU pipeline settings.
+        del values["env_options_resolved"]
         if self.use_block_pingpong is None:
             del values["use_block_pingpong"]
+        if self.use_in_thread_transpose is None:
+            del values["use_in_thread_transpose"]
+        if not self.use_async_copy:
+            del values["use_async_copy"]
         values["extern_libs"] = extern_libs_hash(self.extern_libs)
         key = '_'.join([f'{name}-{val}' for name, val in values.items()])
         return hashlib.sha256(key.encode("utf-8")).hexdigest()
@@ -285,6 +295,20 @@ class HIPBackend(BaseBackend):
 
     def get_target_name(self, options) -> str:
         return f"hip:{options.arch}"
+
+    def set_env_option_defaults(self, options: dict) -> None:
+        # JIT keys are built before parse_options. Snapshot the overrides here
+        # so a cache miss, async compilation and preload all use the same values.
+        for name in ("use_block_pingpong", "use_in_thread_transpose", "use_async_copy"):
+            value = options.pop(name, None)
+            if value is not None and not isinstance(value, bool):
+                raise ValueError(f"{name} must be a bool or None")
+            if name == "use_async_copy" and value is not None:
+                options[name] = value
+            else:
+                override = getattr(knobs.hcu, name)
+                options[name] = value if override is None else override
+        options["env_options_resolved"] = True
 
     def parse_options(self, opts) -> Any:
         legacy_sched_variant = opts.pop("instruction_sched_variant", None)
@@ -328,6 +352,10 @@ class HIPBackend(BaseBackend):
 
         args.update({k: opts[k] for k in HIPOptions.__dataclass_fields__.keys() \
                      if k in opts and opts[k] is not None})
+
+        # Direct triton.compile calls do not go through the JIT hook.
+        if args.get("env_options_resolved", False) is False:
+            self.set_env_option_defaults(args)
 
         mode = args.get("gemm_buffer_mode", "default")
         if mode not in ("default", "sync", "double", "single"):
@@ -680,7 +708,7 @@ class HIPBackend(BaseBackend):
 
         global_prefetch = getattr(knobs.hcu, "global_prefetch", 0)
         local_prefetch = getattr(knobs.hcu, "local_prefetch", 0)
-        use_async_copy = knobs.hcu.use_async_copy if mode == "default" else mode != "sync"
+        use_async_copy = options.use_async_copy if mode == "default" else mode != "sync"
 
         # The `local-prefetch` scheduling variant requires turning on buffer ops.
         if options.schedule_hint == "local-prefetch":
@@ -714,7 +742,7 @@ class HIPBackend(BaseBackend):
         hcu.passes.ttgpuir.add_mls_lowering_pass(pm)
 
         passes.ttgpuir.add_reduce_data_duplication(pm)
-        if is_in_thread_transpose_enabled(options.arch, options.in_thread_transpose):
+        if is_in_thread_transpose_enabled(options.arch, options.in_thread_transpose, options.use_in_thread_transpose):
             hcu.passes.ttgpuir.add_in_thread_transpose(pm)
             passes.ttgpuir.add_remove_layout_conversions(pm)
         hcu.passes.ttgpuir.add_reorder_instructions(pm)
