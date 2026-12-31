@@ -25,3 +25,26 @@ and reuse protocol in the dynamic pipeline regression.
 
 The compile and numerical regressions are in
 `third_party/mthreads/python/test/unit/tle/test_tle_sqmma_kv_root.py`.
+
+## MUSA FlagCX runtime and device-library discovery
+
+Device bitcode can be used for offline or device-only compilation without the
+Python communication runtime (for example, when a caller owns the registered
+memory and communicator handles). Host communication additionally requires its
+Python wrappers, shared library and headers.
+
+Setting any of `USE_FLAGCX`, `USE_DIST`, `USE_DISTRIBUTED`, `USE_TLE_DIST` or
+`USE_TLE_DISTRIBUTED` to `off`, `0` or `false` (case-insensitive) disables
+host bindings and implicit discovery of FlagCX. An explicit
+`FLAGCX_BITCODE_PATH` or bitcode under an explicitly selected FlagCX build tree
+(`FLAGCX_MODULE_PATH`, or the `FLAGCX_PATH` alias) is still available for
+device-only compilation; it does not enable host communication.
+
+When enabled, each component is discovered first from an individual
+`FLAGCX_BITCODE_PATH`, `FLAGCX_LIB_PATH` or `FLAGCX_INCLUDE_PATH`, then from
+the selected build tree if no individual override is set, then from the
+installed FlagCX wheel and the backend installation. Build-tree bitcode and
+shared libraries live under `lib/`; headers live under `include/`. MUSA does
+not use a shared cross-architecture FlagCX cache by default. Discovery does
+not import PyTorch or modify the environment. Device bitcode and the host
+library supplying runtime handles must be built against the same FlagCX ABI.

@@ -516,6 +516,24 @@ void addMusaAnnotation(llvm::Module &module, llvm::Function &fn,
   annotations->addOperand(node);
 }
 
+// MP31 llc 14 at -O0 cannot select some 64-bit atomic
+// loads in the MUSA system scope. Inspect the linked code so external
+// FlagCX adapters and native TLE transfers use the same codegen policy.
+bool hasMusaSystemI64Load(const llvm::Module &module) {
+  const auto &context = module.getContext();
+  for (const auto &fn : module)
+    for (const auto &block : fn)
+      for (const auto &inst : block) {
+        auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst);
+        if (!load || !load->isAtomic() || !load->getType()->isIntegerTy(64))
+          continue;
+        auto scope = context.getSyncScopeName(load->getSyncScopeID());
+        if (scope && *scope == "musa_system")
+          return true;
+      }
+  return false;
+}
+
 bool moduleUsesMulhiHelper(const llvm::Module &module) {
   for (const llvm::Function &fn : module) {
     if (fn.isDeclaration())
@@ -793,6 +811,7 @@ void init_triton_mthreads(py::module &&m) {
 
   m.def("canonicalize_lane_shuffles", &canonicalizeLaneShuffles);
   m.def("lower_mp31_fp32_adds", &lowerMp31Fp32Adds);
+  m.def("has_musa_system_i64_load", &hasMusaSystemI64Load);
   m.def("module_uses_mulhi_helper",
         [](llvm::Module &module) { return moduleUsesMulhiHelper(module); });
 }

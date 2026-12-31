@@ -15,13 +15,6 @@ import os
 import sys
 
 
-def flagcx_packages_detector() -> bool:
-    from .flagcx_wrapper import (  # noqa: F401
-        FLAGCXLibrary, flagcxDevCommRequirements, flagcxUniqueId, FLAGCX_WIN_COLL_SYMMETRIC,
-    )
-    return True
-
-
 @dataclass
 class FlagcxRuntimeConfig:
     bt_name: str = "libflagcx_device.bc"
@@ -34,115 +27,71 @@ class FlagcxRuntimeConfig:
 
     def _get_flagcx_wheel_path(self):
         spec = PathFinder.find_spec("flagcx", sys.path)
-        return Path(spec.origin).parent if spec is not None else None
+        return Path(spec.origin).parent if spec is not None and spec.origin else None
 
-    def _is_available(self):
-        for key in ("USE_FLAGCX", "USE_DIST", "USE_DISTRIBUTED", "USE_TLE_DIST", "USE_TLE_DISTRIBUTED"):
-            if os.environ.get(key) in ("OFF", "0", "false"):
-                return False
-        # Do not import flagcx_wrapper/torch at module import time: the mthreads
-        # compiler imports this module during triton backend discovery, and
-        # torch_musa autoload would re-enter a partially initialized triton.
-        # Path probes are enough for compile-time linking; the wrapper is used
-        # later from communication.py once torch is fully loaded.
-        if self._probe_bitcode():
-            return True
-        try:
-            return flagcx_packages_detector()
-        except Exception:
-            return False
-
-    def _probe_bitcode(self):
-        for path in (
-                os.environ.get("FLAGCX_BITCODE_PATH"),
-                Path(__file__).parent / "lib" / self.bt_name,
-        ):
-            if path and Path(path).is_file():
-                return True
-        return False
+    def _host_bindings_available(self):
+        # Device code can use handles owned by the caller without the Python
+        # communication runtime. Importing the wrappers here would also pull
+        # torch into backend discovery while Triton is only partly initialized.
+        return ((Path(__file__).parent / "flagcx_wrapper.py").is_file()
+                and (self.triton_path / "experimental/tle/language/flagcx_wrapper.py").is_file())
 
     def get_needed_package(self):
         return (self.bt_name, self.shared_name, self.include_name)
 
     def __init__(self, path_order=0):
-        self.flagcx_whl_path = self._get_flagcx_wheel_path()
-        self.is_available = self._is_available()
-        if not self.is_available and not self._probe_bitcode():
-            self.bitcode_path = None
-            self.shared_lib_path = None
-            self.include_path = None
-            return
-        self._find_flagcx_module_path()
-        try:
-            self.bitcode_path = self._get_bitcode_paths()[path_order]
-        except RuntimeError:
-            self.bitcode_path = None
-        try:
-            self.shared_lib_path = self._get_shared_lib_paths()[path_order]
-        except RuntimeError:
-            self.shared_lib_path = None
-        try:
-            self.include_path = self._get_include_paths()[path_order]
-        except RuntimeError:
-            self.include_path = None
-        # Available for host runtime if so+include exist; bitcode alone is OK
-        # for compile-only linking.
-        self.is_available = bool(self.bitcode_path) or bool(self.shared_lib_path and self.include_path)
-
-    def _check_path_available(self, paths, name):
-        available_paths = [Path(p) for p in paths if p and Path(p).exists()]
-        if not available_paths:
-            raise RuntimeError(f"\nCannot find available '{name}' file or lib\n"
-                               f"Searched paths: {paths}\n")
-        return available_paths
-
-    def _find_flagcx_module_path(self):
+        # Disabling distributed support suppresses host bindings and implicit
+        # discovery, but still allows a caller-selected device-only library.
+        keys = ("USE_FLAGCX", "USE_DIST", "USE_DISTRIBUTED", "USE_TLE_DIST", "USE_TLE_DISTRIBUTED")
+        self.enabled = not any(os.environ.get(key, "ON").strip().lower() in ("off", "0", "false") for key in keys)
         module_path = os.environ.get("FLAGCX_MODULE_PATH") or os.environ.get("FLAGCX_PATH")
-        if module_path:
-            module_path = Path(module_path)
-            # Prefer build tree layout: lib/libflagcx.so + include/
-            lib = module_path / "lib" / self.shared_name
-            inc = module_path / "include"
-            bt = module_path / "lib" / self.bt_name
-            if lib.is_file():
-                os.environ.setdefault("FLAGCX_LIB_PATH", str(lib))
-            if inc.is_dir():
-                os.environ.setdefault("FLAGCX_INCLUDE_PATH", str(inc))
-            if bt.is_file():
-                os.environ.setdefault("FLAGCX_BITCODE_PATH", str(bt))
+        self.module_path = Path(module_path) if module_path else None
+        self.flagcx_whl_path = self._get_flagcx_wheel_path() if self.enabled else None
+
+        self.bitcode_path = self._select_path(self._get_bitcode_paths(), path_order)
+        self.shared_lib_path = None
+        self.include_path = None
+        if self.enabled:
+            self.shared_lib_path = self._select_path(self._get_shared_lib_paths(), path_order)
+            self.include_path = self._select_path(self._get_include_paths(), path_order)
+        # Host communication needs both wrappers, the shared library and headers.
+        self.is_available = bool(self.shared_lib_path and self.include_path and self._host_bindings_available())
+
+    @staticmethod
+    def _select_path(paths, path_order):
+        return paths[path_order] if paths else None
 
     def _get_flagcx_package_paths(self, pkg_name):
-        if self.flagcx_whl_path is None:
-            return None
-        pkg_path = self.flagcx_whl_path / "lib" / pkg_name
-        return pkg_path if pkg_path.exists() else None
+        return self.flagcx_whl_path / "lib" / pkg_name if self.flagcx_whl_path is not None else None
+
+    def _get_paths(self, key, name, module_relative, installed, *, directory=False):
+        # An individual override takes precedence over a build-tree root.
+        # Resolving the paths here, rather than exporting them, keeps discovery
+        # local to each configuration instance.
+        configured = os.environ.get(key)
+        if configured is None and self.module_path is not None:
+            configured = self.module_path / module_relative
+        paths = [configured]
+        if self.enabled:
+            paths.extend((self._get_flagcx_package_paths(name), installed))
+            if self.use_cache:
+                paths.append(self.flagcx_cache_dir / name)
+        candidates = [Path(p) for p in paths if p]
+        return [p for p in candidates if (p.is_dir() if directory else p.is_file())]
 
     def _get_bitcode_paths(self):
-        paths = (
-            os.environ.get("FLAGCX_BITCODE_PATH"),
-            self._get_flagcx_package_paths(self.bt_name),
-            Path(__file__).parent / "lib" / self.bt_name,
-            self.flagcx_cache_dir / self.bt_name if self.use_cache else None,
-        )
-        return self._check_path_available(paths, self.bt_name)
+        return self._get_paths("FLAGCX_BITCODE_PATH", self.bt_name,
+                               Path("lib") / self.bt_name,
+                               Path(__file__).parent / "lib" / self.bt_name)
 
     def _get_shared_lib_paths(self):
-        paths = (
-            os.environ.get("FLAGCX_LIB_PATH"),
-            self._get_flagcx_package_paths(self.shared_name),
-            self.triton_path / "_C" / self.shared_name,
-            self.flagcx_cache_dir / self.shared_name if self.use_cache else None,
-        )
-        return self._check_path_available(paths, self.shared_name)
+        return self._get_paths("FLAGCX_LIB_PATH", self.shared_name,
+                               Path("lib") / self.shared_name, self.triton_path / "_C" / self.shared_name)
 
     def _get_include_paths(self):
-        paths = (
-            os.environ.get("FLAGCX_INCLUDE_PATH"),
-            self._get_flagcx_package_paths(self.include_name),
-            self.triton_path / "experimental" / "tle" / "language" / self.include_name,
-            self.flagcx_cache_dir / self.include_name if self.use_cache else None,
-        )
-        return self._check_path_available(paths, self.include_name)
+        return self._get_paths("FLAGCX_INCLUDE_PATH", self.include_name, Path(self.include_name),
+                               self.triton_path / "experimental" / "tle" / "language" / self.include_name,
+                               directory=True)
 
 
 flagcx_rt_conf = FlagcxRuntimeConfig()
@@ -198,7 +147,7 @@ class Distributed:
 
     @property
     def is_available(self):
-        return bool(flagcx_rt_conf.shared_lib_path and flagcx_rt_conf.include_path)
+        return flagcx_rt_conf.is_available
 
 
 def _normalize_musa_arch(arch):
