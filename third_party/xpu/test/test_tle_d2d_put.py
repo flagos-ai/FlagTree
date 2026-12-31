@@ -55,6 +55,7 @@ def main():
         print(f"[Rank {rank}] PASSED: received {N} floats from rank {peer_rank}, sample={actual[:4].tolist()}",
               flush=True)
     finally:
+        del device_dptr, buf_tensor, mem_pool
         tle.cleanup_communicator()
 
 
