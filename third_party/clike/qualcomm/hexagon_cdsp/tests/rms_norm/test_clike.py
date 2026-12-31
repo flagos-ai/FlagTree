@@ -8,7 +8,8 @@ from pathlib import Path
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
-sys.path[:0] = [str(HERE), str(HERE.parents[3])]
+KERNEL = HERE.parents[1] / "examples" / "rms_norm_apply"
+sys.path[:0] = [str(HERE), str(KERNEL), str(HERE.parents[3])]
 import standalone  # noqa: E402
 
 standalone.install()
