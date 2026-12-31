@@ -164,6 +164,10 @@ jobs:
           fi
           source ~/env.sh
           source "$FLAGMEGA_VENV/bin/activate"
+          # Serving tests start HTTP servers on loopback.
+          loopback_hosts=localhost,127.0.0.1,::1
+          export no_proxy="${no_proxy:+$no_proxy,}${NO_PROXY:+$NO_PROXY,}$loopback_hosts"
+          export NO_PROXY="$no_proxy"
           if [[ "$BACKEND" == "nvidia" ]]; then
             # FlagMega's SASS tests find cuobjdump on PATH, and cuobjdump
             # needs the matching nvdisasm bundled with the FlagTree wheel.
@@ -225,7 +229,8 @@ jobs:
             return "$status"
           }
 
-          tests=(--durations=20 tests)
+          # Use FlagMega's testpaths to include tests colocated with source.
+          tests=(--durations=20)
           if [[ "$BACKEND" == "ascend" ]]; then
             python3 - <<'PY'
           import torch
