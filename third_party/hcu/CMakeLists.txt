@@ -1,6 +1,12 @@
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
 include_directories(${CMAKE_CURRENT_BINARY_DIR}/include)
 include_directories(${CMAKE_CURRENT_BINARY_DIR})
+add_triton_library(TritonHCUTargetUtils
+  lib/TritonHCUGPUToLLVM/TargetUtils.cpp
+  LINK_LIBS PUBLIC
+  LLVMCore
+  LLVMSupport
+)
 add_subdirectory(triton)
 add_subdirectory(include)
 add_subdirectory(lib)

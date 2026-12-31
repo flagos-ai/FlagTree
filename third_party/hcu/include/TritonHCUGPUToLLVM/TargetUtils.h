@@ -51,6 +51,7 @@ enum class HCUISAFeature : uint64_t {
   CVT_FP8F32 = 1 << 5,
   CVT_FP8F16 = 1 << 6,
   MMAC_FP64 = 1ULL << 7,
+  DS_READ_M32X32_B8 = 1ULL << 8,
 };
 
 inline constexpr bool operator&(HCUISAFeature lhs, HCUISAFeature rhs) {
@@ -62,6 +63,15 @@ inline constexpr HCUISAFeature operator|(HCUISAFeature lhs, HCUISAFeature rhs) {
 }
 HCUISAFeature deduceHCUISAFeature(llvm::StringRef arch);
 bool supportsHCUISAFeature(llvm::StringRef arch, HCUISAFeature feature);
+
+// Returns true if |arch| supports ds_read_m32x32_b8 transposed 8-bit LDS loads.
+bool supportsHcuMatrixTransLoadB8(llvm::StringRef arch);
+
+// Returns true if |arch| supports packed 32-bit 8-bit shared-memory stores.
+bool supportsPackedB8LocalStore(llvm::StringRef arch);
+
+// Returns the maximum shared-memory (LDS) capacity in bytes for |arch|.
+int getSharedMemorySize(llvm::StringRef arch);
 
 } // namespace mlir::triton::HCU
 

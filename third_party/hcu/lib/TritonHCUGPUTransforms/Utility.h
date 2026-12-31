@@ -22,6 +22,14 @@ int deduceMinCountOnDefChain(Value defValue, Operation *consumerOp,
 FailureOr<std::pair<triton::DotOp, unsigned>>
 getDotOpIdxFromMatrixLoad(triton::MatrixLoadOp matrixOp);
 
+// Returns the given |inputValue|'s dot user result encoding and updates
+// |opIdx|, optional |vecSize|, and optional |needTrans| (toggled when a 2D
+// [1, 0] transpose is crossed) if possible.
+triton::gpu::AMDMfmaEncodingAttr getDotEncoding(Value inputValue,
+                                                unsigned *opIdx,
+                                                unsigned *vecSize = nullptr,
+                                                bool *needTrans = nullptr);
+
 // Returns a padded shared encoding minimizing bank conflicts for the given
 // tensor and dot encoding.
 triton::gpu::PaddedSharedEncodingAttr

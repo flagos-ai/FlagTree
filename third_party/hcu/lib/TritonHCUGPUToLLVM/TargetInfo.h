@@ -105,6 +105,12 @@ public:
 
   bool supportsMultiCTALaunch() const;
   bool supportsClusterLoadBitWidth(int biwWidth) const;
+  bool supportsHcuMatrixTransLoadB8() const {
+    return HCU::supportsHcuMatrixTransLoadB8(arch);
+  }
+  bool supportsPackedB8LocalStore() const {
+    return HCU::supportsPackedB8LocalStore(arch);
+  }
 
   void localLoadOpAnnotation(triton::gpu::LocalLoadOp localLoadOp,
                              Operation *llLoadOp) const override;

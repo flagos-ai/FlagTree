@@ -1,4 +1,5 @@
 #include "TritonHCUGPUTransforms/Passes.h"
+#include "Utility.h"
 #include "hcu/lib/TritonHCUGPUToLLVM/AsyncUtility.h"
 #include "hcu/lib/TritonHCUGPUToLLVM/TargetInfo.h"
 #include "third_party/hcu/include/Analysis/AxisInfoExt.h"
@@ -234,26 +235,6 @@ StreamCopyChainOps createStreamCopy(tt::LoadOp loadOp, Value alloc,
   return {newLoadOp, viewLoad, storeOp, maybeLocalLoad};
 }
 
-// Returns the given |inputValue|'s dot user result encoding and updates |opIdx|
-// with which dot operand |inputValue| is fed into if possible.
-ttg::AMDMfmaEncodingAttr getDotEncoding(Value inputValue, unsigned *opIdx) {
-  if (!inputValue.hasOneUse())
-    return nullptr;
-
-  Operation *user = *inputValue.getUsers().begin();
-  if (user->getNumResults() != 1 ||
-      user->getBlock() != inputValue.getParentBlock())
-    return nullptr;
-
-  if (auto dotOp = dyn_cast<tt::DotOpInterface>(user)) {
-    OpOperand &use = *inputValue.getUses().begin();
-    *opIdx = use.getOperandNumber();
-    auto dotType = cast<RankedTensorType>(dotOp->getResult(0).getType());
-    return dyn_cast<ttg::AMDMfmaEncodingAttr>(dotType.getEncoding());
-  }
-  return getDotEncoding(user->getResult(0), opIdx);
-}
-
 // Adapted from
 // lib/Dialect/TritonGPU/Transforms/Utility.cpp::getSharedEncIfAllUsersAreDotEnc
 // to support AMDMfmaEncodingAttr.
@@ -303,22 +284,29 @@ getSharedEncIfAllUsersAreDotEnc(Value loadedValue) {
         sharedOrder = order;
       }
 
+      auto mod = user->getParentOfType<ModuleOp>();
+      auto arch = mod ? getHCUArch(mod) : std::nullopt;
+      bool enableHcuTrans =
+          arch && tt::HCU::supportsHcuMatrixTransLoadB8(*arch);
       auto userResEnc = cast<ttg::TensorOrMemDesc>(userResType).getEncoding();
       if (auto dotOpEnc = dyn_cast<ttg::DotOperandEncodingAttr>(userResEnc)) {
         tempAttr = ttg::SwizzledSharedEncodingAttr::get(
             loadedValue.getContext(), dotOpEnc, srcTy.getShape(), sharedOrder,
-            ctaLayout, bitWidth, /*needTrans=*/false);
+            ctaLayout, bitWidth, /*needTrans=*/false, enableHcuTrans);
       } else if (auto llEnc = dyn_cast<ttg::LinearEncodingAttr>(userResEnc)) {
         // We use linear layout directly for scaled dot fp8 operands. For such
         // cases, we need to look further down the def-use chain to find the dot
         // op for the mfma layout to deduce operand index and other information.
         unsigned opIdx;
-        if (auto dotEnc = getDotEncoding(userResult, &opIdx)) {
+        bool needTrans = false;
+        if (auto dotEnc = getDotEncoding(userResult, &opIdx,
+                                         /*vecSize=*/nullptr, &needTrans)) {
           unsigned vecSize = llEnc.getLinearLayout().getNumConsecutiveInOut();
-          LDBG("deduced opIdx: " << opIdx << "; deduced vecSize: " << vecSize);
+          LDBG("deduced opIdx: " << opIdx << "; deduced vecSize: " << vecSize
+                                 << "; needTrans: " << needTrans);
           tempAttr = dotEnc.composeSharedLayoutForOperand(
               ctaLayout, opIdx, srcTy.getShape(), order, vecSize, bitWidth,
-              /*needTrans=*/false);
+              needTrans, enableHcuTrans);
         }
       }
     }

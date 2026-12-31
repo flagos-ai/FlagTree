@@ -1,3 +1,4 @@
+#include "TritonHCUGPUToLLVM/TargetUtils.h"
 #include "mlir/IR/TypeUtilities.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Support/LogicalResult.h"
@@ -54,15 +55,18 @@ public:
     // the vec and maxPhase for the YType, hence it would causing incorrect
     // swizzling code.
     auto ctx = getContext();
+    auto mod = cvtOp->getParentOfType<ModuleOp>();
+    auto arch = mod ? getHCUArch(mod) : std::nullopt;
+    bool enableHcuTrans =
+        arch && triton::HCU::supportsHcuMatrixTransLoadB8(*arch);
     auto oldCTALayout = triton::gpu::getCTALayout(srcTy.getEncoding());
     auto newLl =
         transposeLinearLayout(oldCTALayout.getLinearLayout(), trans.getOrder());
     auto newCTALayout = CTAEncodingAttr::get(ctx, std::move(newLl));
-    auto newInnerCvtEnc =
-        SwizzledSharedEncodingAttr::get(ctx, cvtEncoding, srcTy.getShape(),
-                                        /*order=*/getOrderForMemory(srcTy),
-                                        newCTALayout, srcTy.getElementType(),
-                                        /*needTrans=*/true);
+    auto newInnerCvtEnc = SwizzledSharedEncodingAttr::get(
+        ctx, cvtEncoding, srcTy.getShape(),
+        /*order=*/getOrderForMemory(srcTy), newCTALayout,
+        srcTy.getElementType(), /*needTrans=*/true, enableHcuTrans);
     if (newInnerCvtEnc == cvtEncoding)
       return failure();
     rewriter.setInsertionPoint(trans);
@@ -85,7 +89,8 @@ public:
                 srcMemDescTy.getEncoding())) {
           retagEnc = SwizzledSharedEncodingAttr::get(
               ctx, cvtEncoding, srcTy.getShape(), memEnc.getOrder(),
-              newCTALayout, srcTy.getElementType(), /*needTrans=*/true);
+              newCTALayout, srcTy.getElementType(), /*needTrans=*/true,
+              enableHcuTrans);
         }
         auto updatedMemDescTy = MemDescType::get(
             srcMemDescTy.getShape(), srcMemDescTy.getElementType(), retagEnc,

@@ -153,13 +153,14 @@ When vec=2, elements are swizzled in pairs of 2.  In other words, the element at
                      "ArrayRef<unsigned>":$order,
                      "CTAEncodingAttr":$CTALayout,
                      "unsigned":$typeWidthInBit,
-                     "bool":$needTrans), [{
+                     "bool":$needTrans,
+                     CArg<"bool", "false">:$enableHcuTransLoadB8), [{
 
         // ---- begin MFMA ----
         if (auto mfmaEnc = mlir::dyn_cast<AMDMfmaEncodingAttr>(dotOpEnc.getParent())) {
           return mfmaEnc.composeSharedLayoutForOperand(
               CTALayout, dotOpEnc.getOpIdx(), shape, order, dotOpEnc.getKWidth(),
-              typeWidthInBit, needTrans);
+              typeWidthInBit, needTrans, enableHcuTransLoadB8);
         }
 
         // ---- begin WMMA ----
@@ -229,9 +230,11 @@ When vec=2, elements are swizzled in pairs of 2.  In other words, the element at
                      "ArrayRef<unsigned>":$order,
                      "CTAEncodingAttr":$CTALayout,
                      "Type":$eltTy,
-                     "bool":$needTrans), [{
+                     "bool":$needTrans,
+                     CArg<"bool", "false">:$enableHcuTransLoadB8), [{
       unsigned bitwidth = eltTy.getIntOrFloatBitWidth();
-      return get(context, dotOpEnc, shape, order, CTALayout, bitwidth, needTrans);
+      return get(context, dotOpEnc, shape, order, CTALayout, bitwidth, needTrans,
+                 enableHcuTransLoadB8);
     }]>,
   ];
 
@@ -1100,7 +1103,8 @@ w2 w2 w3 w3
     SwizzledSharedEncodingAttr composeSharedLayoutForOperand(
         CTAEncodingAttr ctaLayout, int operandIdx, ArrayRef<int64_t> operandShape,
         ArrayRef<unsigned> sharedOrder, unsigned vectorSize,
-        unsigned elemBitWidth, bool needTrans) const;
+        unsigned elemBitWidth, bool needTrans,
+        bool enableHcuTransLoadB8 = false) const;
 
     bool isHCUMmac() const { return getMmacLayout() != MmacLayout::MFMA; }
     SmallVector<unsigned> getInstrsPerWarp() const {

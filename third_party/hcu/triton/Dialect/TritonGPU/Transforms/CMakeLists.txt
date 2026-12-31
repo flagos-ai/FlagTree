@@ -52,6 +52,7 @@ add_triton_library(TritonGPUTransforms
   NVWSTransforms
   TritonToTritonGPU
   TritonInstrumentIR
+  TritonHCUTargetUtils
   MLIRTransformUtils
   DistributedIR
 )
