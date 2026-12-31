@@ -75,8 +75,15 @@ from .communication import (
 from triton._flagtree_backend import FLAGTREE_BACKEND
 
 if FLAGTREE_BACKEND == "ascend":
-    # The Ascend tutorials use a device-first mesh config and SHMEM/HCCL.
-    from .dsa.ascend.distributed import MeshConfig, device_mesh, swizzle2d_Nz, gemm_swizzle2d_Nz
+    # Always keep the pure-Triton Ascend Nz swizzle helpers exported.
+    from .dsa.ascend.distributed import swizzle2d_Nz, gemm_swizzle2d_Nz
+
+if FLAGTREE_BACKEND == "ascend" and not communication.enabled:
+    # Transitional fallback: when FlagCX is unavailable or explicitly disabled
+    # (e.g. USE_FLAGCX=OFF), keep the legacy 3.5 Ascend SHMEM/HCCL tutorials
+    # working via the dsa.ascend.* bypass. When FlagCX is enabled, Ascend uses
+    # the unified FlagCX distributed primitives and communication runtime above.
+    from .dsa.ascend.distributed import MeshConfig, device_mesh, remote, shard_id, distributed_barrier
 
     def _ascend_communication():
         from .dsa.ascend import communication

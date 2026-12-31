@@ -41,6 +41,17 @@ try:
     from triton._C.libtriton import distributed
 except ImportError:
     distributed = None
+try:
+    from triton._C.libtriton import tle
+except ImportError:
+    tle = None
+from triton.runtime._distributed import DistributedRtContext
+from .distributed import (
+    bitcode_content_hash,
+    flagcx_rt_conf,
+    get_flagcx_bitcode_path,
+    get_tle_flagcx_wrapper_path,
+)
 from triton.backends.ascend.utils import (
     _multibuffer_mode_to_tuple,
     _check_bishengir_api_change,
@@ -65,6 +76,7 @@ from triton.backends.ascend.utils import (
     _warn_deprecated_ascend_env_vars,
     downgrade_llir,
     force_disable_ffts,
+    is_ffts_supported,
     graph_ub_budget_bytes_for_arch,
     ub_size_in_kbytes_for_arch,
     get_cann_version_file_hash,
@@ -404,6 +416,10 @@ def _serialize_module(mod, opt):
     return mod.str_nodebug()
 
 
+def _flagcx_symbol_suffix():
+    return os.environ.get("FLAGCX_ASCEND_SYMBOL_SUFFIX", "")
+
+
 def make_ttir(mod, metadata, opt):
     if "hash" not in metadata:
         metadata["hash"] = hashlib.sha256(f"{mod}-{metadata}".encode()).hexdigest()
@@ -413,6 +429,13 @@ def make_ttir(mod, metadata, opt):
     passes.common.add_inliner(pm)
     # passes.ttir.add_rewrite_tensor_pointer(pm)
     passes.ttir.add_rewrite_tensor_descriptor_to_pointer(pm)
+    metadata["tle_lite_mode"] = tle is not None and DistributedRtContext().is_lite_mode
+    if tle is not None:
+        # Capture the original local buffer argument ordinals for device and
+        # node copies before lite mode prepends the two runtime handles.
+        tle.passes.add_fuse_remote_transfers(pm)
+        if metadata["tle_lite_mode"]:
+            tle.passes.add_params_for_distribution(pm)
     passes.ttir.add_combine(pm)
     passes.common.add_canonicalizer(pm)
     passes.ttir.add_reorder_broadcast(pm)
@@ -426,6 +449,11 @@ def make_ttir(mod, metadata, opt):
     if opt.enable_graph_optimize:
         ascend.passes.ttir.add_graph_optimize(pm, **_graph_optimize_kwargs(opt))
     pm.run(mod, 'make_ttir')
+    bindings = mod.get_operation().get_str_attr("tle.remote_buffer_bindings")
+    metadata["tle_remote_buffer_bindings"] = bindings or ""
+    if bindings is not None:
+        # This is host-side launch metadata and must not reach BiShengIR.
+        ascend.ir.remove_attr(mod, "tle.remote_buffer_bindings")
     if opt.debug:
         dump_manager = get_dump_manager(metadata["hash"])
         print(f"Dumping intermediate results to {dump_manager.cache_dir}")
@@ -479,6 +507,9 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
         pm.enable_debug()
         if distributed is not None:
             distributed.ascend_passes.ttgpuir.add_convert_triton_distributed_to_hivm(pm)
+        if tle is not None:
+            wrapper_bc = get_tle_flagcx_wrapper_path(opt.target_arch) or ""
+            ascend.passes.ttir.add_tle_distributed_to_hivm(pm, wrapper_bc)
 
         ascend.passes.ttir.add_triton_control_flow_opt(pm)
         ascend.passes.ttir.add_triton_to_structure(pm, False, False)
@@ -542,6 +573,12 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
         if _load_val is not None:
             ascend.passes.ttir.set_buffer_count(mod, "LOAD", _load_val)
 
+        if tle is not None:
+            install_ffts = is_ffts_supported(opt.target_arch) and not force_disable_ffts(opt.target_arch)
+            descend = getattr(ascend.passes.ttir, "add_tle_distributed_ffts", None)
+            if descend is not None:
+                descend(pm, install_ffts)
+
         if opt.debug:
             # Print a command for replaying the pass pipeline outside Python.
             # Module attributes set above are not carried by --pass-pipeline.
@@ -568,11 +605,19 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
                                           set_workspace_multibuffer=set_workspace_multibuffer)
         _export_program_grid_metadata(mod, metadata)
 
+        adapter_ir = _serialize_module(mod, opt)
         if opt.debug:
             dump_manager = get_dump_manager(metadata["hash"])
-            dump_manager.put(str(mod), "kernel.ttadapter.mlir", binary=False)
+            dump_manager.put(adapter_ir, "kernel.ttadapter.mlir", binary=False)
 
-        return _serialize_module(mod, opt)
+        if 'symbol = "flagcxDev' in adapter_ir:
+            if not get_flagcx_bitcode_path(opt.target_arch):
+                raise RuntimeError("Ascend TLE distributed operations require libflagcx_device.bc. "
+                                   "Build with USE_FLAGCX=ON or set FLAGCX_BITCODE_PATH.")
+            if not get_tle_flagcx_wrapper_path(opt.target_arch):
+                raise RuntimeError("Ascend TLE distributed operations require the TLE FlagCX wrapper bitcode "
+                                   "(tle_flagcx_wrapper.<arch>.bc). Rebuild FlagTree with ccec available.")
+        return adapter_ir
 
 
 def linalg_to_bc_by_triton_mlir_opt(linalg: str, metadata, opt):
@@ -741,10 +786,26 @@ def _parse_linalg_metadata(linalg: str, metadata: dict):
     # init the ub bits of triton kernel for inductor autotune using
     metadata["required_ub_bits"] = 0
 
-    # Parse all bitcode paths
+    # Parse all bitcode paths (order-preserving dedup so repeated custom ops do
+    # not pass the same --link-aicore-bitcode flag multiple times).
     bitcodes = re.findall(BITCODES_REGEX, linalg)
-    metadata["bitcodes"] = [val for group in bitcodes for val in group if val]
+    metadata["bitcodes"] = list(dict.fromkeys(val for group in bitcodes for val in group if val))
+    metadata["tle_flagcx"] = (bool(re.search(r'symbol\s*=\s*"flagcxDev', linalg))
+                              or any("tle_flagcx_wrapper." in path for path in metadata["bitcodes"]))
     return linalg, metadata
+
+
+def _append_flagcx_bitcode(metadata, opt):
+    if not metadata.get("tle_flagcx"):
+        return
+    flagcx_bc = get_flagcx_bitcode_path(opt.target_arch)
+    if not flagcx_bc:
+        raise RuntimeError("Ascend TLE distributed operations require libflagcx_device.bc. "
+                           "Build with USE_FLAGCX=ON or set FLAGCX_BITCODE_PATH.")
+    bitcodes = list(metadata.get("bitcodes") or [])
+    if flagcx_bc not in bitcodes:
+        bitcodes.append(flagcx_bc)
+    metadata["bitcodes"] = bitcodes
 
 
 def _parse_ttir_metadata(ttir: str, metadata: dict):
@@ -904,6 +965,7 @@ def try_compile_with_config(linalg: str, ub_config: Dict[str, Any], metadata: di
 
 def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
     linalg, metadata = _parse_linalg_metadata(linalg, metadata)
+    _append_flagcx_bitcode(metadata, opt)
     _finalize_program_launch_policy(metadata, opt)
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp_file_name = "kernel.mlir"
@@ -1145,6 +1207,7 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
 
 def linalg_to_bin_enable_npu_compile_A2_A3(linalg: str, metadata, opt):
     linalg, metadata = _parse_linalg_metadata(linalg, metadata)
+    _append_flagcx_bitcode(metadata, opt)
     _finalize_program_launch_policy(metadata, opt)
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp_file_name = "kernel.mlir"
@@ -1611,6 +1674,11 @@ class NPUOptions:
     def hash(self):
         key = "_".join([f"{name}-{val}" for name, val in self.__dict__.items()])
         key = "_".join([key, get_cann_version_file_hash()])
+        if tle is not None:
+            wrapper_bc = get_tle_flagcx_wrapper_path(self.target_arch)
+            flagcx_bc = get_flagcx_bitcode_path(self.target_arch)
+            key += f"_tle_flagcx_{bitcode_content_hash(wrapper_bc)}_{bitcode_content_hash(flagcx_bc)}"
+            key += f"_lite_{DistributedRtContext().is_lite_mode}"
         return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
 
@@ -1811,21 +1879,28 @@ class AscendBackend(BaseBackend):
         }
 
     def get_codegen_implementation(self, options):
-        # Ascend frontend initialization and with dispatch live in CodeGenerator.
+        impl = {"min_dot_size": min_dot_size(self.target)}
+        if flagcx_rt_conf.is_available:
+            # Use the generic TLE frontend; TleDistributedToHIVM lowers those
+            # ops to FlagCX device calls in ttir_to_linalg.
+            return impl
+        # Legacy 3.5 Ascend SHMEM/HCCL path when FlagCX is unavailable/disabled.
         from triton.experimental.tle.language.dsa.ascend.distributed import distributed_barrier, remote, shard_id
 
-        return {
-            "min_dot_size": min_dot_size(self.target),
+        impl.update({
             "tle.distributed_barrier": distributed_barrier,
             "tle.remote": remote,
             "tle.shard_id": shard_id,
-        }
+        })
+        return impl
 
     def load_dialects(self, ctx):
         from triton._C.libtriton import buffer_ir
         from triton._C.libtriton.ascend import ir as ascend_ir
         if distributed is not None:
             distributed.ir.load_dialects(ctx)
+        if tle is not None:
+            tle.load_dialects(ctx)
         buffer_ir.load_dialects(ctx)
         ascend_ir.load_dialects(ctx)
         ascend.load_dialects(ctx)

@@ -86,6 +86,7 @@ python/triton/experimental/tle/language/flagcx*
 
 # TLE Ascend custom-op bitcode generated from custom_ops/*.cpp
 python/triton/experimental/tle/language/dsa/ascend/custom_ops/custom_ops*.bc
+third_party/ascend/backend/lib/tle_flagcx_wrapper.*.bc
 
 # Python caches
 __pycache__/
