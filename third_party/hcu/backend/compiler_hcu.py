@@ -5,7 +5,7 @@ from triton import knobs
 from triton.runtime.errors import HSACOError
 from triton.runtime._distributed import DistributedRtContext
 from dataclasses import dataclass
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
 from types import ModuleType
 import hashlib
 import inspect
@@ -80,9 +80,14 @@ def _make_resolve_dot_scaled(arch: str):
     return resolve_dot_scaled
 
 
-def is_pingpong_schedule_enabled(arch, use_async_copy):
-    return (arch == "gfx942" or (arch == "gfx950" and use_async_copy is True)
-            ) if knobs.hcu.use_block_pingpong is None else knobs.hcu.use_block_pingpong
+def is_pingpong_schedule_enabled(arch, use_async_copy, option=None):
+    # Preserve the process override for debugging and existing deployments.
+    override = knobs.hcu.use_block_pingpong
+    if override is not None:
+        return override
+    if option is not None:
+        return option
+    return arch == "gfx942" or (arch == "gfx950" and use_async_copy is True)
 
 
 def is_in_thread_transpose_enabled(arch, in_thread_transpose=False):
@@ -172,6 +177,8 @@ class HIPOptions:
     # 4: mmac interleave and transpose
     mmac_layout_force: int = -1
 
+    # Request BlockPingpong for this kernel. None keeps the architecture default.
+    use_block_pingpong: Optional[bool] = None
     async_copy_use_single_buffer: bool = True
     # Unroll only after scheduling (tl.range unroll runs before it).
     fp8_prefetch_unroll: int = 1
@@ -224,6 +231,8 @@ class HIPOptions:
     wdra_num_mma_regs_tail: int = None
 
     def __post_init__(self):
+        if self.use_block_pingpong is not None and not isinstance(self.use_block_pingpong, bool):
+            raise ValueError("use_block_pingpong must be a bool or None")
         gfx_major = int(self.arch[3:-2])  # Drop "gfx" prefix and minor/patch number
         warp_size = 32 if gfx_major >= 10 else 64
         object.__setattr__(self, 'warp_size', warp_size)
@@ -252,6 +261,9 @@ class HIPOptions:
 
     def hash(self):
         values = dict(self.__dict__)
+        # Keep the pre-existing option hash for kernels that omit the switch.
+        if self.use_block_pingpong is None:
+            del values["use_block_pingpong"]
         values["extern_libs"] = extern_libs_hash(self.extern_libs)
         key = '_'.join([f'{name}-{val}' for name, val in values.items()])
         return hashlib.sha256(key.encode("utf-8")).hexdigest()
@@ -682,7 +694,7 @@ class HIPBackend(BaseBackend):
                                                                              and not global_prefetch)
         hcu.passes.ttgpuir.add_mls_stream_pipeline(pm, options.num_stages, global_prefetch, async_copy_single_buffer)
 
-        use_block_pingpong = is_pingpong_schedule_enabled(options.arch, use_async_copy)
+        use_block_pingpong = is_pingpong_schedule_enabled(options.arch, use_async_copy, options.use_block_pingpong)
         hcu.passes.ttgpuir.add_schedule_loops(pm, options.num_stages)
 
         if not options.wasp_enabled:

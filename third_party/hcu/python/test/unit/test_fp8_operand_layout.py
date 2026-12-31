@@ -117,7 +117,7 @@ def test_transposed_private(gfx938, rows, stride):
     b = torch.randn((128, k), device="cuda").to(torch.float8_e4m3fn)
     c = torch.empty((128, 128), device="cuda", dtype=torch.float32)
     f = _transposed_private[(1, )](a, b, c, rows, k, stride, rows != 128, num_warps=4, num_stages=1, kpack=2,
-                                  fp8_warps_m=1, fold_load_to_dot_operand=True)
+                                   fp8_warps_m=1, fold_load_to_dot_operand=True)
     ref = b.cpu().float() @ a.cpu().float()[:, ::stride].T
     torch.testing.assert_close(c.cpu()[:, :rows], ref, atol=.01, rtol=.01)
     if rows < 128:
@@ -311,19 +311,23 @@ def _prefetch_options(wm, waves):
                 optimize_epilogue=False, fp8_a_cache_swizzle=True, fp8_b_cache_swizzle=True)
 
 
+def _scaled_grid_source(n):
+    from triton.compiler import ASTSource
+    sig = dict(zip(_scaled_grid.arg_names, ["*fp8e4nv", "*fp8e4nv", "*bf16", "*fp32", "*fp32"] + ["constexpr"] * 3))
+    attrs = {(i, ): [["tt.divisibility", 16], ["tt.pointer_range", 32]] for i in range(5)}
+    return ASTSource(_scaled_grid, sig, {"N": n, "MASK": False, "BK": 128}, attrs)
+
+
 @pytest.mark.parametrize("wm,waves,pack", [(4, 4, 2), (1, 8, 2), (4, 4, 1)])
 def test_fp8_prefetch_codegen(monkeypatch, wm, waves, pack):
-    from triton.compiler import ASTSource
     monkeypatch.setenv("AMDGCN_USE_BUFFER_OPS", "1")
     target = GPUTarget("hip", "gfx938", 64)
     if not hasattr(make_backend(target).parse_options({}), "fp8_b_cache_swizzle"):
         pytest.skip("HCU compiler required")
-    sig = dict(zip(_scaled_grid.arg_names, ["*fp8e4nv", "*fp8e4nv", "*bf16", "*fp32", "*fp32"] + ["constexpr"] * 3))
-    attrs = {(i, ): [["tt.divisibility", 16], ["tt.pointer_range", 32]] for i in range(5)}
     opts = _prefetch_options(wm, waves)
     opts["kpack"] = pack
     for hint in ("none", "local-prefetch"):
-        src = ASTSource(_scaled_grid, sig, {"N": 512, "MASK": False, "BK": 128}, attrs)
+        src = _scaled_grid_source(512)
         f = triton.compile(src, target=target, options=dict(opts, schedule_hint=hint))
         prefetched = hint == "local-prefetch"
         assert f.metadata.fp8_prefetched == prefetched
@@ -536,15 +540,22 @@ def test_matrix_ring(gfx938, wm, steps):
 
 @pytest.mark.parametrize("wm,waves", [(4, 4), (1, 8)])
 @pytest.mark.parametrize("mode", ["single", "double"])
-def test_asymmetric_pingpong(gfx938, wm, waves, mode):
+def test_asymmetric_pingpong(gfx938, monkeypatch, wm, waves, mode):
+    monkeypatch.delenv("TRITON_HIP_USE_BLOCK_PINGPONG", raising=False)
     a, b = [torch.randn((d, 1280), device="cuda").to(torch.float8_e4m3fn) for d in (128, 256)]
     c = torch.empty((128, 256), device="cuda", dtype=torch.bfloat16)
     sa, sb = [torch.rand(d, device="cuda") * .06 for d in (128, 256)]
     opts = _prefetch_options(wm, waves)
     opts["gemm_buffer_mode"] = mode
-    with triton.knobs.hcu.scope():
-        triton.knobs.hcu.use_block_pingpong = True
-        f = _scaled_grid[(1, 1)](a, b, c, sa, sb, 256, False, **opts)
+
+    def launch(enabled):
+        return _scaled_grid[(1, 1)](a, b, c, sa, sb, 256, False, use_block_pingpong=enabled, **opts)
+
+    disabled = launch(False)
+    assert not disabled.metadata.fp8_asymmetric_pingpong
+    f = launch(True)
+    assert f.hash != disabled.hash
+    assert launch(True) is f
     ref = ((a.float() @ b.float().T) * (sa[:, None] * sb[None, :])).bfloat16()
     torch.testing.assert_close(c, ref, atol=.01, rtol=.01)
     # The pingpong transform runs before single-slot contraction.
@@ -585,6 +596,49 @@ def test_paired_rounds(gfx938, steps, wm, waves):
     assert torch.equal(*results)
 
 
+def test_block_pingpong_option():
+    backend = make_backend(GPUTarget("hip", "gfx938", 64))
+    default = backend.parse_options({})
+    if not hasattr(default, "fp8_prefetch_unroll"):
+        pytest.skip("HCU compiler required")
+    assert default.use_block_pingpong is None
+    assert backend.parse_options({"use_block_pingpong": None}).hash() == default.hash()
+    hashes = {default.hash()}
+    for value in (True, False):
+        opts = backend.parse_options({"use_block_pingpong": value})
+        assert opts.use_block_pingpong is value
+        assert backend.parse_options(vars(opts).copy()).hash() == opts.hash()
+        hashes.add(opts.hash())
+    assert len(hashes) == 3
+    for bad in (0, 1, "false"):
+        with pytest.raises(ValueError, match="use_block_pingpong"):
+            backend.parse_options({"use_block_pingpong": bad})
+
+
+def test_block_pingpong_codegen(monkeypatch):
+    monkeypatch.setenv("AMDGCN_USE_BUFFER_OPS", "1")
+    monkeypatch.delenv("TRITON_HIP_USE_BLOCK_PINGPONG", raising=False)
+    target = GPUTarget("hip", "gfx938", 64)
+    if not hasattr(make_backend(target).parse_options({}), "fp8_prefetch_unroll"):
+        pytest.skip("HCU compiler required")
+    src = _scaled_grid_source(256)
+    opts = _prefetch_options(4, 4)
+
+    def compile_kernel(**kwargs):
+        return triton.compile(src, target=target, options=dict(opts, **kwargs))
+
+    assert not compile_kernel().metadata.fp8_asymmetric_pingpong
+    enabled = compile_kernel(use_block_pingpong=True)
+    disabled = compile_kernel(use_block_pingpong=False)
+    assert enabled.metadata.fp8_asymmetric_pingpong
+    assert not disabled.metadata.fp8_asymmetric_pingpong
+    assert enabled.hash != disabled.hash
+    assert compile_kernel(use_block_pingpong=True).hash == enabled.hash
+    for override in (False, True):
+        monkeypatch.setenv("TRITON_HIP_USE_BLOCK_PINGPONG", str(int(override)))
+        assert compile_kernel(use_block_pingpong=not override).metadata.fp8_asymmetric_pingpong is override
+
+
 def test_prefetch_unroll_option():
     backend = make_backend(GPUTarget("hip", "gfx938", 64))
     if not hasattr(backend.parse_options({}), "fp8_prefetch_unroll"):
@@ -595,16 +649,13 @@ def test_prefetch_unroll_option():
 
 
 def test_pipeline_fallback_metadata(monkeypatch):
-    from triton.compiler import ASTSource
     monkeypatch.setenv("AMDGCN_USE_BUFFER_OPS", "1")
     target = GPUTarget("hip", "gfx938", 64)
     if not hasattr(make_backend(target).parse_options({}), "fp8_prefetch_unroll"):
         pytest.skip("HCU compiler required")
-    sig = dict(zip(_scaled_grid.arg_names, ["*fp8e4nv", "*fp8e4nv", "*bf16", "*fp32", "*fp32"] + ["constexpr"] * 3))
-    attrs = {(i, ): [["tt.divisibility", 16], ["tt.pointer_range", 32]] for i in range(5)}
     opts = _prefetch_options(4, 4)
     opts.update(schedule_hint="local-prefetch", fp8_prefetch_unroll=2, gemm_buffer_mode="single")
-    src = ASTSource(_scaled_grid, sig, {"N": 512, "MASK": False, "BK": 128}, attrs)
+    src = _scaled_grid_source(512)
     f = triton.compile(src, target=target, options=opts)
     assert f.metadata.fp8_lds_slots == 1
     assert f.metadata.fp8_prefetched and not f.metadata.fp8_paired_loops
