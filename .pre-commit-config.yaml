@@ -4,6 +4,10 @@ repos:
     rev: v5.0.0
     hooks:
       - id: check-symlinks
+        # python/flagtree/trident points at third_party/Trident, which is
+        # ignored and fetched at build time, so its target is absent in a
+        # fresh checkout.
+        exclude: ^python/flagtree/trident$
       - id: destroyed-symlinks
       - id: trailing-whitespace
       - id: end-of-file-fixer
