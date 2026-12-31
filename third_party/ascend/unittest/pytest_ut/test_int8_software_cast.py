@@ -229,8 +229,8 @@ def _fp8_literal(src, dst, OTHER: tl.constexpr):
     tl.store(dst + lanes, value.to(tl.uint8, bitcast=True))
 
 
-@pytest.mark.parametrize("fmt, codes", [(tl.float8e4nv, (48, 127, 255, 127)), (tl.float8e5, (56, 124, 252, 126)),
-                                        (tl.float8e4b8, (56, 128, 128, 128)), (tl.float8e5b16, (60, 128, 128, 128)),
+@pytest.mark.parametrize("fmt, codes", [(tl.float8e4nv, (48, 126, 254, 127)), (tl.float8e5, (56, 123, 251, 126)),
+                                        (tl.float8e4b8, (56, 127, 255, 128)), (tl.float8e5b16, (60, 127, 255, 128)),
                                         (tl.float8e4b15, (112, 126, 254, None))], ids=lambda x: str(x))
 def test_fp8_memory_literals(fmt, codes):
     if not is_ascend_910b_arch(triton.runtime.driver.active.get_current_target().arch):

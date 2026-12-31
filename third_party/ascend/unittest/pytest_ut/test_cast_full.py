@@ -161,6 +161,53 @@ def test_float_to_int32_saturation_diagnostic():
 
 
 @triton.jit
+def _ext_saturate_cast(src, dst, BLOCK: tl.constexpr):
+    i = tl.arange(0, BLOCK)
+    x = tl.load(src + i)
+    tl.store(dst + i, al.cast(x, dst.dtype.element_ty, overflow_mode="saturate"))
+
+
+@pytest.mark.parametrize("src_dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("dst_dtype,values,expected", [
+    (torch.uint8, [-float("inf"), -10.5, -1.0, 0.0, 1.9, 255.0, 256.0,
+                   float("inf"), float("nan")], [0, 0, 0, 0, 1, 255, 255, 255, 0]),
+    (torch.int16, [-float("inf"), -40000.0, -32768.0, -1.9, 0.0, 32767.0, 40000.0,
+                   float("inf"),
+                   float("nan")], [-32768, -32768, -32768, -1, 0, 32767, 32767, 32767, 0]),
+    (torch.int32, [-float("inf"), -3e9, -2147483648.0, -1.9, 0.0, 2147483520.0, 3e9,
+                   float("inf"),
+                   float("nan")], [-2147483648, -2147483648, -2147483648, -1, 0, 2147483520, 2147483647, 2147483647, 0
+                                   ]),
+])
+def test_extension_float_to_int_saturate(src_dtype, dst_dtype, values, expected):
+    if src_dtype == torch.float16 and dst_dtype == torch.int32:
+        values = [-float("inf"), -40000.0, -1.5, 0.0, 1.5, 40000.0, float("inf"), float("nan")]
+        expected = [-2147483648, -40000, -1, 0, 1, 40000, 2147483647, 0]
+    elif src_dtype == torch.bfloat16 and dst_dtype == torch.int32:
+        values = [-float("inf"), -3e9, -1.5, 0.0, 1.5, 3e9, float("inf"), float("nan")]
+        expected = [-2147483648, -2147483648, -1, 0, 1, 2147483647, 2147483647, 0]
+    pad = 16 - len(values)
+    src = torch.tensor(values + [0.0] * pad, dtype=src_dtype)
+    if src_dtype != torch.float32:
+        f32 = src.float().cpu()
+        info = torch.iinfo(dst_dtype)
+        ref = []
+        for v in f32[:len(values)].tolist():
+            if np.isnan(v):
+                ref.append(0)
+            elif v <= info.min:
+                ref.append(info.min)
+            elif v >= info.max:
+                ref.append(info.max)
+            else:
+                ref.append(int(np.trunc(v)))
+        expected = ref
+    out = torch.empty(16, dtype=dst_dtype, device="npu")
+    _ext_saturate_cast[(1, )](src.npu(), out, 16)
+    assert out.cpu().tolist()[:len(values)] == expected
+
+
+@triton.jit
 def _rint_int8_kernel(src, quantized, rounded, wrapped, BLOCK: tl.constexpr, SCALAR: tl.constexpr = False):
     i = tl.program_id(0) if SCALAR else tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     x = tl.load(src + i)

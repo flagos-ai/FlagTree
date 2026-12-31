@@ -44,6 +44,8 @@ def _int8_dot(A, B, Init, Y, runtime_stride, M: tl.constexpr, N: tl.constexpr, K
 
 @pytest.mark.parametrize("step,static,block_ptr,load_acc", [
     (1, True, True, True),
+    (1, True, False, True),
+    (2, True, True, True),
     (2, True, True, False),
     (2, True, False, False),
     (3, False, True, False),

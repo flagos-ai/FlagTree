@@ -1384,6 +1384,16 @@ class TritonSemantic(Generic[TensorTy]):
         if src_sca_ty.is_ptr() or dst_sca_ty.is_ptr():
             raise TypeError(f"cannot cast {src_ty} to {dst_ty}")
 
+        if src_sca_ty.is_fp8() or dst_sca_ty.is_fp8():
+            cast_whitelist = self.builder.options.supported_fp8_cast_dtypes
+            if cast_whitelist is not None and (src_sca_ty.is_floating()
+                                               or src_sca_ty.is_int()) and (dst_sca_ty.is_floating()
+                                                                            or dst_sca_ty.is_int()):
+                for ty in (src_sca_ty, dst_sca_ty):
+                    if ty.is_fp8() and ty.name not in cast_whitelist:
+                        raise ValueError(f"cast involving type {ty} is not supported in this architecture. "
+                                         f"The supported fp8 cast dtypes are {cast_whitelist}")
+
         if src_sca_ty == tl.int32 and dst_sca_ty == tl.bfloat16:
             from triton.runtime.interpreter import InterpreterBuilder
             if is_ascend_910b_arch(self.builder.options.arch) or isinstance(self.builder, InterpreterBuilder):
@@ -1703,18 +1713,23 @@ class TritonSemantic(Generic[TensorTy]):
         if isinstance(value, float) and math.isnan(value):
             if elem.is_fp8e4b15():
                 raise ValueError("fp8e4b15 has no NaN encoding")
-            return 0x80 if unsigned_zero else (0x7e if elem.is_fp8e5() else 0x7f)
+            if unsigned_zero:
+                return 0x80
+            sign = 0x80 if math.copysign(1., value) < 0 else 0
+            return sign | (0x7e if elem.is_fp8e5() else 0x7f)
         # 2**16 overflows every supported FP8 format, including at ties-to-even.
         magnitude = min(abs(value), 2**16)
         width = elem.fp_mantissa_width
         exponent = max(math.frexp(magnitude)[1] - 1, 1 - elem.exponent_bias)
         code = ((exponent + elem.exponent_bias - 1) << width) + round(math.ldexp(magnitude, width - exponent))
-        if elem.is_fp8e4b15():
-            code = min(code, 0x7e)
-        elif unsigned_zero and code > 127:
-            code = 0x80
-        else:
-            code = min(code, 0x7c if elem.is_fp8e5() else 0x7f)
+        max_code = {
+            tl.float8e4nv: 0x7E,
+            tl.float8e5: 0x7B,
+            tl.float8e4b8: 0x7F,
+            tl.float8e5b16: 0x7F,
+            tl.float8e4b15: 0x7E,
+        }[elem]
+        code = min(code, max_code)
         if value < 0 and (code or not unsigned_zero):
             code |= 0x80
         return code
@@ -2553,6 +2568,7 @@ class TritonSemantic(Generic[TensorTy]):
         lhs_is_fp4 = lhs_format == "e2m1"
         rhs_is_fp4 = rhs_format == "e2m1"
         has_fp4 = lhs_is_fp4 or rhs_is_fp4
+        has_fp8 = (not has_fp4) and (lhs.dtype.is_fp8() or rhs.dtype.is_fp8())
         m = lhs.type.shape[-2] * (2 if lhs_is_fp4 and not lhs_k_pack else 1)
         k = lhs.type.shape[-1] * (2 if lhs_is_fp4 and lhs_k_pack else 1)
         n = rhs.type.shape[-1] * (2 if rhs_is_fp4 and not rhs_k_pack else 1)
@@ -2561,7 +2577,7 @@ class TritonSemantic(Generic[TensorTy]):
             if scale is None:
                 return group_size or k
             shape = scale.type.shape if scale.type.is_block() else []
-            allow_broadcast = value.dtype.is_int8() or has_fp4
+            allow_broadcast = value.dtype.is_int8() or has_fp4 or has_fp8
             if (len(shape) != len(value.type.shape) or shape[:-2] != value.type.shape[:-2]
                     or not (shape[-2] == rows or (allow_broadcast and shape[-2] == 1)) or k % shape[-1]):
                 raise ValueError(f"Invalid dot_scaled scale shape {shape} for operand {value.type.shape}")
@@ -2598,7 +2614,10 @@ class TritonSemantic(Generic[TensorTy]):
             value = self.cast(column, tl.float32 if floating else tl.int32)
             rank = len(value.type.shape)
             if (batched or is_rhs) and not pre_transposed:
-                value = self.permute(value, (*range(rank - 2), rank - 1, rank - 2))
+                if rank == 2 and value.type.shape[0] == 1:
+                    value = self.reshape(value, [value.type.shape[1], 1], False)
+                else:
+                    value = self.permute(value, (*range(rank - 2), rank - 1, rank - 2))
             if batched:
                 value = self.expand_dims(value, 1 if is_rhs else 2)
             if not floating:
@@ -2846,7 +2865,6 @@ class TritonSemantic(Generic[TensorTy]):
                 result = self.add(result, scaled, False)
             return result
 
-        has_fp8 = (not has_fp4) and (lhs.dtype.is_fp8() or rhs.dtype.is_fp8())
         if has_fp4:
             if out_dtype != tl.float32:
                 raise ValueError(f"dot_scaled: e2m1 out_dtype={out_dtype} is unsupported on {arch}; "
@@ -3006,7 +3024,7 @@ class TritonSemantic(Generic[TensorTy]):
                 factor = scale
                 if scale.type.is_block() and scale.type.shape[-2] != 1:
                     factor = section(scale, -2, row, 1)
-                row_m = section(lhs_m, -2, row, 1) if lhs_m is not None else None
+                row_m = section(lhs_m, -2, row, 1) if (lhs_m is not None and lhs_m.type.shape[-2] != 1) else lhs_m
                 values = wide_rows(section(a, -2, row, 1), b, factor, row_m, rhs_m, row_ty)
                 updated = builder.create_insert_slice(body.arg(1), values.handle, offset, tile_shape,
                                                       [1] * len(tile_shape))
@@ -3250,7 +3268,10 @@ class TritonSemantic(Generic[TensorTy]):
                 raise ValueError(f"group_size must be a positive compile-time divisor of K={logical_k_lhs}")
         if int8_format or (on_910b and not fp4_format and not fp8_format and tl.int8 in (lhs.dtype, rhs.dtype)):
             if not (on_910b or interpreter):
-                raise ValueError("W8A8 dot_scaled requires Ascend 910B")
+                resolve = self.builder.codegen_fns.get("resolve_dot_scaled")
+                cap = resolve(lhs_format, rhs_format) if resolve is not None else None
+                diag = cap.diag if (cap is not None and not cap.supported and cap.diag) else None
+                raise ValueError(diag or "W8A8 dot_scaled requires Ascend 910B")
             if (lhs_format, rhs_format) != ("int8", "int8") or (lhs.dtype, rhs.dtype) != (tl.int8, tl.int8):
                 raise ValueError('W8A8 dot_scaled requires signed INT8 operands and format "int8" on both sides')
             if not lhs_k_pack or not rhs_k_pack:
@@ -3301,7 +3322,8 @@ class TritonSemantic(Generic[TensorTy]):
                                  tl.float8e4nv], "lhs matrix dtype must be in [bf16, fp16, uint8, e5m2, e4m3]"
             assert rhs.dtype in [tl.float16, tl.bfloat16, tl.uint8, tl.float8e5,
                                  tl.float8e4nv], "rhs matrix dtype must be in [bf16, fp16, uint8, e5m2, e4m3]"
-            assert lhs.dtype == rhs.dtype, "lhs rhs matrix must get same dtype"
+            assert lhs.dtype == rhs.dtype or {lhs_format, rhs_format} == {"e4m3", "e5m2"
+                                                                          }, "lhs rhs matrix must get same dtype"
         else:
             allowed_910b_dtypes = (tl.float16, tl.bfloat16, tl.uint8, tl.uint16, tl.float8e5, tl.float8e4nv)
             if lhs.dtype not in allowed_910b_dtypes:

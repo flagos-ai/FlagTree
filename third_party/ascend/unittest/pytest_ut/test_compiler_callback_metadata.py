@@ -63,16 +63,18 @@ def compiler(monkeypatch):
         _stub_import(monkeypatch, name)
     _stub_import(monkeypatch, "triton._C.libtriton", ir=SimpleNamespace(), passes=SimpleNamespace(),
                  ascend=SimpleNamespace())
-    utils_names = ("_check_bishengir_api_change", "_check_bishengir_able_save_ir", "_check_bishengir_is_regbased",
+    utils_names = ("get_ascend_arch_from_env", "is_ascend_910b_arch", "is_ascend_950_arch",
+                   "_check_bishengir_api_change", "_check_bishengir_able_save_ir", "_check_bishengir_is_regbased",
                    "_enable_unpublished_feature", "_enable_print_ub_bits", "_enable_dump_memory_info",
                    "_enable_msdebug", "_get_kernel_target", "_get_llvm_path", "_get_mlir_path", "_get_npucompiler_path",
                    "_get_triton_adapter_opt_path", "_get_triton_mlir_opt_path", "_get_triton_opt_path",
                    "_get_bishengir_opt_path", "_is_ascend_sanitizer_enabled", "_is_debug_line_info_disabled",
                    "_is_auto_map_parallel_blocks_enabled", "downgrade_llir", "force_disable_ffts",
                    "triton_enable_libdevice_simt", "get_cann_version_file_hash")
-    _stub_import(monkeypatch, "triton.backends.ascend.utils", **{name: lambda: False for name in utils_names})
+    _stub_import(monkeypatch, "triton.backends.ascend.utils", **{name: lambda *_args: False for name in utils_names})
     _stub_import(monkeypatch, "triton.backends.ascend.driver", NPUUtils=object)
-    _stub_import(monkeypatch, "triton.backends.compiler", BaseBackend=object, GPUTarget=object)
+    _stub_import(monkeypatch, "triton.backends.compiler", BaseBackend=object, DotCap=object, DotSupport=object,
+                 GPUTarget=object)
     _stub_import(monkeypatch, "triton.runtime", driver=SimpleNamespace())
     _stub_import(monkeypatch, "triton.runtime.cache", get_dump_manager=lambda _hash: None)
     _stub_import(monkeypatch, "triton.tools.get_ascend_devices", is_compile_on_910_95=False)
@@ -173,7 +175,7 @@ def test_compile_paths_release_callback_library(compiler, callback_source, tmp_p
         monkeypatch.setattr(compiler, name, lambda *_args: False)
     monkeypatch.setattr(compiler.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(stdout=b"", stderr=b""))
     metadata = SimpleNamespace(arch="test")
-    options = SimpleNamespace(use_bytecode=False, debug=False, mix_mode="aiv", enable_auto_blockify=False)
+    options = SimpleNamespace(use_bytecode=False, debug=False, mix_mode="aiv", enable_auto_blockify=False, arch=None)
     compile_function = (compiler.linalg_to_bin_enable_npu_compile_910_95
                         if compile_on_910_95 else compiler.linalg_to_bin_enable_npu_compile_A2_A3)
     result_dict = {

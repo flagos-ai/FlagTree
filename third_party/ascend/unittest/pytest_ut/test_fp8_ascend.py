@@ -1,7 +1,14 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: MIT
+import hashlib
+import json
 import math
+import os
+import pathlib
+import shutil
 import struct
+import subprocess
+import sys
 import warnings
 
 import numpy as np
@@ -1155,3 +1162,306 @@ def test_interpreter_fp8_conversion_parity(fmt):
         expected_cross = np.array([_ref_encode_fp8(_ref_decode_fp8(c, fmt), dst_fmt, "rtne") for c in range(256)],
                                   dtype=np.uint8)
         assert np.array_equal(got_cross, expected_cross)
+
+
+@triton.jit
+def _fp8_scalar_overflow_paths(src_fp8, src_f32, out_store, out_full, out_other, out_tensor, VAL: tl.constexpr,
+                               DST_FMT: tl.constexpr):
+    i = tl.arange(0, 16)
+    tl.store(out_store + i, VAL)
+    tl.store(out_full + i, tl.full((16, ), VAL, DST_FMT))
+    tl.store(out_other + i, tl.load(src_fp8 + i, mask=i < 0, other=VAL))
+    tl.store(out_tensor + i, tl.load(src_f32 + i))
+
+
+@pytest.mark.parametrize("fmt", FP8_FORMATS, ids=str)
+@pytest.mark.parametrize("sign", [1.0, -1.0])
+def test_fp8_scalar_overflow_parity(fmt, sign):
+    _require_910b()
+    val = sign * (65536.0 if fmt in (tl.float8e5, tl.float8e5b16) else 512.0)
+    expected = _ref_encode_fp8(val, fmt, "rtne")
+    src_fp8 = torch.zeros(16, dtype=torch.uint8, device="npu")
+    src_f32 = torch.full((16, ), val, dtype=torch.float32, device="npu")
+    outs = [torch.empty(16, dtype=torch.uint8, device="npu") for _ in range(4)]
+    _fp8_scalar_overflow_paths[(1, )](
+        triton.reinterpret(src_fp8, fmt),
+        src_f32,
+        *[triton.reinterpret(o, fmt) for o in outs],
+        val,
+        fmt,
+    )
+    for out in outs:
+        assert torch.equal(out.cpu(), torch.full((16, ), expected, dtype=torch.uint8))
+
+
+def test_interpreter_fp8_scalar_overflow_parity(tmp_path):
+    script = tmp_path / "interp_fp8_overflow.py"
+    script.write_text('''import torch
+import triton
+import triton.language as tl
+
+@triton.jit
+def _overflow_paths(src_fp8, src_f32, out_store, out_full, out_other, out_tensor, VAL: tl.constexpr,
+                    DST_FMT: tl.constexpr):
+    i = tl.arange(0, 16)
+    tl.store(out_store + i, VAL)
+    tl.store(out_full + i, tl.full((16, ), VAL, DST_FMT))
+    tl.store(out_other + i, tl.load(src_fp8 + i, mask=i < 0, other=VAL))
+    tl.store(out_tensor + i, tl.load(src_f32 + i))
+
+cases = [
+    (tl.float8e4nv, 512.0, 0x7E, 0xFE),
+    (tl.float8e5, 65536.0, 0x7B, 0xFB),
+    (tl.float8e4b8, 512.0, 0x7F, 0xFF),
+    (tl.float8e5b16, 65536.0, 0x7F, 0xFF),
+    (tl.float8e4b15, 512.0, 0x7E, 0xFE),
+]
+for fmt, mag, pos_code, neg_code in cases:
+    for val, expected in ((mag, pos_code), (-mag, neg_code)):
+        src_fp8 = torch.zeros(16, dtype=torch.uint8)
+        src_f32 = torch.full((16, ), val, dtype=torch.float32)
+        outs = [torch.empty(16, dtype=torch.uint8) for _ in range(4)]
+        _overflow_paths[(1, )](
+            triton.reinterpret(src_fp8, fmt),
+            src_f32,
+            *[triton.reinterpret(o, fmt) for o in outs],
+            val,
+            fmt,
+        )
+        ref = torch.full((16, ), expected, dtype=torch.uint8)
+        for idx, out in enumerate(outs):
+            assert torch.equal(out, ref), f"{fmt} val={val} path={idx}: got {out[0].item()} != {expected}"
+''')
+    env = dict(os.environ, TRITON_INTERPRET="1")
+    subprocess.run([sys.executable, str(script)], env=env, check=True)
+
+
+@triton.jit
+def _fp8_copy_only(src, dst):
+    i = tl.arange(0, 16)
+    tl.store(dst + i, tl.load(src + i))
+
+
+@triton.jit
+def _fp8_cast_to_dst(src, dst):
+    i = tl.arange(0, 16)
+    tl.store(dst + i, tl.load(src + i).to(dst.dtype.element_ty))
+
+
+@pytest.mark.parametrize("arch", ["Ascend910B4", "Ascend910_9391"])
+@pytest.mark.parametrize("cast_dtypes", [("fp8e5", ), ()])
+def test_fp8_cast_options_enforcement(tmp_path, monkeypatch, arch, cast_dtypes):
+    _require_910b()
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path))
+    target = GPUTarget("npu", arch, 0)
+    opts = {"supported_fp8_cast_dtypes": cast_dtypes}
+
+    # Same-format byte copy stays supported when numeric casts are restricted.
+    copy_src = triton.compiler.ASTSource(fn=_fp8_copy_only, signature={"src": "*fp8e4nv", "dst": "*fp8e4nv"},
+                                         constexprs={})
+    compiled_copy = triton.compile(copy_src, target=target, options=opts)
+    assert compiled_copy.asm["npubin"]
+
+    # Numeric casts involving disallowed fp8e4nv must be rejected.
+    for sig in ({"src": "*fp8e4nv", "dst": "*fp16"}, {"src": "*fp16", "dst":
+                                                      "*fp8e4nv"}, {"src": "*fp8e4nv", "dst": "*i32"}):
+        cast_src = triton.compiler.ASTSource(fn=_fp8_cast_to_dst, signature=sig, constexprs={})
+        with pytest.raises(triton.CompilationError) as exc:
+            triton.compile(cast_src, target=target, options=opts)
+        cause = str(exc.value.__cause__)
+        assert "not supported in this architecture" in cause
+        assert "supported fp8 cast dtypes" in cause
+
+    # Allowed fp8e5 cast compiles when present in the whitelist.
+    e5_src = triton.compiler.ASTSource(fn=_fp8_cast_to_dst, signature={"src": "*fp8e5", "dst": "*fp16"}, constexprs={})
+    if "fp8e5" in cast_dtypes:
+        assert triton.compile(e5_src, target=target, options=opts).asm["npubin"]
+    else:
+        with pytest.raises(triton.CompilationError) as exc:
+            triton.compile(e5_src, target=target, options=opts)
+        assert "supported fp8 cast dtypes" in str(exc.value.__cause__)
+
+
+@triton.jit
+def _cap_dot_kernel(a_ptr, b_ptr, c_ptr, OUT_DTYPE: tl.constexpr):
+    i, j, k = tl.arange(0, 16), tl.arange(0, 16), tl.arange(0, 32)
+    a = tl.load(a_ptr + i[:, None] * 32 + k[None, :])
+    b = tl.load(b_ptr + k[:, None] * 16 + j[None, :])
+    y = tl.dot(a, b, out_dtype=OUT_DTYPE)
+    tl.store(c_ptr + i[:, None] * 16 + j[None, :], y)
+
+
+@triton.jit
+def _cap_dot_scaled_kernel(a_ptr, b_ptr, sa_ptr, sb_ptr, c_ptr, LFMT: tl.constexpr, RFMT: tl.constexpr,
+                           K_A: tl.constexpr, K_B: tl.constexpr):
+    i, j = tl.arange(0, 16), tl.arange(0, 16)
+    a = tl.load(a_ptr + i[:, None] * K_A + tl.arange(0, K_A)[None, :])
+    b = tl.load(b_ptr + tl.arange(0, K_B)[:, None] * 16 + j[None, :])
+    sa = tl.load(sa_ptr + i[:, None] + tl.arange(0, 1)[None, :])
+    sb = tl.load(sb_ptr + j[:, None] + tl.arange(0, 1)[None, :])
+    y = tl.dot_scaled(a, sa, LFMT, b, sb, RFMT, out_dtype=tl.float32)
+    tl.store(c_ptr + i[:, None] * 16 + j[None, :], y)
+
+
+def _compile_capability_case(target, src, full_compile):
+    if full_compile:
+        return triton.compile(src, target=target)
+    backend = AscendBackend(target)
+    options = backend.parse_options({})
+    stages = {}
+    backend.add_stages(stages, options, triton.backends.compiler.Language.TRITON)
+    from triton._C.libtriton import ir
+    context = ir.context()
+    ir.load_dialects(context)
+    backend.load_dialects(context)
+    codegen_fns = backend.get_codegen_implementation(options)
+    module = src.make_ir(target, options, codegen_fns, backend.get_module_map(), context)
+    return str(stages["ttir"](module, {"target": target}))
+
+
+@pytest.mark.parametrize("arch,full_compile", [
+    ("Ascend910B4", True),
+    ("Ascend910_9391", True),
+    ("Ascend910_9579", False),
+])
+@pytest.mark.parametrize("kind,spec", [
+    ("dot", ("int8", "int8", "int32", "*i8", "*i8", "*i32", tl.int32)),
+    ("dot", ("fp16", "fp16", "fp32", "*fp16", "*fp16", "*fp32", tl.float32)),
+    ("dot", ("fp8e4nv", "fp8e5", "fp32", "*fp8e4nv", "*fp8e5", "*fp32", tl.float32)),
+    ("dot", ("fp16", "fp16", "int32", "*fp16", "*fp16", "*i32", tl.int32)),
+    ("dot", ("fp8e4nv", "fp8e5", "bf16", "*fp8e4nv", "*fp8e5", "*bf16", tl.bfloat16)),
+    ("dot", ("fp64", "fp64", "fp64", "*fp64", "*fp64", "*fp64", tl.float64)),
+    ("dot_scaled", ("e4m3", "e5m2", "*fp8e4nv", "*fp8e5", 32, 32)),
+    ("dot_scaled", ("e2m1", "e2m1", "*u8", "*u8", 16, 16)),
+    ("dot_scaled", ("e2m1", "e4m3", "*u8", "*fp8e4nv", 16, 32)),
+    ("dot_scaled", ("int8", "int8", "*i8", "*i8", 32, 32)),
+    ("dot_scaled", ("int4", "int4", "*u8", "*u8", 32, 32)),
+])
+def test_declared_capability_compiler_behavior(tmp_path, monkeypatch, arch, full_compile, kind, spec):
+    if full_compile:
+        _require_910b()
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path))
+    target = GPUTarget("npu", arch, 0)
+    backend = AscendBackend(target)
+    if kind == "dot":
+        a_dt, b_dt, acc_dt, a_sig, b_sig, c_sig, out_tl = spec
+        cap = backend.resolve_dot(a_dt, b_dt, acc_dt, 16, 16, 32)
+        src = triton.compiler.ASTSource(
+            fn=_cap_dot_kernel,
+            signature={"a_ptr": a_sig, "b_ptr": b_sig, "c_ptr": c_sig},
+            constexprs={"OUT_DTYPE": out_tl},
+        )
+    else:
+        lf, rf, a_sig, b_sig, ka, kb = spec
+        cap = backend.resolve_dot_scaled(lf, rf)
+        src = triton.compiler.ASTSource(
+            fn=_cap_dot_scaled_kernel,
+            signature={"a_ptr": a_sig, "b_ptr": b_sig, "sa_ptr": "*u8", "sb_ptr": "*u8", "c_ptr": "*fp32"},
+            constexprs={"LFMT": lf, "RFMT": rf, "K_A": ka, "K_B": kb},
+        )
+
+    if cap.support is DotSupport.UNSUPPORTED:
+        assert cap.diag
+        with pytest.raises((triton.CompilationError, ValueError)) as exc:
+            _compile_capability_case(target, src, full_compile)
+        msg = str(exc.value.__cause__ or exc.value)
+        assert cap.diag in msg or "not supported" in msg or "unsupported" in msg
+    else:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            compiled = _compile_capability_case(target, src, full_compile)
+        assert compiled
+        non_native = [
+            str(w.message) for w in caught if issubclass(w.category, UserWarning) and "native=false" in str(w.message)
+        ]
+        if cap.support is DotSupport.NATIVE:
+            assert non_native == [], non_native
+        else:
+            assert len(non_native) == 1, non_native
+
+
+@triton.jit
+def _mxfp8_dot_scaled_broadcast(a_ptr, b_ptr, sa_ptr, sb_ptr, out_ptr, M: tl.constexpr, N: tl.constexpr,
+                                K: tl.constexpr, LFMT: tl.constexpr, RFMT: tl.constexpr, SA_ROWS: tl.constexpr,
+                                SB_ROWS: tl.constexpr, SCALE_K: tl.constexpr):
+    i, j, k = tl.arange(0, M), tl.arange(0, N), tl.arange(0, K)
+    a = tl.load(a_ptr + i[:, None] * K + k[None, :])
+    b = tl.load(b_ptr + k[:, None] * N + j[None, :])
+    sa = tl.load(sa_ptr + tl.arange(0, SA_ROWS)[:, None] * SCALE_K + tl.arange(0, SCALE_K)[None, :])
+    sb = tl.load(sb_ptr + tl.arange(0, SB_ROWS)[:, None] * SCALE_K + tl.arange(0, SCALE_K)[None, :])
+    y = tl.dot_scaled(a, sa, LFMT, b, sb, RFMT, out_dtype=tl.float32)
+    tl.store(out_ptr + i[:, None] * N + j[None, :], y)
+
+
+@pytest.mark.parametrize("lhs_fmt,rhs_fmt,k", [
+    ("e4m3", "e4m3", 64),
+    ("e4m3", "e4m3", 128),
+    ("e4m3", "bf16", 64),
+])
+@pytest.mark.parametrize("scale_dtype", [torch.uint8, torch.float32])
+@pytest.mark.parametrize("bcast_lhs,bcast_rhs", [(True, False), (False, True), (True, True)])
+def test_mxfp8_dot_scaled_broadcast_scales(lhs_fmt, rhs_fmt, k, scale_dtype, bcast_lhs, bcast_rhs):
+    _require_910b()
+    rng = torch.Generator().manual_seed(314)
+    m, n = 32, 32
+    scale_k = k // 32
+    a_arg, a_ref = _make_scaled_operand((m, k), lhs_fmt, True, rng)
+    b_arg, b_ref = _make_scaled_operand((k, n), rhs_fmt, True, rng)
+    sa_rows = 1 if bcast_lhs else m
+    sb_rows = 1 if bcast_rhs else n
+    if scale_dtype == torch.uint8:
+        sa = torch.randint(125, 130, (sa_rows, scale_k), dtype=torch.int32, generator=rng).to(torch.uint8)
+        sb = torch.randint(125, 130, (sb_rows, scale_k), dtype=torch.int32, generator=rng).to(torch.uint8)
+    else:
+        sa = (torch.randint(1, 5, (sa_rows, scale_k), generator=rng).float() * 0.25)
+        sb = (torch.randint(1, 5, (sb_rows, scale_k), generator=rng).float() * 0.5)
+    out = torch.empty((m, n), dtype=torch.float32, device="npu")
+    _mxfp8_dot_scaled_broadcast[(1, )](a_arg, b_arg, sa.npu(), sb.npu(), out, m, n, k, lhs_fmt, rhs_fmt, sa_rows,
+                                       sb_rows, scale_k)
+    sa_full = sa.expand(m, scale_k)
+    sb_full = sb.expand(n, scale_k)
+    ref = (a_ref * _scale_factors_f64(sa_full, True).repeat_interleave(32, dim=1)) @ (
+        b_ref * _scale_factors_f64(sb_full, True).T.repeat_interleave(32, dim=0))
+    torch.testing.assert_close(out.cpu(), ref.float(), atol=5e-2, rtol=2e-2)
+
+
+def test_ascend_language_overlay_invalidates_cache(tmp_path):
+    _require_910b()
+    package = pathlib.Path(triton.__file__).parent
+    runtime = tmp_path / "runtime" / "triton"
+    shutil.copytree(package, runtime, ignore=shutil.ignore_patterns("_C", "__pycache__"), symlinks=False)
+    (runtime / "_C").symlink_to(package / "_C", target_is_directory=True)
+    semantic_file = runtime / "spec" / "ascend" / "language" / "semantic.py"
+    original = semantic_file.read_text()
+    old = "            tl.float8e4nv: 0x7E,"
+    new = "            tl.float8e4nv: 0x7D,"
+    assert original.count(old) == 1
+    probe = tmp_path / "probe.py"
+    probe.write_text('''import hashlib, json
+import triton
+import triton.language as tl
+from triton.backends.ascend.compiler import AscendBackend
+from triton.backends.compiler import GPUTarget
+from triton.compiler import ASTSource
+
+@triton.jit
+def store_overflow(Y):
+    tl.store(Y + tl.arange(0, 16), 512.0)
+
+target = GPUTarget("npu", "Ascend910B4", 0)
+kernel = triton.compile(ASTSource(store_overflow, {"Y": "*fp8e4nv"}), target=target)
+ttir = kernel.asm["ttir"]
+print(json.dumps([AscendBackend(target).hash(), kernel.hash, hashlib.sha256(ttir.encode()).hexdigest(), "126" in ttir, "125" in ttir]))
+''')
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join((str(runtime.parent), os.environ.get("PYTHONPATH", ""))),
+               PYTHONDONTWRITEBYTECODE="1", TRITON_CACHE_DIR=str(tmp_path / "cache"))
+    before_out = subprocess.check_output([sys.executable, str(probe)], env=env, text=True)
+    before = json.loads(before_out.strip().splitlines()[-1])
+    semantic_file.write_text(original.replace(old, new, 1))
+    after_out = subprocess.check_output([sys.executable, str(probe)], env=env, text=True)
+    after = json.loads(after_out.strip().splitlines()[-1])
+    assert before[0] != after[0]
+    assert before[1] != after[1]
+    assert before[2] != after[2]
+    assert before[3] and not before[4]
+    assert after[4] and not after[3]

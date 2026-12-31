@@ -516,12 +516,29 @@ def cast(input, dtype: dtype, fp_downcast_rounding: Optional[str] = None, bitcas
     """
     overflow_modes = ["trunc", "saturate"]
     input = _semantic.to_tensor(input)
+    dtype = _unwrap_if_constexpr(dtype)
     if isinstance(bitcast, constexpr):
         bitcast = bitcast.value
     if bitcast:
         return _semantic.bitcast(input, dtype)
     overflow_mode = _unwrap_if_constexpr(overflow_mode)
     if not _use_910_95_hw_saturate(_semantic):
+        src_sca = input.dtype.scalar
+        dst_sca = dtype.scalar
+        if (overflow_mode == "saturate" and src_sca in (tl.float16, tl.bfloat16, tl.float32)
+                and dst_sca in (tl.uint8, tl.int16, tl.int32)):
+            from triton.runtime.interpreter import InterpreterBuilder
+            if isinstance(_semantic.builder, InterpreterBuilder):
+                fp64_val = _semantic.cast(input, tl.float64)
+                fp64_val = _semantic.where(_semantic.equal(fp64_val, fp64_val), fp64_val, 0.0)
+                lo = float(dst_sca.get_int_min_value())
+                hi = float(dst_sca.get_int_max_value())
+                fp64_val = _semantic.clamp(fp64_val, _semantic.to_tensor(lo), _semantic.to_tensor(hi),
+                                           tl.PropagateNan.NONE)
+                return _semantic.cast(_semantic.cast(fp64_val, tl.int64), dtype)
+            ret = ascend_cast_impl(input, dtype, _semantic, fp_downcast_rounding, overflow_mode)
+            compile_hint_impl(ret, "overflow_mode", constexpr(overflow_mode), _semantic.builder)
+            return ret
         return core.cast(input, dtype, fp_downcast_rounding, overflow_mode=overflow_mode, _semantic=_semantic)
     ret = ascend_cast_impl(input, dtype, _semantic, fp_downcast_rounding, overflow_mode)
     if overflow_mode is not None:

@@ -133,9 +133,33 @@ def _make_resolve_dot(arch: str):
                 diag=f"tl.dot: {a_dtype} x {b_dtype} on {target_name} uses software decode to float16 (native=false)",
             )
         if a_dtype == b_dtype and a_dtype in ("fp16", "bf16", "fp32"):
+            if acc_dtype == "bf16":
+                return DotCap(
+                    DotSupport.UNSUPPORTED,
+                    diag="out_dtype=bfloat16 is unsupported. "
+                    "Please use out_dtype=float32/float16 and cast with `.to(tl.bfloat16)`",
+                )
+            if acc_dtype not in ("fp32", "fp16"):
+                return DotCap(
+                    DotSupport.UNSUPPORTED,
+                    diag=f"tl.dot: out_dtype={acc_dtype} is unsupported for {a_dtype} inputs; "
+                    "supported out_dtype values are float32 and float16",
+                )
             return DotCap(DotSupport.NATIVE)
         if a_dtype == "fp64" and b_dtype == "fp64":
             if on_950:
+                if acc_dtype == "bf16":
+                    return DotCap(
+                        DotSupport.UNSUPPORTED,
+                        diag="out_dtype=bfloat16 is unsupported. "
+                        "Please use out_dtype=float32/float16 and cast with `.to(tl.bfloat16)`",
+                    )
+                if acc_dtype not in ("fp64", "fp32", "fp16"):
+                    return DotCap(
+                        DotSupport.UNSUPPORTED,
+                        diag=f"tl.dot: out_dtype={acc_dtype} is unsupported for {a_dtype} inputs; "
+                        "supported out_dtype values are float64",
+                    )
                 return DotCap(DotSupport.NATIVE)
             return DotCap(
                 DotSupport.UNSUPPORTED,
@@ -1324,9 +1348,30 @@ class AscendBackend(BaseBackend):
 
     @functools.lru_cache()
     def hash(self):
-        # TODO fetch compiler version
-        version_key = self.target
-        return str(version_key)
+        # Hash the active Ascend language overlays outside triton/language.
+        import inspect
+        from triton.language import core, standard
+        from triton.language.semantic import TritonSemantic
+
+        sources = [core.dot, TritonSemantic.dot, standard]
+        try:
+            from triton.language.extra.cann import libdevice
+            from triton.language.extra.cann.extension import mem_ops, vec_ops
+            sources.extend((libdevice, vec_ops, mem_ops))
+        except ImportError:
+            pass
+        seen = set()
+        overlay_hashes = []
+        for source in sources:
+            try:
+                file_path = os.path.realpath(inspect.getfile(source))
+            except (TypeError, OSError):
+                continue
+            if file_path in seen or not os.path.isfile(file_path):
+                continue
+            seen.add(file_path)
+            overlay_hashes.append(hashlib.sha256(Path(file_path).read_bytes()).hexdigest())
+        return "-".join((str(self.target), *overlay_hashes))
 
     def get_module_map(self) -> Dict[str, ModuleType]:
         return {}

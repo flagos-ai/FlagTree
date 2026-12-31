@@ -11,12 +11,14 @@ import torch_npu  # noqa: F401
 import triton
 import triton.language as tl
 import triton.language.extra.cann.extension as al
+from triton.backends.ascend.compiler import AscendBackend
 from triton.backends.ascend.runtime.utils import get_byte_per_numel
 from triton.backends.ascend.utils import (
     convert_dtype_to_numpy,
     convert_sigtype_to_int,
     is_ascend_910b_arch,
 )
+from triton.backends.compiler import DotSupport, GPUTarget
 from triton.language.extra.cann import libdevice
 
 
@@ -709,18 +711,27 @@ def test_dot_fp64_frontend_diagnostic():
     assert "floating-point dot supports fp16, bf16, and fp32" in str(exc.value.__cause__)
 
 
-@pytest.mark.parametrize("in_dtype", [torch.float16, torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("out_dtype,out_torch", [
-    (tl.int32, torch.int32),
-    (tl.float64, torch.float64),
+@pytest.mark.parametrize("in_dtype,in_name", [
+    (torch.float16, "fp16"),
+    (torch.bfloat16, "bf16"),
+    (torch.float32, "fp32"),
 ])
-def test_dot_invalid_out_dtype_diagnostic(in_dtype, out_dtype, out_torch):
+@pytest.mark.parametrize("out_dtype,out_torch,out_name,expected_substr", [
+    (tl.int32, torch.int32, "int32", "supported out_dtype values are float32 and float16"),
+    (tl.float64, torch.float64, "fp64", "supported out_dtype values are float32 and float16"),
+    (tl.bfloat16, torch.bfloat16, "bf16", "out_dtype=bfloat16 is unsupported"),
+])
+def test_dot_invalid_out_dtype_diagnostic(in_dtype, in_name, out_dtype, out_torch, out_name, expected_substr):
+    for arch in ("Ascend910B4", "Ascend910_9391", "Ascend910_9579"):
+        cap = AscendBackend(GPUTarget("npu", arch, 0)).resolve_dot(in_name, in_name, out_name, 16, 16, 16)
+        assert cap.support is DotSupport.UNSUPPORTED
+        assert expected_substr in (cap.diag or "")
     a = _empty_npu_like((16, 16), in_dtype)
     b = _empty_npu_like((16, 16), in_dtype)
     c = _empty_npu_like((16, 16), out_torch)
     with pytest.raises(triton.CompilationError) as exc:
         _dot_with_out_dtype.warmup(a, b, c, out_dtype, grid=(1, ), num_warps=1)
-    assert "supported out_dtype values are float32 and float16" in str(exc.value.__cause__)
+    assert expected_substr in str(exc.value.__cause__)
 
 
 @triton.jit

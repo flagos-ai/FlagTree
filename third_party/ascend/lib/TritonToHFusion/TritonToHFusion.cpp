@@ -15,6 +15,7 @@
 #include "bishengir/Dialect/Tensor/IR/TensorImpl.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/Attributes.h"
 #include "mlir/IR/IRMapping.h"
@@ -913,6 +914,83 @@ struct PromoteExactByteBf16Mul : OpRewritePattern<arith::MulFOp> {
     return success();
   }
 };
+static bool isZeroIntTensor(Value v) {
+  if (auto splat = v.getDefiningOp<triton::SplatOp>())
+    return matchPattern(splat.getSrc(), m_Zero());
+  DenseElementsAttr attr;
+  if (matchPattern(v, m_Constant(&attr)) && attr.isSplat()) {
+    if (auto intAttr = dyn_cast<IntegerAttr>(attr.getSplatValue<Attribute>()))
+      return intAttr.getValue().isZero();
+  }
+  return false;
+}
+
+static bool isInt8Dot(triton::DotOp dot) {
+  auto aTy = dyn_cast<RankedTensorType>(dot.getA().getType());
+  auto bTy = dyn_cast<RankedTensorType>(dot.getB().getType());
+  auto cTy = dyn_cast<RankedTensorType>(dot.getType());
+  return aTy && bTy && cTy && aTy.getElementType().isInteger(8) &&
+         bTy.getElementType().isInteger(8) &&
+         cTy.getElementType().isInteger(32);
+}
+
+// On 910B/910C (including BiShengIR 2.0.0 / CANN 9.2.1), passing a non-zero
+// (e.g. loaded) INT32 accumulator as an scf.for iter_arg directly into an
+// i8 x i8 -> i32 dot triggers a crash in hivm-normalize-matmul. Hoist the
+// initial accumulator out of pure dot-accumulation loops so the Cube loop
+// starts from zero in L0C and adds the initial value once after the loop.
+struct HoistInt8DotLoopInit : OpRewritePattern<scf::ForOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(scf::ForOp loop,
+                                PatternRewriter &rewriter) const override {
+    auto yield = dyn_cast<scf::YieldOp>(loop.getBody()->getTerminator());
+    if (!yield)
+      return failure();
+    bool changed = false;
+    for (unsigned idx = 0, e = loop.getNumRegionIterArgs(); idx < e; ++idx) {
+      BlockArgument iterArg = loop.getRegionIterArg(idx);
+      auto tensorTy = dyn_cast<RankedTensorType>(iterArg.getType());
+      if (!tensorTy || !tensorTy.hasStaticShape() ||
+          !tensorTy.getElementType().isInteger(32) ||
+          (tensorTy.getRank() != 2 && tensorTy.getRank() != 3))
+        continue;
+      Value initVal = loop.getInitArgs()[idx];
+      if (isZeroIntTensor(initVal) || !iterArg.hasOneUse())
+        continue;
+      Value cur = yield.getOperand(idx);
+      bool sawDot = false;
+      bool validChain = true;
+      while (cur != iterArg) {
+        auto dot = cur.getDefiningOp<triton::DotOp>();
+        if (!dot || !isInt8Dot(dot) || !cur.hasOneUse()) {
+          validChain = false;
+          break;
+        }
+        sawDot = true;
+        cur = dot.getC();
+      }
+      if (!validChain || !sawDot)
+        continue;
+
+      rewriter.setInsertionPoint(loop);
+      auto zeroAttr =
+          DenseElementsAttr::get(tensorTy, rewriter.getI32IntegerAttr(0));
+      Value zero = rewriter.create<arith::ConstantOp>(loop.getLoc(), zeroAttr);
+      rewriter.modifyOpInPlace(loop,
+                               [&] { loop.getInitsMutable()[idx].set(zero); });
+      Value result = loop.getResult(idx);
+      if (!result.use_empty()) {
+        rewriter.setInsertionPointAfter(loop);
+        Value sum =
+            rewriter.create<arith::AddIOp>(loop.getLoc(), result, initVal);
+        rewriter.replaceAllUsesExcept(result, sum, sum.getDefiningOp());
+      }
+      changed = true;
+    }
+    return success(changed);
+  }
+};
 } // namespace
 
 namespace {
@@ -939,9 +1017,9 @@ void TritonToHFusionPass::runOnOperation() {
       arch.starts_with("Ascend910B") || arch.starts_with("Ascend910_93");
   patterns.add<TritonFpToFpToHFusionConversion>(&getContext(), on910B);
   if (on910B)
-    patterns
-        .add<LowerScalarUIntToFp32, PackExactHighWord, FuseSaturatingByteRound,
-             FuseClampedByteRound, PromoteExactByteBf16Mul>(&getContext());
+    patterns.add<LowerScalarUIntToFp32, PackExactHighWord,
+                 FuseSaturatingByteRound, FuseClampedByteRound,
+                 PromoteExactByteBf16Mul, HoistInt8DotLoopInit>(&getContext());
 
   // Apply patterns with greedy rewriting
   // This allows patterns to return failure() without causing pass failure
