@@ -59,6 +59,13 @@ def get_backend_policy():
     return backend_policy
 
 
+def get_flagos_device_interface():
+    """Use the launcher's device only when it selected the FlagOS policy."""
+    if get_backend_policy() == "flagos":
+        return get_backend_func("get_device_interface")
+    return None
+
+
 def get_backend_func(name, *args, **kwargs):
     return backend_strategy_registry.execute_func(get_backend_policy(), name, *args, **kwargs)
 
