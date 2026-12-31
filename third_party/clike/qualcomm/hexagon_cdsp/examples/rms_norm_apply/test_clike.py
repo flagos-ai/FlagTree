@@ -124,10 +124,13 @@ class RmsNormApplyTest(unittest.TestCase):
             unjoined.compile(self.x)
         with self.assertRaises(ParseError):
             too_many.compile(self.x)
-        with self.assertRaises(ParseError):
-            implicit.compile(self.x)
         with self.assertRaises(CodegenError):
             short.compile(self.x)
+
+    def test_implicit_vector_assign(self):
+        kernel = implicit.compile(np.zeros(32, np.float32))
+        self.assertTrue(any(op.name == ops.TO_NATIVE for op in kernel.module.walk()))
+        self.assertIn("HVX_Vector v[1];", kernel.source)
 
 
 if __name__ == "__main__":

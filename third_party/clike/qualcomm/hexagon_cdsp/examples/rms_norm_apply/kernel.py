@@ -25,9 +25,9 @@ def rms_norm_apply(source_ptr, stats_ptr, weight_ptr, bias_ptr, result_ptr,
 
                 for j in tl.static_range(4):
                     offs = start + j * TILE + tl.arange(0, TILE)
-                    x[j] = tlec.to_vector(tl.load(source_ptr + m * N + offs))
-                    w[j] = tlec.to_vector(tl.load(weight_ptr + offs))
-                    b[j] = tlec.to_vector(tl.load(bias_ptr + offs))
+                    x[j] = tl.load(source_ptr + m * N + offs)
+                    w[j] = tl.load(weight_ptr + offs)
+                    b[j] = tl.load(bias_ptr + offs)
 
                 for j in tl.static_range(4):
                     n_qf = tlec.call("Q6_Vqf32_vmpy_VsfVsf", x[j], inv)
@@ -38,6 +38,6 @@ def rms_norm_apply(source_ptr, stats_ptr, weight_ptr, bias_ptr, result_ptr,
 
                 for j in tl.static_range(4):
                     offs = start + j * TILE + tl.arange(0, TILE)
-                    tl.store(result_ptr + m * N + offs, tlec.from_vector(x[j], tl.float32, TILE))
+                    tl.store(result_ptr + m * N + offs, x[j])
 
     tlec.join(vec)

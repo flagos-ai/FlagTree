@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Optional
 
-from .ir.types import OpaqueType, ScalarType, Type
+from .ir.types import ArrayType, Field, OpaqueType, RefType, ScalarType, StructType, TensorType, Type
 
 _TRITON_DTYPES = {
     "int1": "i1", "int8": "i8", "int16": "i16", "int32": "i32", "int64": "i64",
@@ -17,6 +17,9 @@ def to_ir_type(dtype: Any) -> Type:
     """Map a ``tl`` dtype or a clike type onto an IR type."""
     if isinstance(dtype, Type):
         return dtype
+    marked = getattr(dtype, "__clike_struct__", None)
+    if isinstance(marked, StructType):
+        return marked
     name = getattr(dtype, "name", None)
     if name in _TRITON_DTYPES:
         return ScalarType(_TRITON_DTYPES[name])
@@ -26,6 +29,25 @@ def to_ir_type(dtype: Any) -> Type:
 def native(name: str) -> OpaqueType:
     """A backend type named as in C++."""
     return OpaqueType(name)
+
+
+def struct(cls: type) -> type:
+    """Turn a class with annotated fields into a clike struct type."""
+    if not isinstance(cls, type):
+        raise TypeError("tlec.struct decorates a class")
+    annotations = getattr(cls, "__annotations__", {})
+    if not annotations:
+        raise TypeError(f"struct {cls.__name__} needs annotated fields")
+    fields = []
+    for name, anno in annotations.items():
+        ty = to_ir_type(anno)
+        if isinstance(ty, (TensorType, RefType)):
+            raise TypeError(f"struct field {cls.__name__}.{name} cannot store {ty}")
+        if isinstance(ty, ArrayType) and ty.dynamic:
+            raise TypeError(f"struct field {cls.__name__}.{name} cannot be a dynamic array")
+        fields.append(Field(name, ty))
+    cls.__clike_struct__ = StructType(cls.__name__, tuple(fields))
+    return cls
 
 
 @dataclass(frozen=True)
@@ -71,6 +93,7 @@ def _marker(name: str):
 
 call = _marker("call")
 array = _marker("array")
+alloc = _marker("alloc")
 bitcast = _marker("bitcast")
 ptrcast = _marker("ptrcast")
 cast = _marker("cast")
@@ -82,6 +105,6 @@ scope = _marker("scope")
 num_elements = _marker("num_elements")
 
 __all__ = [
-    "array", "bitcast", "call", "cast", "from_vector", "native", "num_elements", "primitive", "Primitive",
-    "Threads", "threads", "join", "ptrcast", "scope", "to_ir_type", "to_vector",
+    "alloc", "array", "bitcast", "call", "cast", "from_vector", "native", "num_elements", "primitive", "Primitive",
+    "Threads", "threads", "join", "ptrcast", "scope", "struct", "to_ir_type", "to_vector",
 ]

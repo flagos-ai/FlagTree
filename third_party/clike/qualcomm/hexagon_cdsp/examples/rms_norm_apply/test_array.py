@@ -84,6 +84,11 @@ def static_dynamic(x, N):
     tlec.array(tl.float32, N, static=True)
 
 
+@clike(vendor="qualcomm", target="hexagon_cdsp")
+def alloc_as_array(x):
+    tlec.alloc(tlec.vector, 4)
+
+
 class DynamicArrayTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -147,6 +152,8 @@ class DynamicArrayTest(unittest.TestCase):
             dynamic_2d.compile(self.x, 8)
         with self.assertRaises(ParseError):
             static_dynamic.compile(self.x, 8)
+        with self.assertRaises(ParseError):
+            alloc_as_array.compile(self.x)
 
 
 if __name__ == "__main__":

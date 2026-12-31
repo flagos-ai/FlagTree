@@ -44,7 +44,7 @@ def verify(module: Module) -> None:
                 errors.append(f"{op.name}: no matching global {name!r}")
         for i, operand in enumerate(op.operands):
             if not _is_visible(operand, op):
-                errors.append(f"{op.name}: operand #{i} is not in scope")
+                errors.append(f"{op.name}: operand #{i} is not visible here")
         checker = OP_VERIFIERS.get(op.name)
         if checker is not None:
             message = checker(op)

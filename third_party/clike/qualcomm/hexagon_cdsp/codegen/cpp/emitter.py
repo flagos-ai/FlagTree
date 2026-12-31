@@ -384,6 +384,7 @@ class Emitter:
 
     # ------------------------------------------------------------------
     def op_clike_var(self, op):
+        """Declare local storage. Runtime-length arrays use heap; other objects use C++ locals."""
         name = self.fresh(op.attrs["name"])
         ty = op.result.type.value
         if isinstance(ty, ArrayType) and ty.dynamic:
@@ -397,6 +398,8 @@ class Emitter:
                       f"clike_alloc((size_t)({extent}) * sizeof({element})));")
             self.frees[-1].append(name)
         else:
+            if op.operands:
+                raise CodegenError(f"{ty} does not take a runtime extent")
             self.line(self.storage(op, ty, name))
         self.bind(op.result, name)
 
