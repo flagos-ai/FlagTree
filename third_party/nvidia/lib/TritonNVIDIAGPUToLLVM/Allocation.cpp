@@ -88,8 +88,21 @@ static unsigned getNumScratchElemsSwizzledCvt(RankedTensorType srcTy,
 }
 
 std::function<unsigned(Operation *)>
-getNvidiaAllocationAnalysisScratchSizeFn(TargetInfoBase &targetInfo) {
-  auto allocation = [&targetInfo](Operation *op) -> unsigned {
+getNvidiaAllocationAnalysisScratchSizeFn(TargetInfoBase &targetInfo,
+                                         GatherPlans *plans) {
+  auto allocation = [&targetInfo, plans](Operation *op) -> unsigned {
+    if (auto gather = dyn_cast<GatherOp>(op)) {
+      auto src = gather.getSrc().getType();
+      auto plan = planGather(gather, src, gather.getIndices().getType());
+      unsigned bytes =
+          plan.scope == GatherScope::Shared ? getGatherScratchSize(src) : 0;
+      if (plans) {
+        // Only final layout decisions need the per-register proof.
+        pruneGatherSlots(gather, plan);
+        plans->try_emplace(op, std::move(plan));
+      }
+      return bytes;
+    }
 #ifdef __TLE__
     if (auto cumsumOp = dyn_cast<mlir::triton::tle::ExclusiveCumsumOp>(op)) {
       auto srcTy = dyn_cast<RankedTensorType>(cumsumOp.getSrc().getType());

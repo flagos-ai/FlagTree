@@ -29,6 +29,14 @@ def ConvertTritonGPUToLLVM : Pass<"convert-triton-gpu-to-llvm", "mlir::ModuleOp"
                "PTX version">,
     ];
 }
+
+def OptimizeGatherRowsNv : Pass<"nvidia-optimize-gather-rows", "mlir::ModuleOp"> {
+  let summary = "Expose warp-local gather rows after layout propagation";
+  let dependentDialects = ["mlir::arith::ArithDialect",
+                           "mlir::triton::TritonDialect",
+                           "mlir::triton::gpu::TritonGPUDialect"];
+}
+
 def AllocateSharedMemoryNv : Pass<"allocate-shared-memory-nv", "mlir::ModuleOp"> {
   let summary = "Add metadata for shared memory allocation for Nvidia";
 

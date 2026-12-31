@@ -26,6 +26,8 @@
 #include "triton/Conversion/TritonGPUToLLVM/PatternTritonGPUOpToLLVM.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
+#include "triton/Tools/LayoutUtils.h"
+#include "llvm/Support/MathExtras.h"
 
 using namespace mlir;
 using namespace mlir::triton;
@@ -35,9 +37,10 @@ namespace {
 class GatherOpConversion : public ConvertOpToLLVMPattern<GatherOp> {
 public:
   GatherOpConversion(LLVMTypeConverter &typeConverter,
-                     const TargetInfoBase &targetInfo, PatternBenefit benefit)
-      : ConvertOpToLLVMPattern(typeConverter, benefit), targetInfo(targetInfo) {
-  }
+                     const TargetInfoBase &targetInfo, PatternBenefit benefit,
+                     const GatherPlans *plans)
+      : ConvertOpToLLVMPattern(typeConverter, benefit), targetInfo(targetInfo),
+        plans(plans) {}
 
   LogicalResult
   matchAndRewrite(GatherOp op, OpAdaptor adaptor,
@@ -51,25 +54,31 @@ private:
   // Codegen a warp-local gather by shuffling elements across the warp and
   // selecting from them.
   void emitWarpLocalGather(GatherOp op, OpAdaptor adaptor,
-                           ConversionPatternRewriter &rewriter) const;
+                           ConversionPatternRewriter &rewriter,
+                           const GatherPlan &plan) const;
 
   const TargetInfoBase &targetInfo;
+  const GatherPlans *plans;
 };
 
 LogicalResult
 GatherOpConversion::matchAndRewrite(GatherOp op, OpAdaptor adaptor,
                                     ConversionPatternRewriter &rewriter) const {
-  GatherLoweringHelper helper(op);
-  // Specialize the lowering based on the source layout. Given that the cost of
-  // a warp shuffle is approximately half the cost of a roundtrip to shared
-  // memory with zero bank conflicts, we will need a more precise heuristic to
-  // choose between the two codegen paths and rely on the middle end to pick the
-  // right layout.
-  if (helper.isWarpLocal()) {
-    emitWarpLocalGather(op, adaptor, rewriter);
-  } else {
-    emitGatherInShared(op, adaptor, rewriter);
+  GatherPlan fallback;
+  const GatherPlan *decision = &fallback;
+  if (plans) {
+    auto it = plans->find(op);
+    if (it == plans->end())
+      return op.emitOpError("missing gather allocation plan");
+    decision = &it->second;
+  } else if (GatherLoweringHelper(op).isWarpLocal()) {
+    fallback.scope = GatherScope::Warp;
   }
+  const GatherPlan &plan = *decision;
+  if (plan.scope == GatherScope::Shared)
+    emitGatherInShared(op, adaptor, rewriter);
+  else
+    emitWarpLocalGather(op, adaptor, rewriter, plan);
   return success();
 }
 
@@ -160,59 +169,57 @@ void GatherOpConversion::emitGatherInShared(
   rewriter.replaceOp(op, packed);
 }
 
-// High-level description of the algorithm:
-//
-// `isWarpLocal` checks that it is possible to compute each output element
-// without data movement across warps.
-//
-// If the gather dim is `dimN`, then this means
-//
-//   ll^-1(dimN)[(block, warp)] == 0
-//
-// for both source and index tensors: moving along the gather axis does not
-// change the warp. Broadcasted layouts are not supported, so we know the
-// layouts are permutation matrices.
-//
-// We can check this with `ll((block, warp))[dimN] == 0`.
-//
-// Let `gatherCol` be a tuple of all dimensions except the gather dimension.
-// We also check that the gather columns line up the same way with respect to
-// the warp between the source and index tensors with
-//
-//   ll_src((block, warp))[gatherCol] == ll_idx((block, warp))[gatherCol]
-//
-// This means that for all index columns, the corresponding column in the source
-// tensor is owned by the same warp.
-//
-// We also check
-//
-//   ll_src(lane)[gatherCol] == ll_idx(lane)[gatherCol]
-//
-// This boils down to the fact that the algorithm essentially emits a series of
-// index shuffles for each index value owned by each thread, and then a pile of
-// selects to pick the right value. We need to figure out given an index value
-// in a particular column, what are the source register values it could read
-// from and who owns them.
-//
-// If this relationship did not hold, then the possible source registers for
-// each index value varies with the thread, meaning the value operand provided
-// to each shuffle index instruction would depend on the thread ID. This isn't a
-// big deal. It just means would have to emit a pile of selects before each
-// shuffle as well, to pick the right source register value. But we choose not
-// to handle this.
-//
-// The codegen algorithm emits code:
-// - Given the thread ID and a particular index tensor register, figure out
-//   which gather column it belongs to using a layout.
-// - Using the index value itself as the value for `dimN`, use another layout to
-//   figure out which lane in the warp owns the desired value and which register
-//   in that lane it is.
-// - For the gather column, figure out the source registers in that column, and
-//   for each of them, emit an index shuffle with the same computed lane ID.
-// - Use the register component to select the right value from the shuffle
-//   results.
+// For an aligned column, enumerate the image of the gather axis in the
+// source registers. A remapping can also depend on the querying lane or
+// warp. In that case enumerate every subset of the variable register bits.
+// The base for a given query register is XORed in at the point of use.
+static SmallVector<int32_t> getRegisterOffsets(const LinearLayout &inverse,
+                                               StringAttr axis, StringAttr reg,
+                                               std::optional<unsigned> mask) {
+  SmallVector<int32_t> offsets;
+  if (mask) {
+    unsigned bits = 0;
+    do {
+      offsets.push_back(bits);
+      bits = (bits - *mask) & *mask;
+    } while (bits);
+  } else {
+    auto varying = inverse.sublayout(axis, reg).removeZeroBasesAlongDim(axis);
+    for (int i = 0; i < varying.getInDimSize(axis); ++i)
+      offsets.push_back(varying.apply({{axis, i}}).front().second);
+  }
+  return offsets;
+}
+
+// If the offsets enumerate independent bits, each level of a balanced
+// selection tree needs just one predicate, even for a long chain of gathers.
+static Value selectRegister(TritonLLVMOpBuilder &b, ArrayRef<Value> src,
+                            ArrayRef<int32_t> offsets, int32_t base,
+                            Value reg) {
+  unsigned used = 0;
+  for (unsigned i = 1; i < offsets.size(); i *= 2) {
+    unsigned mask = offsets[i];
+    if (!llvm::isPowerOf2_32(mask) || (used & mask))
+      return {};
+    used |= mask;
+  }
+  SmallVector<Value> values;
+  for (int32_t offset : offsets)
+    values.push_back(src[base ^ offset]);
+  for (unsigned i = 1; i < offsets.size(); i *= 2) {
+    int32_t mask = offsets[i];
+    Value upper =
+        b.icmp_ne(b.and_(reg, b.i32_val(mask)), b.i32_val(base & mask));
+    for (unsigned j = 0; j < values.size() / 2; ++j)
+      values[j] = b.select(upper, values[2 * j + 1], values[2 * j]);
+    values.resize(values.size() / 2);
+  }
+  return values.front();
+}
+
 void GatherOpConversion::emitWarpLocalGather(
-    GatherOp op, OpAdaptor adaptor, ConversionPatternRewriter &rewriter) const {
+    GatherOp op, OpAdaptor adaptor, ConversionPatternRewriter &rewriter,
+    const GatherPlan &plan) const {
   MLIRContext *ctx = op.getContext();
   Location loc = op.getLoc();
   auto b = TritonLLVMOpBuilder(loc, rewriter);
@@ -233,53 +240,16 @@ void GatherOpConversion::emitWarpLocalGather(
     }
   }
 
-  // Compute the src and idx layouts.
+  bool isThreadLocal = plan.scope == GatherScope::Thread;
   LinearLayout srcLayout = toLinearLayout(srcType);
   LinearLayout idxLayout = toLinearLayout(idxType);
-
-  // Let `ll_src` be the source layout and `ll_idx` be the index layout.
-  // Let `src_col` be a tuple of dimensions except the gather dimension,
-  // representing a specific column in the source tensor. Likewise for
-  // `idx_col`. Let `src_idx` be the index into gather dimension in the source
-  // tensor.
-  //
-  // `(src_lane, src_reg) = ll_src^-1(src_col, src_idx)`, where `src_lane` is
-  // the thread that contains the required element and `src_reg` is the register
-  // within that thread.
-  //
-  // Because `ll_src(block=0, warp=0, lane=0)[otherDims] ==
-  // ll_idx(0, 0, 0)[otherDims]`, we know given any `idx_reg` (element in the
-  // index tensor) the thread will need to read from the same column in the
-  // source tensor.
-  //
-  // Thus, we can obtain
-  //
-  //   (src_lane, src_reg) = (ll_src^-1)(
-  //       ll_idx(black, warp, lane, idx_reg)[otherDims],
-  //       idxValues[idx_reg]
-  //   )[{"lane", "register"}]
-  //
-  // And the mapping will be the correct for each thread.
-  //
-  // Given `src_reg \in [0, K*N)`, we just need to emit N index shuffles for
-  // each `idx_reg` (the number of index shuffles is quadratic!) and
-  // `llvm.select` using `src_reg` to get the right one. `K` is the number of
-  // elements per column owned by a thread.
-
-  // Invert the source layout. It doesn't matter whether it is fully invertible
-  // with respect to anything except the register input dimension, since we know
-  // those don't vary in ways that matter for codegen.
-  LinearLayout invSrcLayout = srcLayout.pseudoinvert();
-
-  // Sanity check: the warp must be invariant to the index because otherwise the
-  // gather would need to read across warps!
-  assert(invSrcLayout.sublayoutIsZero(kGatherDim, {kWarp, kBlock}) &&
-         "expected a warp-local gather");
-  invSrcLayout = invSrcLayout.sublayout(allDims, {kRegister, kLane});
-
-  LinearLayout idxColLayout =
-      idxLayout.sublayout({kBlock, kWarp, kLane, kRegister}, otherDims);
-
+  // A remapping is the full physical query map proved during allocation.
+  // For an aligned column, preserve the original two-step lowering.
+  LinearLayout inverse, columns;
+  if (!plan.remap) {
+    inverse = srcLayout.pseudoinvert().sublayout(allDims, {kRegister, kLane});
+    columns = idxLayout.sublayout({kBlock, kWarp, kLane, kRegister}, otherDims);
+  }
   SmallVector<Value> srcValues =
       unpackLLElements(loc, adaptor.getSrc(), rewriter);
   SmallVector<Value> idxValues =
@@ -288,75 +258,86 @@ void GatherOpConversion::emitWarpLocalGather(
   auto [laneId, warpId] = getLaneAndWarpId(rewriter, loc);
   Value blockId = targetInfo.getClusterCTAId(rewriter, loc);
 
-  unsigned /*N=*/srcRegsPerThread = srcLayout.getInDimSize(kRegister);
-  assert(srcRegsPerThread == srcValues.size());
-
-  // Given a index value, we need to know which sources register values it could
-  // index into. This is invariant to anything other than the register, which we
-  // checked already. Compute the full reverse map from
-  //
-  //   idx_reg -> gather_column -> (src_reg0, src_reg1, ...)
-  //
-  LinearLayout invertSrcRegMap = invSrcLayout.sublayout(allDims, {kRegister});
-  // Remove zero bases in the gather dimension to make the function injective
-  // (for a given column) over the same codomain.
-  invertSrcRegMap = invertSrcRegMap.removeZeroBasesAlongDim(kGatherDim);
-  // We are left with only non-zero bases in the gather dimension, which means
-  // the number of registers per column is the size of the "gather dimension".
-  unsigned numRegsPerColumn = invertSrcRegMap.getInDimSize(kGatherDim);
-  // Get a map from idx_reg to the column it indexes into.
-  LinearLayout idxRegToCol = idxLayout.sublayout({kRegister}, otherDims);
-  // Now given `idx_reg`, we can compute the column it belongs to in both src
-  // and index tensors, then partially apply `invertSrcRegMap` with this to
-  // obtain a function that outputs the corresponding registers in the src
-  // tensor in the same column.
-
-  // L(column, i) = L(column, 0) xor L(0, i)
-  LinearLayout invertSrcRegMapColPart =
-      invertSrcRegMap.sublayout(otherDims, {kRegister});
-  LinearLayout invertSrcRegMapRest =
-      invertSrcRegMap.sublayout({kGatherDim}, {kRegister});
+  assert(srcLayout.getInDimSize(kRegister) == srcValues.size());
+  auto offsets = getRegisterOffsets(
+      inverse, kGatherDim, kRegister,
+      plan.remap ? std::optional<unsigned>(plan.remap->registerMask)
+                 : std::nullopt);
+  auto bases = plan.remap
+                   ? plan.remap->route.sublayout(kRegister, kRegister)
+                   : idxLayout.sublayout(kRegister, otherDims)
+                         .compose(inverse.sublayout(otherDims, kRegister));
+  auto address = [&](unsigned queryReg, Value idx) {
+    SmallVector<std::pair<StringAttr, Value>> inputs = {
+        {kRegister, b.i32_val(queryReg)},
+        {kLane, laneId},
+        {kWarp, warpId},
+        {kBlock, blockId}};
+    Value index = convertIndexToI32(loc, idx, rewriter);
+    if (plan.remap) {
+      inputs.emplace_back(kGatherDim, index);
+      return applyLinearLayout(loc, rewriter, plan.remap->route, inputs);
+    }
+    auto column = applyLinearLayout(loc, rewriter, columns, inputs);
+    column.insert(column.begin() + op.getAxis(), {kGatherDim, index});
+    return applyLinearLayout(loc, rewriter, inverse, column);
+  };
+  unsigned pack = plan.pack;
+  assert(offsets.size() % pack == 0);
 
   SmallVector<Value> results;
   for (auto [idxReg, idxVal] : llvm::enumerate(idxValues)) {
-    SmallVector<std::pair<StringAttr, Value>> column =
-        applyLinearLayout(loc, rewriter, idxColLayout,
-                          {{kRegister, b.i32_val(idxReg)},
-                           {kLane, laneId},
-                           {kWarp, warpId},
-                           {kBlock, blockId}});
-    assert(column.size() == otherDims.size());
-
-    // Combine the computed column with the data-dependent gather index.
-    column.insert(column.begin() + op.getAxis(),
-                  {kGatherDim, convertIndexToI32(loc, idxVal, rewriter)});
-    SmallVector<std::pair<StringAttr, Value>> srcLaneAndReg =
-        applyLinearLayout(loc, rewriter, invSrcLayout, column);
-
-    auto [srcRegName, srcReg] = srcLaneAndReg.front();
-    auto [srcLaneName, srcLane] = srcLaneAndReg.back();
+    auto source = address(idxReg, idxVal);
+    auto [srcRegName, srcReg] = source.front();
+    auto [srcLaneName, srcLane] = source.back();
     assert(srcLaneName == kLane && srcRegName == kRegister);
-
-    assert(!srcValues.empty() && "can't gather from an empty tensor");
-
-    // Figure out which src registers we need to index shuffle from. This is
-    // invariant to anything else.
-    SmallVector<std::pair<StringAttr, int32_t>> normalizedColumn =
-        idxRegToCol.apply({{kRegister, idxReg}});
-    int32_t srcBase =
-        invertSrcRegMapColPart.apply(normalizedColumn).front().second;
-
-    Value result = b.undef(srcValues.front().getType());
-    for (unsigned i = 0; i != numRegsPerColumn; ++i) {
-      int32_t rest =
-          invertSrcRegMapRest.apply({{kGatherDim, i}}).front().second;
-      int32_t srcRegIdx = srcBase ^ rest;
-
-      Value value =
-          targetInfo.shuffleIdx(rewriter, loc, srcValues[srcRegIdx], srcLane);
-      result = b.select(b.icmp_eq(b.i32_val(srcRegIdx), srcReg), value, result);
+    int32_t srcBase = bases.apply({{kRegister, idxReg}}).front().second;
+    auto registerIndex = [&](unsigned i) { return srcBase ^ offsets[i]; };
+    // Preserve the streaming schedule for independent, loaded indices.
+    if (isThreadLocal && offsets.size() > 2 &&
+        !op.getIndices().getDefiningOp<LoadOp>()) {
+      if (Value value =
+              selectRegister(b, srcValues, offsets, srcBase, srcReg)) {
+        results.push_back(value);
+        continue;
+      }
     }
-
+    Value result = b.undef(srcValues.front().getType());
+    auto consume = [&](int32_t reg, Value value) {
+      result = b.select(b.icmp_eq(b.i32_val(reg), srcReg), value, result);
+    };
+    for (unsigned i = 0; i != offsets.size(); i += pack) {
+      if (pack == 1) {
+        int32_t reg = registerIndex(i);
+        bool remote = !isThreadLocal && !plan.selectAtSource;
+        if (!plan.slots.empty()) {
+          auto choices = plan.slots[idxReg];
+          if (!(choices.possible & (1u << reg)))
+            continue;
+          remote = choices.remote & (1u << reg);
+        }
+        Value value = srcValues[reg];
+        if (remote)
+          value = targetInfo.shuffleIdx(rewriter, loc, value, srcLane);
+        consume(reg, value);
+        continue;
+      }
+      SmallVector<Value> values;
+      for (unsigned j = i; j < i + pack; ++j) {
+        // An unused, possibly poisoned slot must not affect its neighbors
+        // when the vector is bitcast to a single word.
+        Value slot = srcValues[registerIndex(j)];
+        values.push_back(rewriter.create<LLVM::FreezeOp>(loc, slot));
+      }
+      auto vec = packLLVector(loc, values, rewriter);
+      auto word =
+          targetInfo.shuffleIdx(rewriter, loc, b.bitcast(vec, i32_ty), srcLane);
+      values = unpackLLVector(loc, b.bitcast(word, vec.getType()), rewriter);
+      for (auto [j, value] : llvm::enumerate(values))
+        consume(registerIndex(i + j), value);
+    }
+    if (plan.selectAtSource)
+      result = targetInfo.shuffleIdx(rewriter, loc, result, srcLane);
     results.push_back(result);
   }
 
@@ -370,5 +351,17 @@ void triton::populateGatherOpToLLVMPatterns(LLVMTypeConverter &typeConverter,
                                             RewritePatternSet &patterns,
                                             const TargetInfoBase &targetInfo,
                                             PatternBenefit benefit) {
-  patterns.insert<GatherOpConversion>(typeConverter, targetInfo, benefit);
+  patterns.insert<GatherOpConversion>(typeConverter, targetInfo, benefit,
+                                      /*plans=*/nullptr);
 }
+
+namespace mlir::triton {
+void populateGatherOpToLLVMPatternsWithPlans(LLVMTypeConverter &typeConverter,
+                                             RewritePatternSet &patterns,
+                                             const TargetInfoBase &targetInfo,
+                                             PatternBenefit benefit,
+                                             const GatherPlans &plans) {
+  patterns.insert<GatherOpConversion>(typeConverter, targetInfo, benefit,
+                                      &plans);
+}
+} // namespace mlir::triton

@@ -29,6 +29,7 @@
 #include "TargetInfoBase.h"
 #include "mlir/Conversion/LLVMCommon/TypeConverter.h"
 #include "triton/Analysis/AxisInfo.h"
+#include "triton/Analysis/Gather.h"
 
 using namespace mlir;
 using namespace mlir::triton;
@@ -101,6 +102,12 @@ void populateGatherOpToLLVMPatterns(LLVMTypeConverter &typeConverter,
                                     RewritePatternSet &patterns,
                                     const TargetInfoBase &targetInfo,
                                     PatternBenefit benefit);
+
+void populateGatherOpToLLVMPatternsWithPlans(LLVMTypeConverter &typeConverter,
+                                             RewritePatternSet &patterns,
+                                             const TargetInfoBase &targetInfo,
+                                             PatternBenefit benefit,
+                                             const GatherPlans &plans);
 
 void populateConvertLayoutOpToLLVMPatterns(LLVMTypeConverter &typeConverter,
                                            const TargetInfoBase &targetInfo,

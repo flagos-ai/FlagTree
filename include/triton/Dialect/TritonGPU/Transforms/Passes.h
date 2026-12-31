@@ -28,6 +28,7 @@
 
 #include "mlir/Pass/Pass.h"
 #include "nvidia/include/Dialect/NVWS/IR/Dialect.h"
+#include "triton/Analysis/Gather.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 
 namespace mlir {
@@ -37,6 +38,14 @@ namespace gpu {
 // Generate the pass class declarations.
 #define GEN_PASS_DECL
 #include "triton/Dialect/TritonGPU/Transforms/Passes.h.inc"
+
+// Optional backend policy for layout candidates with replicated sources
+// and distributed indices. The default pass keeps its original behavior.
+std::unique_ptr<OperationPass<ModuleOp>>
+createOptimizeThreadLocalityWithGatherPolicy(GatherPolicy policy);
+
+// Materialize proven row views at the end of TTGIR layout optimization.
+void optimizeGatherRows(ModuleOp mod, GatherPolicy policy);
 
 /// Generate the code for registering passes.
 #define GEN_PASS_REGISTRATION

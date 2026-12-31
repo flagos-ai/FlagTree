@@ -374,7 +374,7 @@ class CUDABackend(BaseBackend):
         nvidia.passes.ttnvgpuir.add_plan_cta(pm)
         # flagtree rlc enhance
         passes.ttgpuir.add_remove_layout_conversions(pm, knobs.nvidia.rlc_enhance)
-        passes.ttgpuir.add_optimize_thread_locality(pm)
+        nvidia.passes.ttgpuir.add_optimize_thread_locality(pm)
         tle.passes.add_early_assign_memory_space(pm)
         # begin flagtree tle
         tle.passes.add_select_encodings(pm)
@@ -485,6 +485,9 @@ class CUDABackend(BaseBackend):
         # after warp-specialization structure is known.
         tle.passes.add_allocate_named_barriers(pm)
         passes.common.add_sccp(pm)
+        # The physical row shape is now stable. Only the final common
+        # subexpression elimination and canonicalizer need to see the views.
+        nvidia.passes.ttgpuir.add_optimize_gather_rows(pm)
         passes.common.add_cse(pm)
         passes.common.add_canonicalizer(pm)
         # flagtree pass: rebuild the join tree for any concat whose operand did

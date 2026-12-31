@@ -33,6 +33,7 @@ add_triton_library(TritonNVIDIAGPUToLLVM
     Fp4ToFpOpToLLVM.cpp
     TargetInfo.cpp
     Allocation.cpp
+    Gather.cpp
 
     DEPENDS
     TritonNVIDIAGPUConversionPassIncGen
