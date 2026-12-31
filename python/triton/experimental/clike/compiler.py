@@ -44,11 +44,12 @@ def _parse(backend: Backend, fn: Callable[..., Any], signature: dict, constexprs
     return module
 
 
-def compile_kernel(vendor: str, target: str, fn: Callable[..., Any], signature: dict, constexprs: dict) -> CompiledKernel:
+def compile_kernel(vendor: str, target: str, fn: Callable[..., Any], signature: dict, constexprs: dict,
+                  profile: bool = False) -> CompiledKernel:
     backend = get_backend(vendor, target)
     module = _parse(backend, fn, signature, constexprs)
-    source = backend.codegen.emit(module)
-    workdir = cache_dir(cache_key(vendor, target, fn, signature, constexprs))
+    source = backend.codegen.emit(module, profile=profile)
+    workdir = cache_dir(cache_key(vendor, target, fn, signature, constexprs, profile))
     return CompiledKernel(backend, module, source, workdir)
 
 

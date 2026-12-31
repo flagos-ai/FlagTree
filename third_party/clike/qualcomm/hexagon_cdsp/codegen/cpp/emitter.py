@@ -109,8 +109,9 @@ def _plus(a: str, b: str) -> str:
 
 
 class Emitter:
-    def __init__(self, module: Module) -> None:
+    def __init__(self, module: Module, profile: bool = False) -> None:
         self.module = module
+        self.profile = profile
         self.lines: list[str] = []
         self.depth = 0
         self.names: dict[int, object] = {}
@@ -163,7 +164,8 @@ class Emitter:
         self.line("#include <stdint.h>")
         self.line("#include <string.h>")
         self.line('#include "HAP_mem.h"')
-        self.line('#include "HAP_perf.h"')
+        if self.profile:
+            self.line('#include "HAP_perf.h"')
         self.line('#include "qurt.h"')
         self.line('#include "clike_threads.h"')
         self.line('#include "clike_mem.h"')
@@ -488,8 +490,9 @@ class Emitter:
         self.line('extern "C" int hexagon_forward_buffers(const unsigned char *in, int in_len, '
                   'unsigned char *out, int out_len, unsigned long long *us) {')
         self.depth += 1
+        if self.profile:
+            self.line("const uint64_t t0 = HAP_perf_get_time_us();")
         for text in (
-            "const uint64_t t0 = HAP_perf_get_time_us();",
             "uint32_t count;",
             "memcpy(&count, in, 4);",
             f"if (count != {count}) return 1;",
@@ -525,7 +528,7 @@ class Emitter:
             "qurt_mem_cache_clean(0, 0, QURT_MEM_CACHE_FLUSH_ALL, QURT_MEM_DCACHE);",
             f"for (int i = 0; i < {count}; ++i) HAP_mmap_put(fd[i]);",
             "const int32_t status = 0;",
-            "*us = HAP_perf_get_time_us() - t0;",
+            "*us = HAP_perf_get_time_us() - t0;" if self.profile else "*us = 0;",
             "memset(out, 0, out_len);",
             "memcpy(out, &status, 4);",
             "memcpy(out + 8, us, 8);",
@@ -536,5 +539,5 @@ class Emitter:
         self.line("}")
 
 
-def emit(module: Module) -> str:
-    return Emitter(module).emit()
+def emit(module: Module, profile: bool = False) -> str:
+    return Emitter(module, profile).emit()

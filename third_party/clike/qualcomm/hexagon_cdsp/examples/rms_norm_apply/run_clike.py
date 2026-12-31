@@ -27,7 +27,7 @@ def main():
     out = np.zeros_like(x)
 
     args = (x, stats, w, b, out, ROWS, COLS, EPSILON)
-    compiled = rms_norm_apply.compile(*args)
+    compiled = rms_norm_apply.compile(*args, profile=True)
     source = compiled.source
     codegen_path = Path(__file__).resolve().parent / "codegen" / "rms_norm_apply.cpp"
     codegen_path.parent.mkdir(parents=True, exist_ok=True)

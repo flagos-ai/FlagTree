@@ -108,6 +108,17 @@ class RmsNormApplyTest(unittest.TestCase):
         self.assertEqual(source.count("reinterpret_cast<HVX_UVector *>"), 4)
         self.assertIn("hexagon_forward_buffers", source)
         self.assertIn("if (count != 6) return 1;", source)
+        self.assertNotIn("HAP_perf_get_time_us", source)
+        self.assertIn("*us = 0;", source)
+
+    def test_profile_adds_dsp_timing(self):
+        source = rms_norm_apply.compile(
+            self.x, np.zeros(16, np.float32), np.zeros(1024, np.float32),
+            np.zeros(1024, np.float32), self.x.copy(), 16, 1024, 1e-6, profile=True).source
+        self.assertIn('#include "HAP_perf.h"', source)
+        self.assertIn("const uint64_t t0 = HAP_perf_get_time_us();", source)
+        self.assertIn("*us = HAP_perf_get_time_us() - t0;", source)
+        self.assertNotEqual(source, self.kernel.source)
 
     def test_unknown_target(self):
         with self.assertRaises(KeyError):

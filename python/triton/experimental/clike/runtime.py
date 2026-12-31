@@ -96,6 +96,10 @@ class ClikeFunction:
         self._cache: dict[str, Any] = {}
 
     def _bind(self, args, kwargs):
+        kwargs = dict(kwargs)
+        profile = False
+        if "profile" not in self.params.parameters:
+            profile = bool(kwargs.pop("profile", False))
         bound = self.params.bind(*args, **kwargs)
         bound.apply_defaults()
         signature, constexprs, values = {}, {}, []
@@ -105,24 +109,25 @@ class ClikeFunction:
             else:
                 signature[name] = infer_type(arg)
                 values.append(arg)
-        return signature, constexprs, values
+        return signature, constexprs, values, profile
 
-    def _compiled(self, signature, constexprs):
+    def _compiled(self, signature, constexprs, profile):
         from .compiler import compile_kernel
-        key = cache_key(self.vendor, self.target, self.fn, signature, constexprs)
+        key = cache_key(self.vendor, self.target, self.fn, signature, constexprs, profile)
         if key not in self._cache:
-            self._cache[key] = compile_kernel(self.vendor, self.target, self.fn, signature, constexprs)
+            self._cache[key] = compile_kernel(
+                self.vendor, self.target, self.fn, signature, constexprs, profile)
         return self._cache[key]
 
     def compile(self, *args, **kwargs):
         """Compile without running and return the compiled kernel."""
-        signature, constexprs, _ = self._bind(args, kwargs)
-        return self._compiled(signature, constexprs)
+        signature, constexprs, _, profile = self._bind(args, kwargs)
+        return self._compiled(signature, constexprs, profile)
 
     def __call__(self, *args, **kwargs):
         from .compiler import launch
-        signature, constexprs, values = self._bind(args, kwargs)
-        return launch(self._compiled(signature, constexprs), values)
+        signature, constexprs, values, profile = self._bind(args, kwargs)
+        return launch(self._compiled(signature, constexprs, profile), values)
 
 
 def clike(vendor: str, target: str):
