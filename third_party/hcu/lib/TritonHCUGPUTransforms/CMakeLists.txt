@@ -16,6 +16,7 @@ add_triton_library(TritonHCUGPUTransforms
   InThreadTranspose.cpp
   FoldTrueCmpIOp.cpp
   UpdateAsyncWaitCount.cpp
+  OptimizeFP8Staging.cpp
   Utility.cpp
   # ---- HCU code ---- #
   AccelerateHCUMatmul.cpp

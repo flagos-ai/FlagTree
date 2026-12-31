@@ -741,7 +741,6 @@ struct BufferLoadOpConversion
     Value llOffset = adaptor.getOffsets();
     Value llMask = adaptor.getMask();
     Value llOther = adaptor.getOther();
-    Value llStride = adaptor.getStride();
 
     // Determine the vectorization size
     Type valueTy = op.getType();
@@ -764,13 +763,13 @@ struct BufferLoadOpConversion
     if (llOther)
       otherElems = unpackLLElements(loc, llOther, rewriter);
 
-    // FIXME: Explicitly disable cache swizzling(introduced by oai commit
-    // 7fffa0df) for
-    //        buffer ops on HCUs as more hcu-specific details (stride field
-    //        particularly) should be considered.
-    // Create the resource descriptor and then emit the buffer_load intrinsic(s)
-    // Value rsrcDesc = bufferEmitter.createResourceDescriptor(llPtr, llStride);
-    Value rsrcDesc = bufferEmitter.createResourceDescriptor(llPtr);
+    // A nonzero descriptor stride can change hardware OOB checks. Never
+    // apply it to the sentinel used for predicated raw buffer loads.
+    Value cacheStride;
+    if (!mask && !other && vec == 16 && targetInfo.getArch() == "gfx938")
+      if (auto stride = op->getAttrOfType<IntegerAttr>("hcug.fp8_cache_stride"))
+        cacheStride = b.i32_val(stride.getInt());
+    Value rsrcDesc = bufferEmitter.createResourceDescriptor(llPtr, cacheStride);
     SmallVector<Value> loadedVals;
     Type vecTy = LLVM::getVectorType(valueElemTy, vec);
     for (size_t vecStart = 0; vecStart < numElems; vecStart += vec) {
@@ -921,7 +920,13 @@ struct BufferLoadToLocalOpConversion
       Value vecBytesVal = b.i32_val(vecBits / 8);
 
       Value maybeSwizzledMaskElem = maskElem;
-      if (requiresSrcPtrSwizzling)
+      if (requiresSrcPtrSwizzling && op->hasAttr("hcug.linear_row") &&
+          !op.getMask() && (vecBits == 32 || vecBits == 64 || vecBits == 128) &&
+          vecTy.getElementTypeBitWidth() == 8 &&
+          vecTy.getNumElements() == op.getContiguity()) {
+        // Same LDS swizzle, but compute the source address locally.
+        offsetElem = b.add(offsetElem, b.mul(swizzleLaneOffset, vecBytesVal));
+      } else if (requiresSrcPtrSwizzling)
         applySwizzling(rewriter, loc, offsetElem, maybeSwizzledMaskElem, laneId,
                        swizzleLaneOffset);
 

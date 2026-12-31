@@ -1,4 +1,5 @@
 #include "Dialect/TritonHCUGPU/IR/Dialect.h"
+#include "TritonHCUGPUToLLVM/FP8StoreAddress.h"
 #include "TritonHCUGPUToLLVM/Passes.h"
 #include "TritonHCUGPUToLLVM/TargetUtils.h"
 #include "TritonHCUGPUTransforms/Passes.h"
@@ -75,15 +76,31 @@ void init_triton_hcu_passes_ttgpuir(py::module &&m) {
                      const std::string &, int32_t);
   ADD_PASS_WRAPPER_0("add_allocate_shared_memory",
                      mlir::triton::createAllocateHCUGPUSharedMemory);
-  ADD_PASS_OPTION_WRAPPER_4("add_accelerate_matmul",
-                            mlir::createTritonHCUGPUAccelerateMatmul,
-                            const std::string, int, int, int);
-  ADD_PASS_WRAPPER_0("add_optimize_epilogue",
-                     mlir::createTritonHCUGPUOptimizeEpilogue);
-  ADD_PASS_OPTION_WRAPPER_2(
+  // Default trailing options keep the existing HCU pass bindings callable.
+  m.def(
+      "add_accelerate_matmul",
+      [](mlir::PassManager &pm, const std::string &arch, int nonKDim, int kPack,
+         int layout, int fp8WarpsM) {
+        pm.addPass(mlir::createTritonHCUGPUAccelerateMatmul(
+            {arch, nonKDim, kPack, layout, fp8WarpsM}));
+      },
+      py::arg("pm"), py::arg("arch"), py::arg("non_k_dim"), py::arg("kpack"),
+      py::arg("mmac_layout_force"), py::arg("fp8_warps_m") = 0);
+  m.def(
+      "add_optimize_epilogue",
+      [](mlir::PassManager &pm, bool fp8WaveStore) {
+        pm.addPass(mlir::createTritonHCUGPUOptimizeEpilogue({fp8WaveStore}));
+      },
+      py::arg("pm"), py::arg("fp8_wave_store") = false);
+  m.def(
       "add_optimize_dot_operands",
-      mlir::triton::hcugpu::createTritonHCUGPUOptimizeDotOperands,
-      const std::string &, bool);
+      [](mlir::PassManager &pm, const std::string &arch, bool foldLoad,
+         bool fp8Direct, bool fp8Affine) {
+        pm.addPass(mlir::triton::hcugpu::createTritonHCUGPUOptimizeDotOperands(
+            {arch, foldLoad, fp8Direct, fp8Affine}));
+      },
+      py::arg("pm"), py::arg("arch"), py::arg("fold_load_to_dot_operand"),
+      py::arg("fp8_direct") = false, py::arg("fp8_affine") = false);
   m.def("add_hoist_layout_conversions", [](mlir::PassManager &pm) {
     pm.addNestedPass<mlir::triton::FuncOp>(
         mlir::createTritonHCUGPUHoistLayoutConversions());
@@ -92,9 +109,16 @@ void init_triton_hcu_passes_ttgpuir(py::module &&m) {
     pm.addNestedPass<mlir::triton::FuncOp>(
         mlir::createTritonHCUGPUCanonicalizePointers());
   });
-  ADD_PASS_OPTION_WRAPPER_3("add_convert_to_buffer_ops",
-                            mlir::createTritonHCUGPUConvertToBufferOps,
-                            const std::string &, bool, bool);
+  m.def(
+      "add_convert_to_buffer_ops",
+      [](mlir::PassManager &pm, const std::string &arch, bool allowAtomics,
+         bool analyzeSmallOffsets, bool swizzleA, bool swizzleB) {
+        pm.addPass(mlir::createTritonHCUGPUConvertToBufferOps(
+            {arch, allowAtomics, analyzeSmallOffsets, swizzleA, swizzleB}));
+      },
+      py::arg("pm"), py::arg("arch"), py::arg("allow_atomics"),
+      py::arg("analyze_small_offsets"), py::arg("fp8_a_cache_swizzle") = false,
+      py::arg("fp8_b_cache_swizzle") = false);
   ADD_PASS_WRAPPER_0("add_reorder_instructions",
                      mlir::createTritonHCUGPUReorderInstructions);
   ADD_PASS_WRAPPER_0("add_fold_true_cmpi", mlir::createTritonHCUFoldTrueCmpI);
@@ -110,6 +134,9 @@ void init_triton_hcu_passes_ttgpuir(py::module &&m) {
   ADD_PASS_OPTION_WRAPPER_1("add_update_async_wait_count",
                             mlir::createTritonHCUGPUUpdateAsyncWaitCount,
                             std::string);
+  ADD_PASS_OPTION_WRAPPER_3("add_optimize_fp8_staging",
+                            mlir::createTritonHCUGPUOptimizeFP8Staging,
+                            const std::string &, const std::string &, int32_t);
   m.def("add_in_thread_transpose", [](mlir::PassManager &pm) {
     pm.addNestedPass<mlir::triton::FuncOp>(
         mlir::createTritonHCUGPUInThreadTranspose());
@@ -594,6 +621,8 @@ void init_triton_hcu(py::module &&m) {
                                      inPath + " into object file " + outPath +
                                      " because " + errString.value());
         });
+
+  m.def("sink_fp8_store_addresses", &mlir::triton::HCU::sinkFP8StoreAddresses);
 
   m.def("add_scalarize_packed_fops_llvm_pass", [](llvm::Function *fn) {
     mlir::triton::HCU::runScalarizePackedFOpsPass(*fn);
