@@ -146,6 +146,53 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           backend: ${{ inputs.backend }}
 
+      - name: Prepare AMD host C++ compiler
+        if: ${{ steps.gate.outputs.run == 'true' && inputs.backend == 'amd' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # FlagTree builds with GCC 11 on this runner. FlagMega's host FTT tests
+          # exercise _Float16 and need a compiler that implements it on x86.
+          workdir=$(mktemp -d "$RUNNER_TEMP/flagmega-cxx.XXXXXX")
+          mkdir "$workdir/bin"
+          cat > "$workdir/probe.cpp" <<'EOF'
+          int main() {
+            volatile _Float16 value = 2;
+            return value * value == 4 ? 0 : 1;
+          }
+          EOF
+          compiler=
+          for candidate in c++ g++-14 g++-13 g++-12 clang++ "${ROCM_PATH:-/opt/rocm}/llvm/bin/clang++"; do
+            if command -v "$candidate" >/dev/null && \
+               "$candidate" -std=c++20 "$workdir/probe.cpp" -o "$workdir/probe" && \
+               "$workdir/probe"; then
+              compiler=$(command -v "$candidate")
+              break
+            fi
+          done
+          if [[ -z "$compiler" ]]; then
+            mkdir "$workdir/lists" "$workdir/debs" "$workdir/root"
+            apt_options=(-o "Dir::State::lists=$workdir/lists" -o Acquire::Retries=2)
+            apt-get "${apt_options[@]}" update
+            (
+              cd "$workdir/debs"
+              apt-get "${apt_options[@]}" download g++-12 gcc-12 cpp-12 libgcc-12-dev libstdc++-12-dev libgcc-s1 libstdc++6
+              for package in ./*.deb; do dpkg-deb -x "$package" "$workdir/root"; done
+            )
+            compiler="$workdir/root/usr/bin/g++-12"
+            compiler_lib="$workdir/root/usr/lib/$("$compiler" -dumpmachine)"
+            export LD_LIBRARY_PATH="$compiler_lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+            printf 'FLAGMEGA_HOST_CXX_LIB=%s\n' "$compiler_lib" >> "$GITHUB_ENV"
+          fi
+          "$compiler" -std=c++20 "$workdir/probe.cpp" -o "$workdir/probe"
+          "$workdir/probe"
+          "$compiler" --version | head -1
+          for name in c++ g++; do
+            printf '#!/usr/bin/env bash\nexec %q "$@"\n' "$compiler" > "$workdir/bin/$name"
+            chmod +x "$workdir/bin/$name"
+          done
+          printf 'FLAGMEGA_HOST_CXX_BIN=%s\n' "$workdir/bin" >> "$GITHUB_ENV"
+
       - name: Run FlagMega tests
         if: ${{ steps.gate.outputs.run == 'true' }}
         env:
@@ -246,7 +293,14 @@ jobs:
             tests+=(-k ascend)
           fi
           cd third_party/flagmega
-          env "$GPU_ENV_VAR=" python3 -m pytest "${tests[@]}" \
+          cpu_environment=("$GPU_ENV_VAR=")
+          if [[ -n "${FLAGMEGA_HOST_CXX_BIN:-}" ]]; then
+            cpu_environment+=("PATH=$FLAGMEGA_HOST_CXX_BIN:$PATH")
+          fi
+          if [[ -n "${FLAGMEGA_HOST_CXX_LIB:-}" ]]; then
+            cpu_environment+=("LD_LIBRARY_PATH=$FLAGMEGA_HOST_CXX_LIB${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}")
+          fi
+          env "${cpu_environment[@]}" python3 -m pytest "${tests[@]}" \
             -n 32 --dist worksteal -m 'not gpu and not multi_gpu' &
           cpu_pid=$!
 
