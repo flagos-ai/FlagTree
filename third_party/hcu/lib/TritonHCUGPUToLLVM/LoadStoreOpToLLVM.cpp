@@ -541,12 +541,15 @@ struct DirectToLdsLoadConversionBase : public LoadStoreConversionBase {
       // computation can be safely hoisted to the function entry block.
       auto insertPt = rewriter.saveInsertionPoint();
       Operation *parentOp = insertPt.getBlock()->getParentOp();
-      while (!isa<LLVM::LLVMFuncOp>(parentOp)) {
+      // Hoist only as far as the current partition. The physical ID
+      // must be rebased by its start wave (which need not be aligned).
+      Region *region = insertPt.getBlock()->getParent();
+      while (!isa<LLVM::LLVMFuncOp, triton::gpu::WarpSpecializePartitionsOp,
+                  triton::gpu::WarpSpecializeOp>(parentOp)) {
+        region = parentOp->getParentRegion();
         parentOp = parentOp->getParentOp();
       }
-
-      auto funcOp = cast<LLVM::LLVMFuncOp>(parentOp);
-      rewriter.setInsertionPointToStart(&funcOp.getBody().front());
+      rewriter.setInsertionPointToStart(&region->front());
 
       std::tie(laneId, warpId) = getLaneAndWarpId(rewriter, loc);
       auto call = LLVM::createLLVMIntrinsicCallOp(

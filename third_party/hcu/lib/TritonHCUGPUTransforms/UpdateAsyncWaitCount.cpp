@@ -1,3 +1,4 @@
+#include "llvm/ADT/SmallPtrSet.h"
 #include "Dialect/TritonHCUGPU/IR/Dialect.h"
 #include "TritonHCUGPUTransforms/Passes.h"
 #include "hcu/lib/TritonHCUGPUToLLVM/Utility.h"
@@ -296,7 +297,11 @@ void updateWaitCount(WaitType waitOp,
     // intrinsics
     auto tokens = waitOp.getAsyncToken();
     rewriter.setInsertionPointAfter(waitOp);
-    rewriter.replaceOpWithNewOp<hcugpu::AsyncWaitOp>(waitOp, tokens, waitCnt);
+    bool automatic = waitOp->hasAttr("ttg.hcu.auto-wait");
+    auto wait = rewriter.replaceOpWithNewOp<hcugpu::AsyncWaitOp>(
+        waitOp, tokens, waitCnt);
+    if (automatic)
+      wait->setAttr("ttg.hcu.auto-wait", rewriter.getUnitAttr());
   } else {
     // For TDM each TTGIR op will create exactly one intrinsics so we do not use
     // a separate op
@@ -335,6 +340,71 @@ struct TritonHCUGPUUpdateAsyncWaitCountPass
 
     ModuleOp m = getOperation();
 
+    if (m->hasAttr("ttg.hcu.explicit-ws")) {
+      // DTK cannot select wide global.load.lds on gfx938. Do not silently
+      // truncate offsets or change an explicit transport into a blocking one.
+      auto invalid = m.walk([](ttg::AsyncCopyGlobalToLocalOp op) {
+        op.emitError("gfx938 WS needs a buffer-compatible global pointer with "
+                     "a proven 32-bit offset range for direct-to-LDS loads");
+        return WalkResult::interrupt();
+      });
+      if (invalid.wasInterrupted())
+        return signalPassFailure();
+
+      // Each explicit WS partition publishes direct-to-LDS copies at a
+      // rendezvous. Track a whole batch in one block scan, independent of
+      // partition order, tensor layout, and the operations in the readers.
+      // This pass also runs before LLVM lowering: recognize both wait forms.
+      SmallVector<Block *> copyBlocks;
+      llvm::SmallPtrSet<Block *, 8> seen;
+      m.walk([&](hcugpu::BufferLoadToLocalOp copy) {
+        if (seen.insert(copy->getBlock()).second)
+          copyBlocks.push_back(copy->getBlock());
+      });
+      for (Block *block : copyBlocks) {
+        Operation *pending = nullptr;
+        for (Operation &op : *block) {
+          if (isa<hcugpu::BufferLoadToLocalOp>(op)) {
+            pending = &op;
+            continue;
+          }
+          if (!pending)
+            continue;
+          if (auto wait = dyn_cast<ttg::AsyncWaitOp>(op);
+              wait && wait.getNum() == 0 && wait.getAsyncToken().empty())
+            pending = nullptr;
+          if (auto wait = dyn_cast<hcugpu::AsyncWaitOp>(op);
+              wait && wait.getNumInst() == 0)
+            pending = nullptr;
+          if (pending && isa<ttg::LocalBarrierOp>(op) &&
+              op.hasAttr("ttg.hcu.rendezvous")) {
+            // The second pass must preserve a proved transfer spanning
+            // one rendezvous. Keep pending until the relocated full wait.
+            if (op.hasAttr("ttg.hcu.inflight-lds")) {
+              auto wait = dyn_cast_or_null<hcugpu::AsyncWaitOp>(op.getNextNode());
+              if (!wait || wait.getNumInst() ||
+                  !wait->hasAttr("ttg.hcu.auto-wait") ||
+                  !isa_and_nonnull<ttg::LocalBarrierOp>(wait->getNextNode())) {
+                op.emitError("invalid deferred gfx938 WS publication");
+                return signalPassFailure();
+              }
+              continue;
+            }
+            OpBuilder builder(&op);
+            auto wait = ttg::AsyncWaitOp::create(builder, op.getLoc(),
+                                                 ValueRange{}, 0);
+            wait->setAttr("ttg.hcu.auto-wait", builder.getUnitAttr());
+            pending = nullptr;
+          }
+        }
+        if (pending) {
+          pending->emitError("gfx938 WS requires a same-block wait_group(0) "
+                             "or CTA barrier after async copy");
+          return signalPassFailure();
+        }
+      }
+    }
+
     // Buffer conversion has finished. Any remaining gfx936 async copy would
     // require a global-to-LDS instruction that this DTK cannot lower.
     if (archGenerationName == "gfx936") {
@@ -361,6 +431,19 @@ struct TritonHCUGPUUpdateAsyncWaitCountPass
         [&](ttg::AsyncWaitOp waitOp) { waitOps.push_back(waitOp); });
 
     ModuleAxisInfoAnalysis axisInfo(m);
+    // A TLE copy that was already coalesced can still carry the default
+    // contiguity of one. Give the affine row analysis the same proven
+    // vector width as buffer lowering, without changing the LDS layout.
+    if (m->hasAttr("ttg.hcu.explicit-ws") && m->hasAttr("hcug.fp8_affine"))
+      m.walk([&](hcugpu::BufferLoadToLocalOp copy) {
+        if (copy.getMask() || copy.getOther() || copy.getContiguity() != 1 ||
+            !isa<Float8E4M3FNType>(copy.getDest().getType().getElementType()))
+          return;
+        unsigned width = LLVM::HCU::getVectorSize(copy.getPtr(),
+                                                  copy.getOffsets(), axisInfo);
+        if (width > 1)
+          copy.setContiguity(width);
+      });
     // Cache #intrinsic per asyc op to avoid expensive recomputations
     DenseMap<Operation *, int> intrinsicCountCache;
     auto countAsyncLoadInstructions = [&](Operation *op) {

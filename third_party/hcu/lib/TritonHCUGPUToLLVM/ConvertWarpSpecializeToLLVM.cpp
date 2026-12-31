@@ -335,6 +335,113 @@ static void disableLICM(LLVM::BrOp latchBr) {
   latchBr.setLoopAnnotationAttr(loopMD);
 }
 
+// gfx938 has CTA-wide barriers, with no worker switch loop or dynamic
+// register redistribution. All waves execute the same scalar prologue.
+// Forward the captures in SSA, before detaching the isolated worker CFGs.
+static LogicalResult lowerStaticWaveGroups(LLVM::LLVMFuncOp func) {
+  WarpSpecializeOp ws;
+  func.walk([&](WarpSpecializeOp op) { ws = op; });
+  if (!ws)
+    return success();
+
+  auto starts = ws.getWarpGroupStartIds();
+  auto expected = ws->getAttrOfType<IntegerAttr>("ttg.hcu.barrier-count");
+  if (!starts || !expected || ws.getNumResults() || starts->empty())
+    return ws.emitOpError("missing validated gfx938 wave groups");
+
+  auto physical = ws->getAttrOfType<IntegerAttr>("ttg.hcu.default-waves");
+  if (!physical || physical.getInt() != starts->front() ||
+      physical.getInt() != lookupNumWarps(ws))
+    return ws.emitOpError("inconsistent physical and layout wave counts");
+
+  SmallVector<Region *> groups{&ws.getDefaultRegion()};
+  for (Region *worker : ws.getPartitionRegions())
+    groups.push_back(worker);
+
+  for (Region *group : groups) {
+    int64_t count = 0;
+    group->walk([&](Operation *op) {
+      if (isa<ROCDL::BarrierOp, ROCDL::SBarrierOp>(op))
+        ++count;
+    });
+    if (count != expected.getInt())
+      return ws.emitOpError(
+          "unexpected CTA barrier after lowering a wave group; "
+          "avoid inter-wave layout conversions");
+  }
+
+  // DTK drains VM at a normal s.barrier intrinsic, even when the next
+  // issue is a full wait. For verified handoffs emit just the same hardware
+  // arrival, between the original scheduling fences and after the DS wait.
+  // Keep the memory clobber and mark these calls convergent before LLVM -O3.
+  for (Region *group : groups) {
+    group->walk([&](ROCDL::SBarrierOp bar) {
+      if (!bar->hasAttr("ttg.hcu.keep-vm"))
+        return;
+      OpBuilder b(bar);
+      b.create<LLVM::InlineAsmOp>(
+          bar.getLoc(), TypeRange{}, ValueRange{}, "s_barrier", "~{memory}",
+          /*hasSideEffects=*/true, /*isAlignStack=*/false,
+          LLVM::TailCallKind::None,
+          LLVM::AsmDialectAttr::get(b.getContext(), LLVM::AsmDialect::AD_ATT),
+          b.getArrayAttr({}));
+      bar.erase();
+    });
+  }
+
+  IRRewriter rewriter(func.getContext());
+  Location loc = ws.getLoc();
+  Block *dispatch = ws->getBlock();
+  Block *join = rewriter.splitBlock(dispatch, ws->getIterator());
+  rewriter.setInsertionPoint(ws);
+  // For a result-free, terminal specialization in the kernel there is
+  // no continuation that can observe another partition's writes. All
+  // hardware waves must finish before the kernel completes. Keep every
+  // explicit user rendezvous, and join before any other continuation.
+  if (!isa_and_nonnull<LLVM::ReturnOp>(ws->getNextNode()))
+    ROCDL::BarrierOp::create(rewriter, loc);
+
+  SmallVector<Block *> entries;
+  for (Region *group : groups) {
+    Block *entry = &group->front();
+    entries.push_back(entry);
+    if (group != groups.front()) {
+      for (auto [arg, capture] :
+           llvm::zip(entry->getArguments(), ws.getExplicitCaptures()))
+        arg.replaceAllUsesWith(capture);
+      entry->eraseArguments([](auto) { return true; });
+    }
+    for (Block &block : *group) {
+      Operation *term = block.getTerminator();
+      rewriter.setInsertionPoint(term);
+      if (isa<WarpYieldOp, WarpReturnOp>(term))
+        rewriter.replaceOpWithNewOp<LLVM::BrOp>(term, join);
+    }
+    rewriter.inlineRegionBefore(*group, join);
+  }
+
+  // Do not use getThreadId here: it masks off the high bits for layouts.
+  // Make the predicate uniform so the backend uses scalar branches.
+  rewriter.setInsertionPointToEnd(dispatch);
+  auto i32 = rewriter.getI32Type();
+  TritonLLVMOpBuilder b(loc, rewriter);
+  Value tid = ROCDL::ThreadIdXOp::create(rewriter, loc, i32);
+  Value wave = ROCDL::ReadfirstlaneOp::create(rewriter, loc, i32,
+                                              b.lshr(tid, b.i32_val(6)));
+  for (auto [idx, start] : llvm::enumerate(*starts)) {
+    Block *next = rewriter.createBlock(join);
+    rewriter.setInsertionPointToEnd(dispatch);
+    Value pred = LLVM::ICmpOp::create(rewriter, loc, LLVM::ICmpPredicate::ult,
+                                      wave, b.i32_val(start));
+    LLVM::CondBrOp::create(rewriter, loc, pred, entries[idx], next);
+    dispatch = next;
+  }
+  rewriter.setInsertionPointToEnd(dispatch);
+  LLVM::BrOp::create(rewriter, loc, entries.back());
+  rewriter.eraseOp(ws);
+  return success();
+}
+
 static LogicalResult
 lowerWarpSpecialize(LLVM::LLVMFuncOp func, const HCU::TargetInfo &targetInfo,
                     int waspNumLoadWarps, int waspNumMmaWarps, bool wdraEnabled,
@@ -622,7 +729,9 @@ struct HCUGPUConvertWarpSpecializeToLLVM
     ModuleOp mod = getOperation();
 
     HCU::TargetInfo targetInfo(this->arch.getValue());
-    if (targetInfo.getGPUKind() != llvm::AMDGPU::GK_GFX946) {
+    bool staticWS = this->arch.getValue() == "gfx938" &&
+                    mod->hasAttr("ttg.hcu.explicit-ws");
+    if (!staticWS && targetInfo.getGPUKind() != llvm::AMDGPU::GK_GFX946) {
       mod.emitError("wasp unsupported target: '")
           << this->arch.getValue() << "'";
       return signalPassFailure();
@@ -640,13 +749,25 @@ struct HCUGPUConvertWarpSpecializeToLLVM
     RewritePatternSet patterns(&getContext());
     UnrealizedConversionCastOp::getCanonicalizationPatterns(patterns,
                                                             &getContext());
-    if (failed(applyPatternsGreedily(mod, std::move(patterns))))
+    GreedyRewriteConfig config;
+    // Keep identical prologue/steady-state tails distinct until the
+    // rendezvous count has been checked. LLVM can merge them afterwards.
+    if (staticWS)
+      config.setRegionSimplificationLevel(GreedySimplifyRegionLevel::Disabled);
+    if (failed(applyPatternsGreedily(mod, std::move(patterns), config)))
       return signalPassFailure();
 
     SmallVector<LLVM::LLVMFuncOp> kernels;
     for (auto func : mod.getOps<LLVM::LLVMFuncOp>()) {
       if (func.isPublic())
         kernels.push_back(func);
+    }
+
+    if (staticWS) {
+      for (LLVM::LLVMFuncOp kernel : kernels)
+        if (failed(lowerStaticWaveGroups(kernel)))
+          return signalPassFailure();
+      return;
     }
 
     for (LLVM::LLVMFuncOp kernel : kernels)

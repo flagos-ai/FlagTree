@@ -33,6 +33,7 @@ std::unique_ptr<OperationPass<ModuleOp>>
 createOptimizeLDSUsagePass(StringRef arch, int32_t customLDSLimit = 0);
 
 void runScalarizePackedFOpsPass(llvm::Function &F);
+void scheduleWSHandoffs(llvm::Module &module);
 
 std::unique_ptr<OperationPass<ModuleOp>>
 createTritonHCUGPUSetFuncInlineAttrsPass(StringRef arch = "");

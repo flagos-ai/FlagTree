@@ -13,6 +13,7 @@
 #include "llvm/ADT/SmallString.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/GlobalVariable.h"
+#include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/Module.h"
@@ -373,6 +374,7 @@ static std::optional<std::string> lldInvoke(const char *inPath,
 }
 
 void init_triton_hcu(py::module &&m) {
+  m.def("schedule_ws_handoffs", &mlir::triton::HCU::scheduleWSHandoffs);
   m.doc() = "Python bindings to the HCU Triton backend";
 
   auto passes = m.def_submodule("passes");
@@ -432,6 +434,18 @@ void init_triton_hcu(py::module &&m) {
     // object version we are targeting at.
     module->addModuleFlag(llvm::Module::Error, "amdhsa_code_object_version",
                           version);
+  });
+
+  m.def("mark_ws_barriers", [](llvm::Module *module) {
+    for (auto &fn : *module)
+      for (auto &block : fn)
+        for (auto &inst : block)
+          if (auto *call = llvm::dyn_cast<llvm::CallInst>(&inst))
+            if (auto *code = llvm::dyn_cast<llvm::InlineAsm>(call->getCalledOperand()))
+              if (code->getAsmString() == "s_barrier") {
+                call->setConvergent();
+                call->setCannotDuplicate();
+              }
   });
 
   m.def("cleanup_bitcode_metadata", [](llvm::Module *module) {

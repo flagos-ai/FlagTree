@@ -671,7 +671,22 @@ public:
     rewriter.create<hcugpu::MemoryCounterWaitOp>(
         op->getLoc(), /* load= */ nullptr, /* store= */ nullptr,
         /* ds= */ dsAttr);
-    rewriter.replaceOpWithNewOp<ROCDL::SBarrierOp>(op);
+    // Preserve both sides of a user rendezvous even for non-dot work.
+    // These compile-time fences do not introduce additional CTA arrivals.
+    // Leave implicit barriers and other backends on their original path.
+    if (op->hasAttr("ttg.hcu.rendezvous") &&
+        op->getParentOfType<triton::gpu::WarpSpecializeOp>()) {
+      ROCDL::SchedBarrier::create(rewriter, op.getLoc(), 0);
+      auto barrier = ROCDL::SBarrierOp::create(rewriter, op.getLoc());
+      if (targetInfo.getArch() == "gfx938" &&
+          (op->hasAttr("ttg.hcu.inflight-lds") ||
+           op->hasAttr("ttg.hcu.private-vm")))
+        barrier->setAttr("ttg.hcu.keep-vm", rewriter.getUnitAttr());
+      ROCDL::SchedBarrier::create(rewriter, op.getLoc(), 0);
+      rewriter.eraseOp(op);
+    } else {
+      rewriter.replaceOpWithNewOp<ROCDL::SBarrierOp>(op);
+    }
 
     return success();
   }

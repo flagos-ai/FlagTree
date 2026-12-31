@@ -731,6 +731,15 @@ convertTileUsers(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
               op.getLoc(), src, dst, Value(), Value(),
               triton::CacheModifier::NONE, triton::EvictionPolicy::NORMAL,
               false);
+#ifdef __HCU__
+          // Explicit WS owns the commit and wait positions. In particular,
+          // the previous slot may be released between issue and completion.
+          if (op->hasAttr("tle.async") &&
+              op->getParentOfType<ttg::WarpSpecializeOp>()) {
+            eraseOps.push_back(op);
+            return;
+          }
+#endif
 #ifdef __PPU__
           if (explicitAsync) {
             copy->setAttr(tle::kTleRequiredAsyncCopyAttr,

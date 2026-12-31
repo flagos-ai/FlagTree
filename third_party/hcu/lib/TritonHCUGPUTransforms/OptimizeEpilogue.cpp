@@ -151,20 +151,51 @@ public:
       return mlir::failure();
 
     auto encoding = cvtOp.getSrc().getType().getEncoding();
-    if (!isa<triton::gpu::MmaEncodingTrait>(encoding))
-      return mlir::failure();
+    // A permuted accumulator has a linear encoding. Preserve its lane and
+    // wave ownership: changing either can require a CTA barrier that the
+    // producer partition cannot participate in. Move contiguous column
+    // bits to the low register positions for a vectorized store.
+    Attribute newEncoding = encoding;
+    if (auto linear = dyn_cast<triton::gpu::LinearEncodingAttr>(encoding)) {
+      if (!stOp->getParentOfType<triton::gpu::WarpSpecializeOp>() ||
+          !stOp->getParentOfType<ModuleOp>()->hasAttr("ttg.hcu.explicit-ws") ||
+          mask || valType.getRank() != 2 || !chainedOps.empty() ||
+          !isa<Float32Type, BFloat16Type>(valType.getElementType()))
+        return failure();
+      auto ll = linear.getLinearLayout();
+      auto bases = ll.getBases();
+      auto &regs = bases[rewriter.getStringAttr("register")];
+      unsigned width = 1;
+      unsigned limit = 128 / valType.getElementTypeBitWidth();
+      for (auto pos = regs.begin(); pos != regs.end() && width < limit; ++pos) {
+        auto bit = std::find_if(pos, regs.end(), [&](const auto &basis) {
+          return basis[0] == 0 && basis[1] == static_cast<int32_t>(width);
+        });
+        if (bit == regs.end())
+          break;
+        std::rotate(pos, bit, bit + 1);
+        width *= 2;
+      }
+      if (width < limit)
+        return failure();
+      newEncoding = triton::gpu::LinearEncodingAttr::get(
+          getContext(), triton::LinearLayout(bases, ll.getOutDims(), true));
+    } else if (!isa<triton::gpu::MmaEncodingTrait>(encoding)) {
+      return failure();
+    }
 
     if (!cvtOp.getResult().hasOneUse())
       return mlir::failure();
-
-    auto newEncoding =
-        cast<RankedTensorType>(cvtOp.getSrc().getType()).getEncoding();
 
     auto newPtrType = ptrType.cloneWithEncoding(newEncoding);
     Value newPtr = triton::gpu::ConvertLayoutOp::create(rewriter, ptr.getLoc(),
                                                         newPtrType, ptr);
 
     auto newVal = cvtOp.getSrc();
+    if (encoding != newEncoding)
+      newVal = triton::gpu::ConvertLayoutOp::create(
+          rewriter, stOp.getLoc(), newVal.getType().cloneWithEncoding(newEncoding),
+          newVal);
 
     for (auto chainedOp : llvm::reverse(chainedOps)) {
       auto oldType =
@@ -184,8 +215,10 @@ public:
       newMask = triton::gpu::ConvertLayoutOp::create(rewriter, mask.getLoc(),
                                                      newMaskType, mask);
     }
-    triton::StoreOp newStoreOp =
-        usePermlaneSwapToOptimizeStore(rewriter, newPtr, newVal, newMask, stOp);
+    triton::StoreOp newStoreOp;
+    if (isa<triton::gpu::MmaEncodingTrait>(encoding))
+      newStoreOp = usePermlaneSwapToOptimizeStore(rewriter, newPtr, newVal,
+                                                 newMask, stOp);
     if (!newStoreOp) {
       newStoreOp =
           triton::StoreOp::create(rewriter, stOp.getLoc(), newPtr, newVal,

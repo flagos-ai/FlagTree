@@ -1,5 +1,7 @@
+#include "PlanWarpSpecializePartitions.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
+#include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/UB/IR/UBOps.h"
 #include "mlir/IR/Value.h"
 #include "mlir/Pass/Pass.h"
@@ -1240,27 +1242,20 @@ public:
 
     MLIRContext *context = &getContext();
     ModuleOp mod = getOperation();
-    // type converter
-    TritonGPUTypeConverter typeConverter(context, numWarps, threadsPerWarp,
-                                         numCTAs, enableSourceRemat);
-    TritonGPUConversionTarget target(*context, typeConverter);
-    // rewrite patterns
-    RewritePatternSet patterns(context);
-    // add rules
-    populateArithPatternsAndLegality(typeConverter, patterns, target);
-    populateMathPatternsAndLegality(typeConverter, patterns, target);
-    populateTritonPatterns(typeConverter, patterns, numCTAs);
-    // TODO: can we use
-    //    mlir::scf::populateSCFStructurealTypeConversionsAndLegality(...) here?
-    populateSCFPatterns(typeConverter, patterns);
-    populateCFPatterns(typeConverter, patterns);
-#ifdef __TLE__
-    populateTleRawPatterns(typeConverter, patterns);
-#endif
-    patterns.insert<GenericOpPattern<ub::PoisonOp>>(typeConverter, context);
-
     Builder b(&getContext());
-    mod->setAttr(AttrNumWarpsName, b.getI32IntegerAttr(numWarps));
+    SmallVector<WarpSpecializeOp> specializations;
+    mod.walk([&](WarpSpecializeOp op) { specializations.push_back(op); });
+    // numWarps is the logical default width. Never construct a six-wave
+    // layout: splitSixWaveConsumer adds the other two waves as a worker.
+    const bool splitConsumer = numWarps == 6;
+    if (splitConsumer &&
+        (target.getValue() != "hip:gfx938" || specializations.size() != 1)) {
+      mod.emitError("num_warps=6 requires a single gfx938 warp_specialize "
+                    "with a partitionable dot consumer");
+      return signalPassFailure();
+    }
+    const unsigned layout = splitConsumer ? 4 : numWarps.getValue();
+    mod->setAttr(AttrNumWarpsName, b.getI32IntegerAttr(layout));
     mod->setAttr(AttrNumThreadsPerWarp, b.getI32IntegerAttr(threadsPerWarp));
     mod->setAttr(AttrNumCTAsName, b.getI32IntegerAttr(numCTAs));
     mod->setAttr(AttrTargetName, b.getStringAttr(this->target.getValue()));
@@ -1270,7 +1265,104 @@ public:
       return signalPassFailure();
 #endif
 
-    if (failed(applyPartialConversion(mod, target, std::move(patterns))))
+    // A type converter caches conversions by type. Equal tensor types can
+    // have different encodings across isolated worker partitions, so give
+    // each worker its own converter before converting the enclosing kernel.
+    auto convert = [&](ArrayRef<Operation *> roots, int groupSize) {
+      // type converter
+      TritonGPUTypeConverter typeConverter(context, groupSize, threadsPerWarp,
+                                           numCTAs, enableSourceRemat);
+      TritonGPUConversionTarget target(*context, typeConverter);
+      // rewrite patterns
+      RewritePatternSet patterns(context);
+      // add rules
+      populateArithPatternsAndLegality(typeConverter, patterns, target);
+      populateMathPatternsAndLegality(typeConverter, patterns, target);
+      populateTritonPatterns(typeConverter, patterns, numCTAs);
+      // TODO: can we use
+      //    mlir::scf::populateSCFStructurealTypeConversionsAndLegality(...)
+      //    here?
+      populateSCFPatterns(typeConverter, patterns);
+      populateCFPatterns(typeConverter, patterns);
+#ifdef __TLE__
+      populateTleRawPatterns(typeConverter, patterns);
+#endif
+      patterns.insert<GenericOpPattern<ub::PoisonOp>>(typeConverter, context);
+
+      return applyPartialConversion(roots, target, std::move(patterns));
+    };
+
+    if (!specializations.empty() && this->target.getValue() == "hip:gfx938") {
+      auto ws = specializations.front();
+      auto func = ws->getParentOfType<triton::FuncOp>();
+      if (specializations.size() != 1 || !func || !func.isPublic() ||
+          ws->getBlock() != &func.front() || ws->getNumResults() ||
+          threadsPerWarp != 64 || numCTAs != 1 ||
+          ws.getPartitionRegions().empty()) {
+        ws.emitOpError("gfx938 requires a single top-level, result-free wave64 "
+                       "specialization");
+        return signalPassFailure();
+      }
+      for (auto &op : func.front()) {
+        if (auto alloc = dyn_cast<LocalAllocOp>(op); alloc && !alloc.getSrc())
+          continue;
+        if (&op != ws.getOperation() && !isa<triton::ReturnOp>(op) &&
+            !isMemoryEffectFree(&op)) {
+          op.emitError("side effects outside gfx938 warp_specialize would "
+                       "execute on every wave");
+          return signalPassFailure();
+        }
+      }
+      auto calls = ws.walk([](triton::CallOp call) {
+        call.emitError(
+            "gfx938 warp_specialize requires inlined wave group functions");
+        return WalkResult::interrupt();
+      });
+      if (calls.wasInterrupted())
+        return signalPassFailure();
+      if (llvm::any_of(ws.getExplicitCaptures(), [](Value v) {
+            return isa<RankedTensorType>(v.getType());
+          })) {
+        ws.emitOpError("gfx938 requires scalar or shared-memory captures");
+        return signalPassFailure();
+      }
+      if (splitConsumer && failed(splitSixWaveConsumer(ws)))
+        return signalPassFailure();
+      int64_t total = layout;
+      ws->setAttr("ttg.hcu.default-waves", b.getI32IntegerAttr(layout));
+      SmallVector<int32_t> starts;
+      for (auto [region, count] :
+           llvm::zip(ws.getPartitionRegions(), ws.getPartitionNumWarps())) {
+        starts.push_back(total);
+        total += count;
+        if (count <= 0 || total > 16) {
+          ws.emitOpError("gfx938 supports at most 16 waves per CTA");
+          return signalPassFailure();
+        }
+        // Specialization (e.g. K has exactly one panel) may have
+        // canonicalized away a loop only in the default region. Materialize
+        // captured constants in the isolated worker so both sides fold.
+        OpBuilder builder = OpBuilder::atBlockBegin(&region->front());
+        for (auto [arg, capture] :
+             llvm::zip(region->getArguments(), ws.getExplicitCaptures()))
+          if (auto c = capture.getDefiningOp<arith::ConstantOp>())
+            arg.replaceAllUsesWith(builder.clone(*c)->getResult(0));
+        SmallVector<Operation *> roots;
+        for (Operation &op : region->front())
+          roots.push_back(&op);
+        if (failed(convert(roots, count)))
+          return signalPassFailure();
+      }
+      ws.setWarpGroupStartIds(starts);
+      mod->setAttr("ttg.hcu.explicit-ws", b.getI32IntegerAttr(1));
+      mod->setAttr("ttg.total-num-warps", b.getI32IntegerAttr(total));
+    } else if (!specializations.empty()) {
+      specializations.front().emitOpError(
+          "explicit HCU warp specialization requires gfx938");
+      return signalPassFailure();
+    }
+
+    if (failed(convert({mod.getOperation()}, layout)))
       return signalPassFailure();
   }
 };
