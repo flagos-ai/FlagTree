@@ -631,8 +631,9 @@ class CMakeBuild(build_ext):
         ]
         cmake_args += [f"-D{option}={os.getenv(option)}" for option in passthrough_args if option in os.environ]
         if TRIDENT_SETUP.enabled:
-            cmake_args += [f"-D{option}={os.getenv(option)}" for option in trident_passthrough_args
-                           if option in os.environ]
+            cmake_args += [
+                f"-D{option}={os.getenv(option)}" for option in trident_passthrough_args if option in os.environ
+            ]
 
         if check_env_flag("TRITON_BUILD_PROTON", "ON"):  # Default ON
             cmake_args += self.get_proton_cmake_args()

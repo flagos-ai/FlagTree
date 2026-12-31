@@ -37,7 +37,7 @@ HOST_PACKAGE = Path("python") / "flagtree" / "trident"
 
 def _cmake_build_dir(project_root: Path) -> Path:
     """FlagTree's CMake build directory, as used by setup.py (python/build_helpers.py)."""
-    from python.build_helpers import get_base_dir, get_cmake_dir
+    from python.build_helpers import get_cmake_dir
 
     # get_cmake_dir() derives the directory from build_helpers.py's own location
     # and honours TRITON_BUILD_DIR; it also creates it.
@@ -54,14 +54,12 @@ def _check_host_layout(policy: dict) -> None:
     """
     trident_dirs = tuple(policy.get("BUILD_ARTIFACT_DIRS", ()))
     if trident_dirs != BUILD_ARTIFACT_DIRS:
-        raise RuntimeError(
-            f"Trident's build script names the build results {trident_dirs}, FlagTree expects "
-            f"{BUILD_ARTIFACT_DIRS}. Update BUILD_ARTIFACT_DIRS in python/setup_tools/trident_setup.py.")
+        raise RuntimeError(f"Trident's build script names the build results {trident_dirs}, FlagTree expects "
+                           f"{BUILD_ARTIFACT_DIRS}. Update BUILD_ARTIFACT_DIRS in python/setup_tools/trident_setup.py.")
     package_dir = Path(policy["HOST_PYTHON_ROOT"]).joinpath(*policy["HOST_PACKAGE_PREFIX"].split("."))
     if package_dir != HOST_PACKAGE:
-        raise RuntimeError(
-            f"Trident's build script places the package at '{package_dir}', FlagTree expects "
-            f"'{HOST_PACKAGE}'. Update HOST_PACKAGE in python/setup_tools/trident_setup.py.")
+        raise RuntimeError(f"Trident's build script places the package at '{package_dir}', FlagTree expects "
+                           f"'{HOST_PACKAGE}'. Update HOST_PACKAGE in python/setup_tools/trident_setup.py.")
 
 
 class TridentSetup:

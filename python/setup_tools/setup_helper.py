@@ -984,4 +984,3 @@ handle_flagtree_backend()
 
 # Trident: exported here so that setup.py and the tests share one entry point.
 # Imported last: the backend configuration it reads is resolved above.
-from .trident_setup import TridentSetup  # noqa: E402

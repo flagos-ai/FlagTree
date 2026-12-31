@@ -77,8 +77,9 @@ submodule_registrar = SubmoduleRegistrar(submodules=(
     {"name": "FlagPrism", "url": "https://github.com/flagos-ai/FlagPrism.git"},
     # Trident is packaged as flagtree.trident and needs python/trident_build.py,
     # relative imports and TRIDENT_PYTHON_PACKAGE_PREFIX support in its checkout.
-    {"name": "Trident", "url": "https://github.com/flagos-ai/Trident.git", "commit_id":
-    "1987bfa664f40e4bbe02b984ba10215af6aa339e"
+    {
+        "name": "Trident", "url": "https://github.com/flagos-ai/Trident.git", "commit_id":
+        "1987bfa664f40e4bbe02b984ba10215af6aa339e"
     },
     {
         "name": "AscendNPU-IR", "url": "https://github.com/Ascend/AscendNPU-IR.git", "relative_path":

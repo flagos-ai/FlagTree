@@ -19,9 +19,7 @@ ARTIFACT_DIRS = ("core", "ffi", "lib")
 HOST_PACKAGE = Path("python") / "flagtree" / "trident"
 
 if not BUILD_SCRIPT.is_file():
-    pytest.skip(
-        "Trident sources are not available (expected at third_party/Trident)",
-        allow_module_level=True)
+    pytest.skip("Trident sources are not available (expected at third_party/Trident)", allow_module_level=True)
 
 
 @pytest.fixture(autouse=True)
@@ -183,8 +181,7 @@ def _build_tree(tmp_path):
     return package.parent.parent, package
 
 
-def test_rebuild_clears_what_the_previous_build_left_in_the_build_tree(monkeypatch, tmp_path, downloads,
-                                                                       checkout):
+def test_rebuild_clears_what_the_previous_build_left_in_the_build_tree(monkeypatch, tmp_path, downloads, checkout):
     """An enabled build starts from an empty package directory.
 
     Sources are copied file by file. Without clearing the directory, a file
@@ -395,15 +392,14 @@ def test_build_policy_disagreeing_on_the_layout_is_reported(monkeypatch, tmp_pat
     _enabled(monkeypatch)
     monkeypatch.setenv("TRIDENT_SOURCE_DIR", str(checkout))
     script = checkout / "python" / "trident_build.py"
-    script.write_text(script.read_text().replace(
-        'BUILD_ARTIFACT_DIRS = ("core", "ffi", "lib")', 'BUILD_ARTIFACT_DIRS = ("core", "ffi", "lib", "bin")'))
+    script.write_text(script.read_text().replace('BUILD_ARTIFACT_DIRS = ("core", "ffi", "lib")',
+                                                 'BUILD_ARTIFACT_DIRS = ("core", "ffi", "lib", "bin")'))
 
     with pytest.raises(RuntimeError, match="names the build results"):
         _create(tmp_path, downloads)
 
 
-def test_build_results_linked_by_an_editable_build_are_not_source_packages(monkeypatch, tmp_path, downloads,
-                                                                          checkout):
+def test_build_results_linked_by_an_editable_build_are_not_source_packages(monkeypatch, tmp_path, downloads, checkout):
     """An editable build links the build results into the source package.
 
     The next build enumerates the packages before it removes those links, so
@@ -421,8 +417,9 @@ def test_build_results_linked_by_an_editable_build_are_not_source_packages(monke
     setup = _create(tmp_path, downloads)
 
     assert setup.packages() == ("flagtree.trident", "flagtree.trident.utils")
-    assert not any(name.startswith(("flagtree.trident.core", "flagtree.trident.ffi", "flagtree.trident.lib"))
-                   for name, _dir in setup.package_dirs())
+    assert not any(
+        name.startswith(("flagtree.trident.core", "flagtree.trident.ffi", "flagtree.trident.lib"))
+        for name, _dir in setup.package_dirs())
 
 
 def test_disabled_build_does_not_ship_the_trident_sources(tmp_path):
