@@ -241,3 +241,21 @@ tt.func @bad_other(%ptr: tensor<8x!tt.ptr<f32>>, %buf: !tile.buf<[8], f32, share
   tile.copy %ptr -> %buf mask %mask : tensor<8xi1> other %other : tensor<8xf16> : tensor<8x!tt.ptr<f32>>, !tile.buf<[8], f32, shared>
   tt.return
 }
+
+// -----
+
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+tt.func @incompatible_views(%cond: i1) {
+  %c0 = arith.constant 0 : index
+  %a = tile.alloc {space = 7 : i64, tle.gpu_layout = #shared} : <[8], f32, shared>
+  %b = tile.alloc {space = 7 : i64, tle.gpu_layout = #shared} : <[16], f32, shared>
+  %view = scf.if %cond -> !tile.buf<[8], f32, shared> {
+    scf.yield %a : !tile.buf<[8], f32, shared>
+  } else {
+    %slice = tile.subview %b[%c0] [[8]] [[1]] {tle.gpu_layout = #shared}
+      : <[16], f32, shared> -> <[8], f32, shared>
+    // expected-error@+1 {{incompatible shared buffer descriptors}}
+    scf.yield %slice : !tile.buf<[8], f32, shared>
+  }
+  tt.return
+}

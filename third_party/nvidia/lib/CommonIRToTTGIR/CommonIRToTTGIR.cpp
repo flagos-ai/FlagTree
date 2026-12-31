@@ -5,6 +5,7 @@
 #include "nvidia/include/CommonIRToTTGIR/Passes.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
@@ -142,10 +143,22 @@ inferMemDescType(ModuleOp module, triton::FuncOp func, BlockArgument argument,
   return inferred;
 }
 
-static LogicalResult convertFunctionArguments(
-    ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
-    llvm::DenseMap<Value, Type> &convertedArgumentTypes,
-    SmallVectorImpl<UnrealizedConversionCastOp> &argumentCasts) {
+// Keep the original types until all TileIR users have been converted. A
+// temporary bridge exposes the descriptor at the same point as the SSA value.
+static void bridgeBuffer(Value value, Type type,
+                         llvm::DenseMap<Value, Value> &mapped,
+                         SmallVectorImpl<UnrealizedConversionCastOp> &bridges) {
+  OpBuilder builder(value.getContext());
+  builder.setInsertionPointAfterValue(value);
+  auto bridge = builder.create<UnrealizedConversionCastOp>(
+      value.getLoc(), TypeRange{type}, ValueRange{value});
+  mapped[value] = bridge.getResult(0);
+  bridges.push_back(bridge);
+}
+
+static LogicalResult
+convertFunctionArguments(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
+                         SmallVectorImpl<UnrealizedConversionCastOp> &bridges) {
   for (auto func : module.getOps<triton::FuncOp>()) {
     if (func.getBody().empty())
       continue;
@@ -156,13 +169,7 @@ static LogicalResult convertFunctionArguments(
       auto type = inferMemDescType(module, func, argument, mapped);
       if (failed(type))
         return failure();
-      OpBuilder builder(func.getContext());
-      builder.setInsertionPointToStart(&entry);
-      auto cast = builder.create<UnrealizedConversionCastOp>(
-          argument.getLoc(), TypeRange{*type}, ValueRange{argument});
-      mapped[argument] = cast.getResult(0);
-      convertedArgumentTypes[argument] = *type;
-      argumentCasts.push_back(cast);
+      bridgeBuffer(argument, *type, mapped, bridges);
     }
   }
   return success();
@@ -170,8 +177,7 @@ static LogicalResult convertFunctionArguments(
 
 static LogicalResult convertWarpSpecializeCaptures(
     ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
-    llvm::DenseMap<Value, Type> &convertedArgumentTypes,
-    SmallVectorImpl<UnrealizedConversionCastOp> &argumentCasts) {
+    SmallVectorImpl<UnrealizedConversionCastOp> &bridges) {
   bool failedConversion = false;
   module.walk([&](ttg::WarpSpecializeOp op) {
     if (failedConversion)
@@ -187,14 +193,7 @@ static LogicalResult convertWarpSpecializeCaptures(
           failedConversion = true;
           return;
         }
-        OpBuilder builder(op.getContext());
-        builder.setInsertionPointToStart(&region->front());
-        auto cast = builder.create<UnrealizedConversionCastOp>(
-            argument.getLoc(), TypeRange{(*converted).getType()},
-            ValueRange{argument});
-        mapped[argument] = cast.getResult(0);
-        convertedArgumentTypes[argument] = (*converted).getType();
-        argumentCasts.push_back(cast);
+        bridgeBuffer(argument, (*converted).getType(), mapped, bridges);
       }
     }
   });
@@ -335,11 +334,9 @@ rewriteConvertedOperands(ModuleOp module,
 
 static LogicalResult
 convertBufferBridges(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
-                     ArrayRef<UnrealizedConversionCastOp> argumentCasts,
                      SmallVectorImpl<Operation *> &eraseOps) {
   WalkResult result = module.walk([&](UnrealizedConversionCastOp op) {
-    if (llvm::is_contained(argumentCasts, op) || op.getInputs().size() != 1 ||
-        op->getNumResults() != 1 ||
+    if (op.getInputs().size() != 1 || op->getNumResults() != 1 ||
         !isa<tile::BufType>(op.getInputs().front().getType()) ||
         !isa<ttg::MemDescType>(op.getResult(0).getType()))
       return WalkResult::advance();
@@ -347,6 +344,9 @@ convertBufferBridges(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
     auto source = lookupBuffer(op, op.getInputs().front(), mapped);
     if (failed(source))
       return WalkResult::interrupt();
+    // Leave the temporary bridge itself for finalizeConvertedValues.
+    if (*source == op.getResult(0))
+      return WalkResult::advance();
     if ((*source).getType() != op.getResult(0).getType()) {
       op.emitError("CommonIR buffer bridge descriptor type does not match the "
                    "converted buffer");
@@ -359,14 +359,13 @@ convertBufferBridges(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
   return failure(result.wasInterrupted());
 }
 
-static void finalizeConvertedArguments(
-    ModuleOp module, const llvm::DenseMap<Value, Type> &convertedArgumentTypes,
-    ArrayRef<UnrealizedConversionCastOp> argumentCasts) {
-  for (auto [value, type] : convertedArgumentTypes)
-    cast<BlockArgument>(value).setType(type);
-
-  for (UnrealizedConversionCastOp cast : argumentCasts) {
-    cast.getResult(0).replaceAllUsesWith(cast.getInputs().front());
+static void
+finalizeConvertedValues(ModuleOp module,
+                        ArrayRef<UnrealizedConversionCastOp> bridges) {
+  for (UnrealizedConversionCastOp cast : bridges) {
+    Value original = cast.getInputs().front();
+    original.setType(cast.getResult(0).getType());
+    cast.getResult(0).replaceAllUsesWith(original);
     cast.erase();
   }
 
@@ -380,10 +379,58 @@ static void finalizeConvertedArguments(
   }
 }
 
-static LogicalResult convertSubviews(ModuleOp module,
-                                     llvm::DenseMap<Value, Value> &mapped,
-                                     SmallVectorImpl<Operation *> &eraseOps) {
-  WalkResult result = module.walk([&](tile::SubViewOp op) {
+static WalkResult
+convertSCFBuffers(Operation *op, llvm::DenseMap<Value, Value> &mapped,
+                  SmallVectorImpl<UnrealizedConversionCastOp> &bridges) {
+  if (auto loop = dyn_cast<scf::ForOp>(op)) {
+    for (auto [init, arg, result] : llvm::zip_equal(
+             loop.getInitArgs(), loop.getRegionIterArgs(), loop.getResults())) {
+      if (!isa<tile::BufType>(init.getType()))
+        continue;
+      auto converted = lookupBuffer(loop, init, mapped);
+      if (failed(converted))
+        return WalkResult::interrupt();
+      bridgeBuffer(arg, (*converted).getType(), mapped, bridges);
+      bridgeBuffer(result, (*converted).getType(), mapped, bridges);
+    }
+  }
+
+  auto yield = dyn_cast<scf::YieldOp>(op);
+  if (!yield || !isa<scf::IfOp, scf::ForOp>(yield->getParentOp()))
+    return WalkResult::advance();
+  for (auto [value, result] : llvm::zip_equal(
+           yield.getOperands(), yield->getParentOp()->getResults())) {
+    if (!isa<tile::BufType>(result.getType()))
+      continue;
+    auto converted = lookupBuffer(yield, value, mapped);
+    if (failed(converted))
+      return WalkResult::interrupt();
+    // The first if arm establishes the result type. The other arm and loop
+    // backedges must agree, including the layout and backing allocation shape.
+    Type type = (*converted).getType();
+    Value previous = mapped.lookup(result);
+    if (!previous) {
+      bridgeBuffer(result, type, mapped, bridges);
+    } else if (previous.getType() != type) {
+      yield.emitOpError("incompatible shared buffer descriptors: ")
+          << type << " vs " << previous.getType();
+      return WalkResult::interrupt();
+    }
+  }
+  return WalkResult::advance();
+}
+
+static LogicalResult
+convertViewsAndControlFlow(ModuleOp module,
+                           llvm::DenseMap<Value, Value> &mapped,
+                           SmallVectorImpl<UnrealizedConversionCastOp> &bridges,
+                           SmallVectorImpl<Operation *> &eraseOps) {
+  // Visit loop arguments before their users, and branch-local views before
+  // their yields. Only the descriptor type crosses a region boundary here.
+  auto convert = [&](Operation *operation) {
+    auto op = dyn_cast<tile::SubViewOp>(operation);
+    if (!op)
+      return convertSCFBuffers(operation, mapped, bridges);
     auto source = lookupBuffer(op, op.getSource(), mapped);
     if (failed(source))
       return WalkResult::interrupt();
@@ -466,8 +513,8 @@ static LogicalResult convertSubviews(ModuleOp module,
     mapped[op.getResult()] = converted;
     eraseOps.push_back(op);
     return WalkResult::advance();
-  });
-  return failure(result.wasInterrupted());
+  };
+  return failure(module.walk<WalkOrder::PreOrder>(convert).wasInterrupted());
 }
 
 static LogicalResult
@@ -689,19 +736,16 @@ public:
   void runOnOperation() override {
     ModuleOp module = getOperation();
     llvm::DenseMap<Value, Value> mapped;
-    llvm::DenseMap<Value, Type> convertedArgumentTypes;
     SmallVector<Operation *> eraseOps;
     SmallVector<ttg::AsyncCopyGlobalToLocalOp> copies;
-    SmallVector<UnrealizedConversionCastOp> argumentCasts;
+    SmallVector<UnrealizedConversionCastOp> bridges;
 
     if (failed(convertAllocations(module, mapped, eraseOps)) ||
         failed(recordNativeBufferBridges(module, mapped, eraseOps)) ||
-        failed(convertWarpSpecializeCaptures(
-            module, mapped, convertedArgumentTypes, argumentCasts)) ||
-        failed(convertFunctionArguments(module, mapped, convertedArgumentTypes,
-                                        argumentCasts)) ||
-        failed(convertSubviews(module, mapped, eraseOps)) ||
-        failed(convertBufferBridges(module, mapped, argumentCasts, eraseOps)) ||
+        failed(convertWarpSpecializeCaptures(module, mapped, bridges)) ||
+        failed(convertFunctionArguments(module, mapped, bridges)) ||
+        failed(convertViewsAndControlFlow(module, mapped, bridges, eraseOps)) ||
+        failed(convertBufferBridges(module, mapped, eraseOps)) ||
         failed(convertTileUsers(module, mapped, eraseOps, enableAsyncCopy,
                                 copies))) {
       signalPassFailure();
@@ -720,7 +764,7 @@ public:
       op->erase();
     }
 
-    finalizeConvertedArguments(module, convertedArgumentTypes, argumentCasts);
+    finalizeConvertedValues(module, bridges);
     combineCopyWaits(copies);
 
     bool hasRemainingGpuTileOps = false;
