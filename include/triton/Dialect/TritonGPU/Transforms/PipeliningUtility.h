@@ -33,8 +33,10 @@
 #include <vector>
 
 namespace mlir {
+
 class DominanceInfo;
 class ImplicitLocOpBuilder;
+
 namespace triton {
 
 static const char *kNumStagesAttrName = "tt.num_stages";
@@ -44,6 +46,8 @@ static const char *kWarpSpecializeAttrName = "tt.warp_specialize";
 static const char *kLoopStageAttrName = "loop.stage";
 static const char *kLoopClusterAttrName = "loop.cluster";
 static const char *kScheduledMaxStageAttrName = "tt.scheduled_max_stage";
+// flagtree tle raw
+static const char *kPipelineLoadBufferAttrName = "ttg.pipeline_load_buffer";
 class CoarseSchedule;
 class ModuleAxisInfoAnalysis;
 //===----------------------------------------------------------------------===//

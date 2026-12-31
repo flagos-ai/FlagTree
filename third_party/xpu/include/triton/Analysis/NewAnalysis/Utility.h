@@ -251,6 +251,21 @@ template <typename opType> opType findDefOpBwd(const Value &val) {
   return findDefOpBwdImpl<opType>(val, visited);
 }
 
+/// Whether `sel` is the negative-index wrap Inductor emits for an advanced
+/// index whose row number is read from memory, `select(v < 0, v + size, v)`
+/// and its variants. The condition compares the loaded row `v` with a value
+/// that is the same for all lanes, and both arms are integer arithmetic over
+/// `v` and such values. `v` is the result of a load that is not masked. The
+/// condition follows `v` only, so the select takes one arm for all the lanes
+/// of a row and keeps the pattern of the row. The transfer rule of the select
+/// and the checks before a gather is marked LocallyContinuous both ask this.
+bool isLoadedRowWrap(arith::SelectOp sel);
+
 } // namespace mlir
+
+namespace mlir::triton::xpu {
+// Whether this mask is replaced with a prefix length by the XPU mask pass.
+bool maskBecomesSuffixLength(Value mask);
+} // namespace mlir::triton::xpu
 
 #endif // TRITONXPU_ANALYSIS_UTILITY_H

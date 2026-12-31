@@ -27,7 +27,7 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32} {
 // CHECK-DAG: %[[MINUS_ONE:.*]] = arith.constant -1
 // CHECK-DAG: %[[ZERO:.*]] = arith.constant 0
 // CHECK-DAG: %[[ONE:.*]] = arith.constant 1
-// CHECK-DAG: %[[A:.*]] = ttg.local_alloc : () -> !ttg.memdesc<2x128x32
+// CHECK-DAG: %[[A:.*]] = ttg.local_alloc {ttg.pipeline_load_buffer} : () -> !ttg.memdesc<2x128x32
 // CHECK-DAG: %[[NUM_BUFS:.*]] = arith.constant {{.*}} 2 : i32
 // CHECK: scf.for {{.*}} iter_args(%[[INS:.*]] = %[[MINUS_ONE]], %[[EXT:.*]] = %[[MINUS_ONE]])
 // CHECK:   %[[INS_P1:.*]] = arith.addi %[[INS]], %[[ONE]] {loop.cluster = 2 : i32, loop.stage = 0 : i32}  : i32
@@ -65,7 +65,7 @@ tt.func @one_dep_async(%lb : index, %ub : index, %step : index,
 
 module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32} {
 // CHECK-LABEL: @one_dep_barrier_wait
-// CHECK: ttg.local_alloc : () -> !ttg.memdesc<3x128x64
+// CHECK: ttg.local_alloc {ttg.pipeline_load_buffer} : () -> !ttg.memdesc<3x128x64
 tt.func @one_dep_barrier_wait(%lb : index, %ub : index, %step : index,
                  %a_ptr_init : tensor<128x64x!tt.ptr<f16>, #A> {tt.divisibility = dense<[16, 16]> : tensor<2xi32>, tt.contiguity = dense<[1, 16]> : tensor<2xi32>},
                  %bar : !ttg.memdesc<1xi64, #shared1, #ttg.shared_memory, mutable>,
@@ -89,7 +89,7 @@ tt.func @one_dep_barrier_wait(%lb : index, %ub : index, %step : index,
 
 module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32} {
 // CHECK-LABEL: @one_dep_barrier_wait_trans
-// CHECK: ttg.local_alloc : () -> !ttg.memdesc<3x128x64
+// CHECK: ttg.local_alloc {ttg.pipeline_load_buffer} : () -> !ttg.memdesc<3x128x64
 tt.func @one_dep_barrier_wait_trans(%lb : index, %ub : index, %step : index,
                  %a_ptr_init : tensor<128x64x!tt.ptr<f16>, #A> {tt.divisibility = dense<[16, 16]> : tensor<2xi32>, tt.contiguity = dense<[1, 16]> : tensor<2xi32>},
                  %bar : !ttg.memdesc<1xi64, #shared1, #ttg.shared_memory, mutable>,
@@ -135,7 +135,7 @@ tt.func @different_use_stages(%lb : index, %ub : index, %step : index,
 
 module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32} {
 // CHECK-LABEL: @used_by_if_yield
-// CHECK-DAG: %[[A:.*]] = ttg.local_alloc : () -> !ttg.memdesc<2x128x32
+// CHECK-DAG: %[[A:.*]] = ttg.local_alloc {ttg.pipeline_load_buffer} : () -> !ttg.memdesc<2x128x32
 // CHECK: scf.for
 // CHECK:   %[[A_TOK:.*]] = ttg.async_copy_global_to_local %{{.*}} {contiguity = 8 : i32, loop.cluster = 2 : i32, loop.stage = 0 : i32}
 // CHECK:   %[[A_TOK2:.*]] = ttg.async_commit_group tokens %[[A_TOK]] {loop.cluster = 2 : i32, loop.stage = 0 : i32}
@@ -206,7 +206,7 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32} {
 // CHECK-DAG: %[[MINUS_ONE:.*]] = arith.constant -1
 // CHECK-DAG: %[[ZERO:.*]] = arith.constant 0
 // CHECK-DAG: %[[ONE:.*]] = arith.constant 1
-// CHECK-DAG: %[[A:.*]] = ttg.local_alloc : () -> !ttg.memdesc<2x128x32
+// CHECK-DAG: %[[A:.*]] = ttg.local_alloc {ttg.pipeline_load_buffer} : () -> !ttg.memdesc<2x128x32
 // CHECK-DAG: %[[NUM_BUFS:.*]] = arith.constant {{.*}} 2 : i32
 // CHECK: scf.for {{.*}} iter_args(%[[INS:.*]] = %[[MINUS_ONE]], %[[EXT:.*]] = %[[MINUS_ONE]])
 // CHECK:   %[[INS_P1:.*]] = arith.addi %[[INS]], %[[ONE]] {loop.cluster = 2 : i32, loop.stage = 0 : i32}  : i32
@@ -321,8 +321,8 @@ tt.func @dependent_loads(%lb : index, %ub : index, %step : index,
   // CHECK-DAG: %[[ZERO:.*]] = arith.constant 0
   // CHECK-DAG: %[[ONE:.*]] = arith.constant 1
   // CHECK-DAG: %[[NUM_BUFS:.*]] = arith.constant {{.*}} 2 : i32
-  // CHECK: %[[A:.*]] = ttg.local_alloc : () -> !ttg.memdesc<2x128x32xf32
-  // CHECK: %[[C:.*]] = ttg.local_alloc : () -> !ttg.memdesc<2x128x32xf32
+  // CHECK: %[[A:.*]] = ttg.local_alloc {ttg.pipeline_load_buffer} : () -> !ttg.memdesc<2x128x32xf32
+  // CHECK: %[[C:.*]] = ttg.local_alloc {ttg.pipeline_load_buffer} : () -> !ttg.memdesc<2x128x32xf32
   // CHECK: scf.for {{.*}} iter_args(%[[INS:.*]] = %[[MINUS_ONE]], %[[EXT:.*]] = %[[MINUS_ONE]]) ->
   // CHECK: %[[INS_P1:.*]] = arith.addi %[[INS]], %[[ONE]] {loop.cluster = 4 : i32, loop.stage = 0 : i32}
   // CHECK: %[[INS_CMP:.*]] = arith.cmpi sge, %[[INS_P1]], %[[NUM_BUFS]] {loop.cluster = 4 : i32, loop.stage = 0 : i32}
@@ -372,8 +372,8 @@ tt.func @dependent_loads_asymmetric(%lb : index, %ub : index, %step : index,
   // CHECK-DAG: %[[ONE:.*]] = arith.constant 1
   // CHECK-DAG: %[[NUM_BUFS2:.*]] = arith.constant {{.*}} 2 : i32
   // CHECK-DAG: %[[NUM_BUFS3:.*]] = arith.constant {{.*}} 3 : i32
-  // CHECK: %[[A:.*]] = ttg.local_alloc : () -> !ttg.memdesc<2x128x32xf32
-  // CHECK: %[[C:.*]] = ttg.local_alloc : () -> !ttg.memdesc<3x128x32xf32
+  // CHECK: %[[A:.*]] = ttg.local_alloc {ttg.pipeline_load_buffer} : () -> !ttg.memdesc<2x128x32xf32
+  // CHECK: %[[C:.*]] = ttg.local_alloc {ttg.pipeline_load_buffer} : () -> !ttg.memdesc<3x128x32xf32
   // CHECK: scf.for {{.*}} iter_args(%[[INS2:.*]] = %[[MINUS_ONE]], %[[EXT2:.*]] = %[[MINUS_ONE]], %[[INS3:.*]] = %[[MINUS_ONE]], %[[EXT3:.*]] = %[[MINUS_ONE]]) ->
   // CHECK-DAG: %[[INS3_P1:.*]] = arith.addi %[[INS3]], %[[ONE]] {loop.cluster = 2 : i32, loop.stage = 2 : i32}
   // CHECK-DAG: %[[INS3_CMP:.*]] = arith.cmpi sge, %[[INS3_P1]], %[[NUM_BUFS3]] {loop.cluster = 2 : i32, loop.stage = 2 : i32}
@@ -446,8 +446,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   // CHECK-DAG: %[[ZERO:.*]] = arith.constant 0
   // CHECK-DAG: %[[ONE:.*]] = arith.constant 1
   // CHECK-DAG: %[[NUM_BUFS:.*]] = arith.constant {{.*}} 3 : i32
-  // CHECK: %[[A:.*]] = ttg.local_alloc : () -> !ttg.memdesc<3x128x128
-  // CHECK: %[[B:.*]] = ttg.local_alloc : () -> !ttg.memdesc<3x128x128
+  // CHECK: %[[A:.*]] = ttg.local_alloc {ttg.pipeline_load_buffer} : () -> !ttg.memdesc<3x128x128
+  // CHECK: %[[B:.*]] = ttg.local_alloc {ttg.pipeline_load_buffer} : () -> !ttg.memdesc<3x128x128
   // CHECK: scf.for {{.*}} iter_args(%[[ACC:.*]] = %[[INIT]], %[[INS:.*]] = %[[MINUS_ONE]], %[[EXT:.*]] = %[[MINUS_ONE]])
   // CHECK:   %[[INS_P1:.*]] = arith.addi %[[INS]], %[[ONE]] {loop.cluster = 2 : i32, loop.stage = 0 : i32}  : i32
   // CHECK:   %[[INS_CMP:.*]] = arith.cmpi sge, %[[INS_P1]], %[[NUM_BUFS]] {loop.cluster = 2 : i32, loop.stage = 0 : i32}  : i32
@@ -499,8 +499,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 #shared1 = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = true, elementBitWidth = 16}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32} {
   // CHECK-LABEL: @shmem_pipelining_mmav3_two_users
-  // CHECK: ttg.local_alloc : () -> !ttg.memdesc<3x128x128
-  // CHECK: ttg.local_alloc : () -> !ttg.memdesc<3x128x128
+  // CHECK: ttg.local_alloc {ttg.pipeline_load_buffer} : () -> !ttg.memdesc<3x128x128
+  // CHECK: ttg.local_alloc {ttg.pipeline_load_buffer} : () -> !ttg.memdesc<3x128x128
   tt.func public @shmem_pipelining_mmav3_two_users(%lb : index, %ub : index, %step : index,
                                               %A_ptr: tensor<128x128x!tt.ptr<f16>, #blocked1> {tt.divisibility = dense<[16, 16]> : tensor<2xi32>, tt.contiguity = dense<[1, 16]> : tensor<2xi32>},
                                               %B_ptr: tensor<128x128x!tt.ptr<f16>, #blocked1> {tt.divisibility = dense<[16, 16]> : tensor<2xi32>, tt.contiguity = dense<[1, 16]> : tensor<2xi32>}) -> tensor<128x128xf16, #mma> {
@@ -538,7 +538,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   // CHECK-DAG: %[[ZERO:.*]] = arith.constant 0
   // CHECK-DAG: %[[ONE:.*]] = arith.constant 1
   // CHECK-DAG: %[[NUM_BUFS:.*]] = arith.constant {{.*}} 3 : i32
-  // CHECK: %[[A:.*]] = ttg.local_alloc : () -> !ttg.memdesc<3x128x128
+  // CHECK: %[[A:.*]] = ttg.local_alloc {ttg.pipeline_load_buffer} : () -> !ttg.memdesc<3x128x128
   // CHECK: scf.for {{.*}} iter_args(%[[ACC:.*]] = %[[INIT]], %[[INS:.*]] = %[[MINUS_ONE]], %[[EXT:.*]] = %[[MINUS_ONE]])
   // CHECK:   %[[INS_P1:.*]] = arith.addi %[[INS]], %[[ONE]] {loop.cluster = 2 : i32, loop.stage = 0 : i32}  : i32
   // CHECK:   %[[INS_CMP:.*]] = arith.cmpi sge, %[[INS_P1]], %[[NUM_BUFS]] {loop.cluster = 2 : i32, loop.stage = 0 : i32}  : i32
@@ -591,8 +591,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   // CHECK-DAG: %[[ZERO:.*]] = arith.constant 0
   // CHECK-DAG: %[[ONE:.*]] = arith.constant 1
   // CHECK-DAG: %[[NUM_BUFS:.*]] = arith.constant {{.*}} 2 : i32
-  // CHECK: %[[A:.*]] = ttg.local_alloc : () -> !ttg.memdesc<2x128x128
-  // CHECK: %[[B:.*]] = ttg.local_alloc : () -> !ttg.memdesc<2x128x128
+  // CHECK: %[[A:.*]] = ttg.local_alloc {ttg.pipeline_load_buffer} : () -> !ttg.memdesc<2x128x128
+  // CHECK: %[[B:.*]] = ttg.local_alloc {ttg.pipeline_load_buffer} : () -> !ttg.memdesc<2x128x128
   // CHECK: scf.for {{.*}} iter_args(%[[ACC:[^,]*]] = %[[INIT]], %[[INS:[^,]*]] = %[[MINUS_ONE]], %[[EXT:[^,]*]] = %[[MINUS_ONE]])
   // CHECK:   %[[INS_P1:.*]] = arith.addi %[[INS]], %[[ONE]] {loop.cluster = 2 : i32, loop.stage = 0 : i32}  : i32
   // CHECK:   %[[INS_CMP:.*]] = arith.cmpi sge, %[[INS_P1]], %[[NUM_BUFS]] {loop.cluster = 2 : i32, loop.stage = 0 : i32}  : i32
@@ -664,8 +664,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   // CHECK: ttng.init_barrier %[[BAR_SUB1]], 1
   // CHECK: %[[BAR_SUB2:.*]] = ttg.memdesc_index %[[BAR]]{{\[}}%[[ONE]]{{\]}}
   // CHECK: ttng.init_barrier %[[BAR_SUB2]], 1
-  // CHECK: %[[A:.*]] = ttg.local_alloc : () -> !ttg.memdesc<3x128x128
-  // CHECK: %[[B:.*]] = ttg.local_alloc : () -> !ttg.memdesc<3x128x128
+  // CHECK: %[[A:.*]] = ttg.local_alloc {ttg.pipeline_load_buffer} : () -> !ttg.memdesc<3x128x128
+  // CHECK: %[[B:.*]] = ttg.local_alloc {ttg.pipeline_load_buffer} : () -> !ttg.memdesc<3x128x128
   // CHECK: %[[FOR_RET:.*]] = scf.for {{.*}} iter_args(%[[TOK:.*]] = %[[INIT_TOK]], %[[PHASE:.*]] = %[[ZERO]], %[[BAR_IDX:.*]] = %[[ZERO]], %[[INS:.*]] = %[[MINUS_ONE]], %[[EXT:.*]] = %[[MINUS_ONE]])
   // CHECK:   %[[INS_P1:.*]] = arith.addi %[[INS]], %[[ONE]] {loop.cluster = 2 : i32, loop.stage = 0 : i32}  : i32
   // CHECK:   %[[INS_CMP:.*]] = arith.cmpi sge, %[[INS_P1]], %[[NUM_BUFS]] {loop.cluster = 2 : i32, loop.stage = 0 : i32}  : i32
@@ -734,7 +734,7 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32} {
 // CHECK-DAG: %[[ZERO:.*]] = arith.constant 0 : i32
 // CHECK-DAG: %[[ONE:.*]] = arith.constant 1 : i32
 // CHECK-DAG: %[[NUM_BUFS:.*]] = arith.constant {{.*}} 2 : i32
-// CHECK-DAG: %[[A:.*]] = ttg.local_alloc : () -> !ttg.memdesc<2x128x32
+// CHECK-DAG: %[[A:.*]] = ttg.local_alloc {ttg.pipeline_load_buffer} : () -> !ttg.memdesc<2x128x32
 // CHECK-DAG: %[[BARRIER:.*]] = ttg.local_alloc : () -> !ttg.memdesc<2x1xi64
 // CHECK: %[[BAR1_VIEW:.*]] = ttg.memdesc_index %[[BARRIER]]{{\[}}%[[ZERO]]{{\]}}
 // CHECK: ttng.init_barrier %[[BAR1_VIEW]], 1
@@ -789,7 +789,7 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32} {
 // CHECK-DAG: %[[ZERO:.*]] = arith.constant 0 : i32
 // CHECK-DAG: %[[ONE:.*]] = arith.constant 1 : i32
 // CHECK-DAG: %[[NUM_BUFS:.*]] = arith.constant {{.*}} 2 : i32
-// CHECK-DAG: %[[A:.*]] = ttg.local_alloc : () -> !ttg.memdesc<2x32x128
+// CHECK-DAG: %[[A:.*]] = ttg.local_alloc {ttg.pipeline_load_buffer} : () -> !ttg.memdesc<2x32x128
 // CHECK-DAG: %[[BARRIER:.*]] = ttg.local_alloc : () -> !ttg.memdesc<2x1xi64
 // CHECK: %[[BAR1_VIEW:.*]] = ttg.memdesc_index %[[BARRIER]]{{\[}}%[[ZERO]]{{\]}}
 // CHECK: ttng.init_barrier %[[BAR1_VIEW]], 1
@@ -876,8 +876,8 @@ tt.func @tma_reuse_barrier(%lb : index, %ub : index, %step : index,
 
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32} {
   // CHECK-LABEL: @tma_pipelining_mmav3
-  // CHECK: ttg.local_alloc : () -> !ttg.memdesc<3x128x128
-  // CHECK: ttg.local_alloc : () -> !ttg.memdesc<3x128x128
+  // CHECK: ttg.local_alloc {ttg.pipeline_load_buffer} : () -> !ttg.memdesc<3x128x128
+  // CHECK: ttg.local_alloc {ttg.pipeline_load_buffer} : () -> !ttg.memdesc<3x128x128
   // CHECK: ttg.local_alloc : () -> !ttg.memdesc<3x1xi64
   // CHECK: scf.for
   // CHECK:   ttng.barrier_expect
@@ -953,10 +953,10 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32} {
   // CHECK-LABEL: @pipelining_mmav5_scaled
-  // CHECK: ttg.local_alloc : () -> !ttg.memdesc<3x128x128xf8E5M2
-  // CHECK: ttg.local_alloc : () -> !ttg.memdesc<3x128x128xf8E5M2
-  // CHECK: ttg.local_alloc : () -> !ttg.memdesc<3x1x2x32x4x4xi8
-  // CHECK: ttg.local_alloc : () -> !ttg.memdesc<3x1x2x32x4x4xi8
+  // CHECK: ttg.local_alloc {ttg.pipeline_load_buffer} : () -> !ttg.memdesc<3x128x128xf8E5M2
+  // CHECK: ttg.local_alloc {ttg.pipeline_load_buffer} : () -> !ttg.memdesc<3x128x128xf8E5M2
+  // CHECK: ttg.local_alloc {ttg.pipeline_load_buffer} : () -> !ttg.memdesc<3x1x2x32x4x4xi8
+  // CHECK: ttg.local_alloc {ttg.pipeline_load_buffer} : () -> !ttg.memdesc<3x1x2x32x4x4xi8
   tt.func public @pipelining_mmav5_scaled(%lb : index, %ub : index, %step : index,
                                               %A_ptr: tensor<128x128x!tt.ptr<f8E5M2>, #blocked1> {tt.divisibility = dense<[16, 16]> : tensor<2xi32>, tt.contiguity = dense<[1, 16]> : tensor<2xi32>},
                                               %B_ptr: tensor<128x128x!tt.ptr<f8E5M2>, #blocked1> {tt.divisibility = dense<[16, 16]> : tensor<2xi32>, tt.contiguity = dense<[1, 16]> : tensor<2xi32>},
@@ -1480,8 +1480,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   // CHECK-DAG: %[[TRUE:.+]] = arith.constant true
   // CHECK: %[[TMEM_BUF:.+]], %[[ACC_TOK:.+]] = ttng.tmem_alloc : () -> (!ttg.memdesc<128x128xf32
   // CHECK: %[[BAR_BUF:.+]] = ttg.local_alloc : () -> !ttg.memdesc<2x1xi64
-  // CHECK: %[[A_BUF:.+]] = ttg.local_alloc : () -> !ttg.memdesc<3x128x128xf16
-  // CHECK: %[[B_BUF:.+]] = ttg.local_alloc : () -> !ttg.memdesc<3x128x128xf16
+  // CHECK: %[[A_BUF:.+]] = ttg.local_alloc {ttg.pipeline_load_buffer} : () -> !ttg.memdesc<3x128x128xf16
+  // CHECK: %[[B_BUF:.+]] = ttg.local_alloc {ttg.pipeline_load_buffer} : () -> !ttg.memdesc<3x128x128xf16
   // CHECK: scf.for
   // CHECK:   %[[ACC1:.*]], %[[LOAD_TOK:.+]] = ttng.tmem_load %[[TMEM_BUF]][%{{.*}}] {loop.cluster = 2 : i32, loop.stage = 2 : i32}
   // CHECK:   %[[MUL:.*]] = arith.mulf %[[ACC1]], {{.*}} {loop.cluster = 2 : i32, loop.stage = 2 : i32}
@@ -1690,7 +1690,7 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32} {
 // epilogue cluster, causing users of loads to be scheduled in later clusters than the loads themselves.
 // The fix allocates extra buffer space when this situation is detected.
 // CHECK-LABEL: @conditional_store_race_fix
-// CHECK: ttg.local_alloc : () -> !ttg.memdesc<3x{{.*}}>
+// CHECK: ttg.local_alloc {ttg.pipeline_load_buffer} : () -> !ttg.memdesc<3x{{.*}}>
 // CHECK: scf.if %{{.*}} {
 
 tt.func @conditional_store_race_fix(%lb : index, %ub : index, %step : index,

@@ -164,6 +164,12 @@ jobs:
           fi
           source ~/env.sh
           source "$FLAGMEGA_VENV/bin/activate"
+          if [[ "$BACKEND" == "nvidia" ]]; then
+            # FlagMega's SASS tests find cuobjdump on PATH, and cuobjdump
+            # needs the matching nvdisasm bundled with the FlagTree wheel.
+            nvidia_bin=$(python3 -c 'from pathlib import Path; from triton.backends import nvidia; print(Path(nvidia.__file__).parent / "bin")')
+            export PATH="$nvidia_bin:$PATH"
+          fi
           if [[ "$REQUIRE_FLAGCX" == "true" ]]; then
             python3 - <<'PY'
           from triton.backends.nvidia.distributed import Distributed
@@ -276,7 +282,7 @@ jobs:
           cd third_party/flagmega
           case "$BACKEND" in
             nvidia)
-              models=(qwen3 qwen4)
+              models=(llama qwen3 qwen4)
               export DIST_DEV=1
               ;;
             amd) models=(qwen3) ;;
