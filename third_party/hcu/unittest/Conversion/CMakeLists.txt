@@ -1,6 +1,6 @@
 add_triton_ut(
   NAME TestOptimizeLDS
-  SRCS OptimizeLDSTest.cpp
+  SRCS OptimizeLDSTest.cpp FP8StoreAddressTest.cpp
   LIBS
     TritonAnalysis
     TritonIR

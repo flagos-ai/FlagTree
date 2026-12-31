@@ -1,4 +1,5 @@
 #include "Dialect/TritonHCUGPU/IR/Dialect.h"
+#include "TritonHCUGPUToLLVM/FP8StoreAddress.h"
 #include "TritonHCUGPUToLLVM/Passes.h"
 #include "TritonHCUGPUToLLVM/TargetUtils.h"
 #include "TritonHCUGPUTransforms/Passes.h"
@@ -620,6 +621,8 @@ void init_triton_hcu(py::module &&m) {
                                      inPath + " into object file " + outPath +
                                      " because " + errString.value());
         });
+
+  m.def("sink_fp8_store_addresses", &mlir::triton::HCU::sinkFP8StoreAddresses);
 
   m.def("add_scalarize_packed_fops_llvm_pass", [](llvm::Function *fn) {
     mlir::triton::HCU::runScalarizePackedFOpsPass(*fn);

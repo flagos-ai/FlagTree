@@ -41,6 +41,7 @@ add_triton_library(TritonHCUGPUToLLVM
     Fp4ToFpOpToLLVM.cpp
     MembarUtility.cpp
     WaitCntHCUUtility.cpp
+    FP8StoreAddress.cpp
     ScalarizePackedFOps.cpp
     TDMUtility.cpp
     BarrierOpToLLVM.cpp

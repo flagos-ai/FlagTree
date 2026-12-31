@@ -958,6 +958,12 @@ class HIPBackend(BaseBackend):
             fns[0].remove_fn_attr("amdgpu-no-workgroup-id-y")
             fns[0].remove_fn_attr("amdgpu-no-workgroup-id-z")
 
+        # Keep masked BF16 offsets close to their stores after O3 has
+        # exposed the single-use address chains. Preserve the TTGIR layout.
+        if (options.fp8_warp_epilogue and options.arch == "gfx938" and options.warp_size == 64 and options.num_ctas == 1
+                and not options.wasp_enabled):
+            metadata["fp8_store_offsets_sunk"] = hcu.sink_fp8_store_addresses(fns[0])
+
         if knobs.hcu.scalarize_packed_fops:
             hcu.add_scalarize_packed_fops_llvm_pass(fns[0])
 
