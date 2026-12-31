@@ -35,7 +35,7 @@ static const uint64_t evAffinityMapDefault = 0;
 static int test_device = 0, test_mode = 0, test_launch_device = -1;
 static int test_allocations = 0, test_frees = 0, test_copies = 0;
 static int test_loads = 0, test_unloads = 0, test_launches = 0;
-static int test_clusters = 0, test_cores = 0;
+static int test_clusters = 0, test_cores = 0, test_flags = -1;
 static uint64_t test_affinity = 0;
 static uintptr_t test_stream = 0;
 static int test_stream_creates = 0, test_stream_destroys = 0,
@@ -125,11 +125,12 @@ static evError_t evMemcpy(void *destination, const void *source, size_t size,
   return test_fails("copy");
 }
 static evError_t evConfigureCall(int clusters, int cores, evStream_t stream,
-                                 uint64_t affinity, int) {
+                                 uint64_t affinity, int flags) {
   test_clusters = clusters;
   test_cores = cores;
   test_stream = reinterpret_cast<uintptr_t>(stream);
   test_affinity = affinity;
+  test_flags = flags;
   return test_fails("configure");
 }
 static std::function<void()> test_make_kernel_task(void **arguments) {
@@ -172,6 +173,7 @@ static evError_t evLaunchKernelExC(const evLaunchConfig_t *config, evModule_t *,
   test_cores = config->core_num;
   test_stream = reinterpret_cast<uintptr_t>(config->stream);
   test_affinity = config->affinitymap;
+  test_flags = static_cast<int>(config->flags);
   if (test_fails("configure"))
     return 1;
   ++test_launches;
@@ -250,17 +252,18 @@ static PyObject *test_stats(PyObject *, PyObject *) {
   for (const auto &entry : test_stream_pending)
     total_pending += static_cast<int>(entry.second.size());
   return Py_BuildValue(
-      "{s:i,s:i,s:i,s:i,s:i,s:i,s:i,s:i,s:i,s:i,s:i,s:i,s:K,s:K,s:i,s:i,s:i,s:"
-      "i}",
+      "{s:i,s:i,s:i,s:i,s:i,s:i,s:i,s:i,s:i,s:i,s:i,s:i,s:i,s:K,s:K,s:i,s:i,s:"
+      "i,"
+      "s:i}",
       "allocations", test_allocations, "frees", test_frees, "copies",
       test_copies, "live", (int)test_live.size(), "loads", test_loads,
       "unloads", test_unloads, "launches", test_launches, "pending",
       total_pending, "unsafe_frees", test_unsafe_frees, "clusters",
-      test_clusters, "cores", test_cores, "launch_device", test_launch_device,
-      "affinity", (unsigned long long)test_affinity, "stream",
-      (unsigned long long)test_stream, "stream_creates", test_stream_creates,
-      "stream_destroys", test_stream_destroys, "stream_syncs",
-      test_stream_syncs, "device_syncs", test_device_syncs);
+      test_clusters, "cores", test_cores, "flags", test_flags, "launch_device",
+      test_launch_device, "affinity", (unsigned long long)test_affinity,
+      "stream", (unsigned long long)test_stream, "stream_creates",
+      test_stream_creates, "stream_destroys", test_stream_destroys,
+      "stream_syncs", test_stream_syncs, "device_syncs", test_device_syncs);
 }
 static PyObject *test_arguments(PyObject *, PyObject *) {
   PyObject *result = PyList_New(test_slots.size());

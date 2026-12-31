@@ -169,6 +169,66 @@ def _tensor_base(torch, tensor):
     return root
 
 
+def _pinned_dense_root(torch, root, split, affinity):
+    """Recover the dense allocation behind a stride-0 broadcast view.
+
+    ``Tensor.expand`` and equivalent zero-stride ``as_strided`` views report
+    size>1 dimensions with stride 0. When a dispatcher return loses ``_base``,
+    ``_tensor_base`` can no longer reach the owning allocation and a
+    materializing descriptor has no dense footprint to copy. Slicing every
+    size>1 stride-0 dimension to length one keeps the view's ndim and the
+    kernel-visible shape/strides while restoring a dense, zero-offset base
+    over the same storage and placement. Return ``root`` unchanged when the
+    view is not provably recoverable so callers keep their existing error.
+    """
+    if root.storage_offset() != 0 or not root.numel():
+        return root
+    broadcast = tuple(size > 1 and stride == 0 for size, stride in zip(root.shape, root.stride()))
+    if not any(broadcast):
+        return root
+    # describe() is metadata-only.
+    context = (torch.inference_mode()
+               if callable(getattr(root, "is_inference", None)) and root.is_inference() else torch.no_grad())
+    try:
+        with context:
+            index = tuple(slice(0, 1) if pin else slice(None) for pin in broadcast)
+            pinned = root[index]
+            placement = _placement(pinned)
+    except (RuntimeError, ValueError):
+        # Some inference tensors refuse view creation outside inference mode.
+        return root
+    if (placement != (split, affinity) or pinned.dtype != root.dtype or pinned.storage_offset() != 0
+            or pinned.data_ptr() != root.data_ptr()
+            or pinned.untyped_storage().data_ptr() != root.untyped_storage().data_ptr()
+            or pinned.untyped_storage().nbytes() != root.untyped_storage().nbytes()
+            or not torch.ops.aten.is_non_overlapping_and_dense(pinned)):
+        return root
+    # Size-1 strides are addressing-irrelevant. Canonicalize only those to the
+    # dense progression (zero-copy) so this descriptor's allocation layout
+    # matches an ordinary base descriptor of the same allocation; never touch
+    # the stride of a size>1 dimension.
+    shape = tuple(pinned.shape)
+    strides = list(pinned.stride())
+    step = 1
+    for dim in range(len(shape) - 1, -1, -1):
+        if shape[dim] == 1:
+            strides[dim] = step
+        step *= shape[dim]
+    try:
+        with context:
+            normalized = pinned.as_strided(shape, tuple(strides), 0)
+            if (normalized.device != root.device or _placement(normalized) != (split, affinity)
+                    or normalized.dtype != root.dtype or normalized.shape != shape or normalized.storage_offset() != 0
+                    or normalized.data_ptr() != root.data_ptr()
+                    or normalized.untyped_storage().data_ptr() != root.untyped_storage().data_ptr()
+                    or normalized.untyped_storage().nbytes() != root.untyped_storage().nbytes()
+                    or not torch.ops.aten.is_non_overlapping_and_dense(normalized)):
+                return pinned
+        return normalized
+    except (RuntimeError, ValueError):
+        return pinned
+
+
 def _dtype_view_allocation(torch, root, pieces, split, affinity):
     # torch-lpu dtype views update the shard dtype but can retain shape/stride
     # units from the original allocation. Recover those units only when both
@@ -241,12 +301,40 @@ def _physical_split_axis(root, pieces, physical_shape, split):
     raise ValueError("EVAS physical shards disagree with logical base geometry")
 
 
-def _allocation_shards(torch, root, split, affinity):
+def _pinned_physical_split(root, pieces, split):
+    # torch-lpu reports split_dim and unzip shard shapes in allocation order.
+    # Pinned size-1 dims lost their allocation rank, so rebuild the allocation
+    # shape from the shards and require its size>1 sequence to follow the
+    # pinned root's remaining strides.
+    if len(pieces) != 2 or not 0 <= split < root.ndim or 1 not in root.shape:
+        return None
+    left, right = pieces[0].shape, pieces[1].shape
+    if len(left) != root.ndim or len(right) != root.ndim:
+        return None
+    if any(a != b for dim, (a, b) in enumerate(zip(left, right)) if dim != split):
+        return None
+    total = left[split] + right[split]
+    if total < 2 or left[split] != (total + 1) // 2:
+        return None
+    shape = list(left)
+    shape[split] = total
+    if math.prod(shape) != root.numel():
+        return None
+    axes = [dim for dim in range(root.ndim) if root.shape[dim] > 1]
+    if len({root.stride(dim) for dim in axes}) != len(axes):
+        return None
+    order = sorted(axes, key=lambda dim: root.stride(dim), reverse=True)
+    if [root.shape[dim] for dim in order] != [size for size in shape if size > 1]:
+        return None
+    return tuple(shape), split
+
+
+def _allocation_shards(torch, root, split, affinity, pinned=False):
     # Placement uses the physical dimension order, including owning transposes.
     physical_shape = tuple(root.shape) if _logical_contiguous(root) else tuple(
         root.shape[i] for i in sorted(range(root.ndim), key=lambda i: root.stride(i), reverse=True))
     if split < 0 or not root.numel():
-        return root, [root], physical_shape
+        return root, [root], physical_shape, split
     try:
         pieces = list(torch.ops.lpu.unzip_double_die_tensor(root))
     except RuntimeError as error:
@@ -256,30 +344,43 @@ def _allocation_shards(torch, root, split, affinity):
         if (physical_shape[split] != 1
                 or "split_dim's size of source tensor to be unziped must >= 2" not in str(error)):
             raise
-        return root, [root], physical_shape
+        # A pinned broadcast root can alias only a prefix of a larger
+        # allocation. A genuine singleton owns its whole extent: one exact
+        # logical extent, or two padded extents.
+        logical_bytes = root.numel() * root.element_size()
+        if root.untyped_storage().nbytes() not in (logical_bytes, 2 * logical_bytes):
+            raise ValueError("EVAS physical allocation extent disagrees with base geometry")
+        return root, [root], physical_shape, split
     if len(pieces) != 2:
         raise ValueError("EVAS expected two physical shards")
     recovered, pieces = _dtype_view_allocation(torch, root, pieces, split, affinity)
     if recovered is not root:
         root = recovered
         physical_shape = tuple(root.shape)
-    # A complete reshape can lose _base while retaining the original split
-    # geometry. Recover it only when the public shard descriptors establish it.
-    if (_logical_contiguous(root) and pieces[0].ndim == pieces[1].ndim and 0 <= split < pieces[0].ndim
-            and all(piece.dtype == root.dtype and piece.device == root.device and _placement(piece) ==
-                    (-1, die) and piece.is_contiguous() for die, piece in enumerate(pieces))):
-        allocation_shape = list(pieces[0].shape)
-        allocation_shape[split] += pieces[1].shape[split]
-        if (all(a == b for dim, (a, b) in enumerate(zip(pieces[0].shape, pieces[1].shape)) if dim != split)
-                and pieces[0].shape[split] == (allocation_shape[split] + 1) // 2
-                and math.prod(allocation_shape) == root.numel() and tuple(allocation_shape) != physical_shape):
-            candidate = root.view(allocation_shape)
-            if (candidate.data_ptr() != root.data_ptr() or candidate.storage_offset() != 0
-                    or _placement(candidate) != (split, affinity)):
-                raise ValueError("EVAS reshaped base does not preserve its allocation")
-            root = candidate
-            physical_shape = tuple(allocation_shape)
-    physical_split = _physical_split_axis(root, pieces, physical_shape, split)
+        pinned = False
+    if not pinned:
+        # A complete reshape can lose _base while retaining the original split
+        # geometry. Recover it only when the public shard descriptors establish it.
+        if (_logical_contiguous(root) and pieces[0].ndim == pieces[1].ndim and 0 <= split < pieces[0].ndim
+                and all(piece.dtype == root.dtype and piece.device == root.device and _placement(piece) ==
+                        (-1, die) and piece.is_contiguous() for die, piece in enumerate(pieces))):
+            allocation_shape = list(pieces[0].shape)
+            allocation_shape[split] += pieces[1].shape[split]
+            if (all(a == b for dim, (a, b) in enumerate(zip(pieces[0].shape, pieces[1].shape)) if dim != split)
+                    and pieces[0].shape[split] == (allocation_shape[split] + 1) // 2
+                    and math.prod(allocation_shape) == root.numel() and tuple(allocation_shape) != physical_shape):
+                candidate = root.view(allocation_shape)
+                if (candidate.data_ptr() != root.data_ptr() or candidate.storage_offset() != 0
+                        or _placement(candidate) != (split, affinity)):
+                    raise ValueError("EVAS reshaped base does not preserve its allocation")
+                root = candidate
+                physical_shape = tuple(allocation_shape)
+        physical_split = _physical_split_axis(root, pieces, physical_shape, split)
+    else:
+        derived = _pinned_physical_split(root, pieces, split)
+        if derived is None:
+            raise ValueError("EVAS physical shards disagree with logical base geometry")
+        physical_shape, physical_split = derived
     split_at = (physical_shape[physical_split] + 1) // 2
     for die, piece in enumerate(pieces):
         expected = list(physical_shape)
@@ -297,12 +398,12 @@ def _allocation_shards(torch, root, split, affinity):
               and all(piece.untyped_storage().nbytes() == padded_bytes for piece in pieces))
     if not (exact or padded):
         raise ValueError("EVAS physical allocation extent disagrees with base geometry")
-    return root, pieces, physical_shape
+    return root, pieces, physical_shape, physical_split
 
 
-def _storage_regions(root, pieces, materialize, split, physical_shape):
-    if split >= 0 and len(pieces) == 2:
-        split = _physical_split_axis(root, pieces, physical_shape, split)
+def _storage_regions(root, pieces, materialize, split, physical_shape, physical_split):
+    if split >= 0 and not 0 <= physical_split < len(physical_shape):
+        raise ValueError("EVAS invalid physical split axis")
     identities, ranges = [], []
     for piece in pieces:
         storage = piece.untyped_storage()
@@ -315,7 +416,7 @@ def _storage_regions(root, pieces, materialize, split, physical_shape):
         if size:
             # Singleton split storage reports both padded extents at die 0's
             # address. Only one extent participates in physical overlap checks.
-            extent = size // 2 if split >= 0 and physical_shape[split] == 1 else size
+            extent = size // 2 if split >= 0 and physical_shape[physical_split] == 1 else size
             ranges.append((start, start + extent))
     return tuple(identities), tuple(ranges)
 
@@ -479,6 +580,15 @@ class TorchBufferRuntime:
         detached_inference_candidate = (materialize and getattr(tensor, "_base", None) is None
                                         and callable(getattr(tensor, "is_inference", None)) and tensor.is_inference()
                                         and _logical_contiguous(tensor))
+        # A lost _base can hide the dense allocation behind a broadcast view.
+        # Pin its stride-0 dimensions so the footprint can be staged while the
+        # kernel keeps reading the original shape/strides (including zeros).
+        pinned = False
+        if (materialize and not detached_inference_candidate
+                and (not torch.ops.aten.is_non_overlapping_and_dense(root) or root.storage_offset() != 0)):
+            previous = root
+            root = _pinned_dense_root(torch, root, split, affinity)
+            pinned = root is not previous
         # A dense base can be copied without changing the kernel's offsets.
         # Views and StridedBuffer may be non-contiguous, including negative
         # strides, provided their full byte span fits in that base.
@@ -503,12 +613,12 @@ class TorchBufferRuntime:
             root_bytes = root.untyped_storage().nbytes() - root.storage_offset() * root.element_size()
         _check_bounds(shape, strides, itemsize, offset, root_bytes)
         try:
-            root, pieces, physical_shape = _allocation_shards(torch, root, split, affinity)
+            root, pieces, physical_shape, physical_split = _allocation_shards(torch, root, split, affinity, pinned)
         except ValueError:
             if detached_inference_candidate:
                 return self._describe_detached_inference_view(argument, tensor, split, affinity, is_wrapper=is_wrapper)
             raise
-        identities, ranges = _storage_regions(root, pieces, materialize, split, physical_shape)
+        identities, ranges = _storage_regions(root, pieces, materialize, split, physical_shape, physical_split)
         device_index = root.device.index
         if device_index is None:
             raise ValueError("EVAS tensor descriptor requires an explicit device index")
@@ -615,19 +725,63 @@ class TorchBufferRuntime:
     def flat_view(self, tensor, begin, elements):
         return tensor.view(-1).narrow(0, begin, elements)
 
+    def local_copy_views(self, descriptor, begin, temporary, step=1):
+        """Pair a root interval with its single-die temporary for reading or write-back."""
+        root, split = descriptor.root, descriptor.split_dim
+        elements = temporary.numel()
+        if split >= 0 and len(descriptor.pieces) == 1 and root.shape[split] == 1:
+            # Flattening across the singleton split axis can make copy dispatch
+            # try to unzip an allocation with only one logical extent.
+            axis = root.ndim - 1 if split != root.ndim - 1 else 0
+            shape = [1] * root.ndim
+            shape[axis] = root.numel()
+            if tuple(shape) != tuple(root.shape):
+                root = root.view(shape)
+            window = root.narrow(axis, begin, elements)
+            temporary = temporary.view(window.shape)
+        else:
+            axis = 0
+            window = self.flat_view(root, begin, elements)
+        if step == 1:
+            return window, temporary
+        if axis == 0:
+            return window[::step], temporary[::step]
+        return window[..., ::step], temporary[..., ::step]
+
     def borrow_local(self, descriptor, begin, end, die):
         """Reuse an already resident linear window when its geometry is known."""
         if descriptor.detached_view:
             return None
         if descriptor.split_dim == -1 and (descriptor.affinity == die or _is_stream_capturing(self.torch)):
             return self.flat_view(descriptor.root, begin, end - begin)
+        root = descriptor.root
+        split_dim = descriptor.split_dim
+        if (0 <= split_dim < root.ndim and len(descriptor.pieces) == 1 and root.shape[split_dim] == 1
+                and _logical_contiguous(root) and root.storage_offset() == 0):
+            # A singleton physical split has one resident extent on die 0,
+            # regardless of which logical axis carries the split metadata.
+            # 82c's BoundPointer path avoids flattening that metadata.
+            if die == 0 and 0 <= begin < end <= root.numel():
+                return BoundPointer(descriptor, int(root.data_ptr()) + begin * root.element_size())
+            return None
         if descriptor.split_dim == 0 and _logical_contiguous(descriptor.root):
-            root = descriptor.root
-            split = ((root.shape[0] + 1) // 2) * math.prod(root.shape[1:])
+            # A pinned broadcast root can hide the physical split axis behind
+            # a singleton logical dimension.  Two real shards are authoritative
+            # for the first die's extent.
+            if len(descriptor.pieces) == 2:
+                split = descriptor.pieces[0].numel()
+            else:
+                split = ((root.shape[0] + 1) // 2) * math.prod(root.shape[1:])
             low, high = (0, split) if die == 0 else (split, root.numel())
             if low <= begin < end <= high:
-                piece = (descriptor.pieces[die]
-                         if len(descriptor.pieces) == 2 else self.torch.ops.lpu.unzip_double_die_tensor(root)[die])
+                if len(descriptor.pieces) == 2:
+                    piece = descriptor.pieces[die]
+                elif root.shape[0] == 1:
+                    # Unverified singleton descriptors must not fall through
+                    # to unzip; the verified singleton path is handled above.
+                    return None
+                else:
+                    piece = self.torch.ops.lpu.unzip_double_die_tensor(root)[die]
                 return self.flat_view(piece, begin - low, end - begin)
         return None
 

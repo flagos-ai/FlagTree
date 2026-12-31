@@ -1595,14 +1595,14 @@ static PyObject* launch_common(PyObject* args, LaunchState &state, bool with_aff
     launch_config.cluster_num = cluster_num;
     launch_config.core_num = {config.cores_per_cluster};
     launch_config.stream = target_stream;
-    launch_config.flags = evKernelFlushCache;
+    launch_config.flags = evKernelFlagNone;
     launch_config.affinitymap = kernel_affinitymap;
     launch_status = evLaunchKernelExC(&launch_config, &module, kernel_name, kernel_args);
     if (launch_status != evSuccess)
       return runtime_error(launch_status, "evLaunchKernelExC");
 #else
     launch_status = evConfigureCall(cluster_num, {config.cores_per_cluster}, target_stream,
-                                    kernel_affinitymap, evKernelFlushCache);
+                                    kernel_affinitymap, evKernelFlagNone);
     if (launch_status != evSuccess)
       return runtime_error(launch_status, "evConfigureCall");
     launch_status = evLaunchKernel(&module, kernel_name, kernel_args);
@@ -1610,7 +1610,7 @@ static PyObject* launch_common(PyObject* args, LaunchState &state, bool with_aff
       return runtime_error(launch_status, "evLaunchKernel");
 #endif
   }} else {{
-    launch_status = evConfigureCall(cluster_num, {config.cores_per_cluster}, 0, kernel_affinitymap, evKernelFlushCache);
+    launch_status = evConfigureCall(cluster_num, {config.cores_per_cluster}, 0, kernel_affinitymap, evKernelFlagNone);
     if (launch_status != evSuccess)
       return runtime_error(launch_status, "evConfigureCall");
     retain_arguments(state, args);

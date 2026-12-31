@@ -151,6 +151,7 @@ def test_binary_math_accepts_constexpr_scalars(tmp_path, name):
     ("tanh", "linalg.tanh"),
     ("asin", "kernel.arc_sin"),
     ("log10", "kernel.log10"),
+    ("sigmoid", "kernel.sigmoid"),
     ("gelu_none", "kernel.gelu"),
     ("gelu_tanh", "kernel.gelu"),
     ("relu", "linalg.max"),

@@ -287,6 +287,14 @@ def test_recursive_region_effects_survive_cse(optimize):
     assert '"kernel.bitwise_xor"' in result and "call @observe" in result
 
 
+def test_execute_generalized_sigmoid(host_library):
+    expression = ('%r = tt.extern_elementwise %av {libname = "evas", libpath = "", pure = true, '
+                  'symbol = "__evas_sigmoid_f32"} : (tensor<4xf32>) -> tensor<4xf32>')
+    run = host_library(expression, "f32")
+    values = [-8.0, -0.5, 0.0, 2.0]
+    assert run(values, [0] * 4) == pytest.approx([1 / (1 + math.exp(-x)) for x in values], abs=2e-7)
+
+
 @pytest.mark.parametrize("approximation", ["none", "tanh"])
 def test_execute_generalized_gelu(host_library, approximation):
     expression = (f'%r = tt.extern_elementwise %av {{libname = "evas", libpath = "", pure = true, '

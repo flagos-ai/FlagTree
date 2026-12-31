@@ -835,4 +835,23 @@ def test_dual_die_parallel_during_graph_capture_avoids_host_sync(native, monkeyp
     assert stats["stream_syncs"] == 0
     assert stats["device_syncs"] == 0
     assert stats["stream"] == capture_stream_handle
+    assert stats["flags"] == 0
     native.launcher.unpin_graph_modules()
+
+
+def test_default_launch_paths_use_ev_kernel_flag_none(native, monkeypatch):
+    native.mode = 1
+    _install_mock_lpu_runtime(native, monkeypatch)
+    effects = dict(supported=True, roles=["r", "w"])
+    launch = bind(native)
+    src = Tensor(range(4), die=0)
+    dst = Tensor([-1] * 4, die=0)
+
+    # Default full-chip evConfigureCall path
+    launch(1, 1, 1, None, b"ELF", metadata(effects=effects), None, None, None, src, dst)
+    assert native.modules[0].test_stats()["flags"] == 0
+
+    # Die-affinity evLaunchKernelExC path
+    with native.launcher.die_affinity(0):
+        launch(1, 1, 1, None, b"ELF", metadata(effects=effects), None, None, None, src, dst)
+    assert native.modules[0].test_stats()["flags"] == 0

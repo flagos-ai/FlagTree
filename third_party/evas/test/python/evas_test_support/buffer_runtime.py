@@ -242,6 +242,9 @@ class Runtime:
     def flat_view(self, *args):
         return self.adapter.flat_view(*args)
 
+    def local_copy_views(self, *args):
+        return self.adapter.local_copy_views(*args)
+
     def borrow_local(self, *args):
         return self.adapter.borrow_local(*args)
 

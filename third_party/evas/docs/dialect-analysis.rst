@@ -76,6 +76,8 @@ EVAS 转换代码使用 ``mlir::triton::evas``，SDK kernel 操作使用
 * range 通过循环索引生成值，并声明 index semantics。
 * bitcast 要求输入/输出 shape 和元素位宽完全一致，不能使用通用 broadcast
   或数值 cast 代替。
+* sigmoid 的前端入口默认仅提供 f32 签名，可通过重载扩展到 f16、bf16。
+  窄浮点输入在标量 region 中先提升为 f32，计算后再转回原类型。
 * GELU 的 NONE、TANH、QUICK 分别表达 erf、tanh 和 sigmoid 公式；窄浮点
   先提升为 f32。SDK 近似实现的精度仍需单独验证。
 

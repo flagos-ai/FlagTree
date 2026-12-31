@@ -9,6 +9,7 @@ ctypes kernels check both die pointers, origins, exact writes and copy lifetimes
 
 import importlib
 import sys
+from dataclasses import replace
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -391,8 +392,11 @@ def test_active_plan_rejects_recursive_entry_without_losing_bindings(env):
         execute(plan)
 
 
-def test_singleton_split_uses_copy_without_calling_unsupported_unzip(env, monkeypatch):
-    source, out = Tensor([7], split=0), Tensor([-1], split=0)
+def test_singleton_split_borrows_native_window_without_calling_unzip(env, monkeypatch):
+    # Native singleton split storage has one logical extent on die 0 rather
+    # than two unzip-able pieces; model that placement directly.
+    source, out = Tensor([7]), Tensor([-1])
+    source._split = out._split = 0
     graph = pointwise_graph()
     graph["nodes"].extend([
         dict(op="const", value=1, shape=[], bits=32),
@@ -400,14 +404,19 @@ def test_singleton_split_uses_copy_without_calling_unsupported_unzip(env, monkey
     ])
     for access in graph["accesses"]:
         access["mask"] = 8
-    monkeypatch.setattr(env.runtime, "borrow_local", lambda *args: pytest.fail("SDK cannot unzip singleton split"))
+
+    def reject_unzip(_):
+        raise RuntimeError("split_dim's size of source tensor to be unziped must >= 2")
+
+    monkeypatch.setattr(env.runtime.torch.ops.lpu, "unzip_double_die_tensor", reject_unzip)
     plan = plan_for(env, source, out, graph=graph)
     with plan:
         assert not env.runtime.pending
         x0, y0 = plan.bindings[:2]
         array(y0, 1)[0] = array(x0, 1)[0] + 100
     assert out.logical() == [107]
-    assert len(env.runtime.allocations) == 2 and len(env.runtime.copies) == 2
+    assert not env.runtime.allocations and not env.runtime.copies
+    assert all(window["borrowed"] for window in plan.local_report["windows"])
 
 
 def test_shared_fallback_cannot_reenter_before_full_buffer_recovery(env, monkeypatch):
@@ -804,3 +813,53 @@ def test_strided_loop_tail_peeling_uses_aligned_step_and_equivalent_domain_key(e
     footprints = env.local_shards.access_footprints(graph, [buf], (2, 1, 1))
     assert set(footprints[0][0]["write"]) == set(range(0, 10))
     assert set(footprints[1][0]["write"]) == set(range(10, 20))
+
+
+def test_local_windows_only_reject_singleton_split_broadcast_roots(env):
+    descriptor = env.runtime.describe(Tensor(range(2), split=0))
+    assert descriptor.materialize and len(descriptor.pieces) == 2
+    broadcast = replace(descriptor, shape=(2, 8), strides=(1, 0))
+    assert env.local_shards._is_local_root(broadcast)
+    assert not env.local_shards._unwindowable_broadcast(broadcast)
+    # Singleton split storage keeps one piece: the SDK cannot split its extent.
+    singleton = replace(broadcast, pieces=(descriptor.root, ))
+    assert env.local_shards._unwindowable_broadcast(singleton)
+    assert not env.local_shards._unwindowable_broadcast(replace(broadcast, shape=(2, 8), strides=(8, 1)))
+    assert not env.local_shards._unwindowable_broadcast(replace(singleton, split_dim=-1, affinity=0))
+
+
+def test_local_plan_rejects_singleton_split_broadcast_during_planning(env):
+    source, out = Tensor(range(8), split=0), Tensor([-1] * 8, split=0)
+    plan = plan_for(env, source, out)
+    descriptor = env.runtime.describe(source)
+    merged = [{"read": env.local_shards.Footprint(), "write": env.local_shards.Footprint()} for _ in range(2)]
+    broadcast = replace(descriptor, shape=(2, 8), strides=(1, 0))
+    singleton = replace(broadcast, pieces=(descriptor.root, ))
+    # 82c makes the die-0-only case borrowable without flattening the root.
+    merged[0]["read"] = env.access_regions.Footprint([env.access_regions.Span(0, 1, 1)])
+    plan._plan_group({"descriptor": singleton, "positions": [(0, singleton)], "write": False}, merged)
+
+    # Writes remain on the shared path even when they are confined to die 0.
+    with pytest.raises(env.local_shards.UnsupportedLocalAccess):
+        plan._plan_group({"descriptor": singleton, "positions": [(0, singleton)], "write": True}, merged)
+
+    # A die-1 access still needs the shared fallback because singleton storage
+    # has no physical die-1 piece.
+    merged[1]["read"] = env.access_regions.Footprint([env.access_regions.Span(0, 1, 1)])
+    with pytest.raises(env.local_shards.UnsupportedLocalAccess):
+        plan._plan_group({"descriptor": singleton, "positions": [(0, singleton)], "write": False}, merged)
+    # Ordinary two-shard split broadcasts keep their proven local windows.
+    plan._plan_group({"descriptor": broadcast, "positions": [(0, broadcast)], "write": False}, merged)
+
+
+def test_local_plan_rejects_broadcast_hidden_behind_group_descriptor(env):
+    source, out = Tensor(range(8), split=0), Tensor([-1] * 8, split=0)
+    plan = plan_for(env, source, out)
+    descriptor = env.runtime.describe(source)
+    merged = [{"read": env.local_shards.Footprint(), "write": env.local_shards.Footprint()} for _ in range(2)]
+    # The group descriptor is the non-broadcast base; the broadcast is position 1.
+    base = replace(descriptor, shape=(2, 8), strides=(8, 1), pieces=(descriptor.root, ))
+    broadcast = replace(base, strides=(1, 0))
+    merged[1]["read"] = env.access_regions.Footprint([env.access_regions.Span(0, 1, 1)])
+    with pytest.raises(env.local_shards.UnsupportedLocalAccess):
+        plan._plan_group({"descriptor": base, "positions": [(0, base), (1, broadcast)], "write": False}, merged)

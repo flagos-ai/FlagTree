@@ -993,6 +993,16 @@ public:
       return replaceWith(kernel::ArcSinOp{}, ValueRange{src});
     if (symbol == "__evas_log10_f32")
       return replaceWith(kernel::Log10Op{}, ValueRange{src});
+    if (symbol == "__evas_sigmoid_f32" || symbol == "__evas_sigmoid_f16" ||
+        symbol == "__evas_sigmoid_bf16") {
+      Type elem = dstType.getElementType();
+      if (src.getType() != dstType ||
+          (symbol == "__evas_sigmoid_f32" && !elem.isF32()) ||
+          (symbol == "__evas_sigmoid_f16" && !elem.isF16()) ||
+          (symbol == "__evas_sigmoid_bf16" && !elem.isBF16()))
+        return failure();
+      return replaceWith(kernel::SigmoidOp{}, ValueRange{src});
+    }
     bool geluNone = symbol == "__evas_gelu_none_f32" ||
                     symbol == "__evas_gelu_none_f16" ||
                     symbol == "__evas_gelu_none_bf16";

@@ -8,6 +8,7 @@ recovery is a no-op boundary here; eager integration tests cover its delegation.
 """
 
 import ctypes
+from dataclasses import replace
 import importlib
 import sys
 from types import ModuleType, SimpleNamespace
@@ -657,6 +658,117 @@ def test_detached_inference_views_stage_safely_and_block_write_overlap(env, monk
             dict(supported=True, roles=["r", "w"]),
             runtime,
         )
+
+
+@pytest.mark.parametrize("shape,split", [((1, 8), 0), ((4, 1, 2), 1), ((2, 4, 1), 2)])
+def test_borrow_local_singleton_split_binds_die0_pointer_without_unzip_or_flat_view(env, monkeypatch, shape, split):
+    torch = pytest.importorskip("torch")
+    runtime = env.buffer_bridge.TorchBufferRuntime.__new__(env.buffer_bridge.TorchBufferRuntime)
+    runtime.torch = SimpleNamespace(ops=SimpleNamespace(lpu=SimpleNamespace(
+        unzip_double_die_tensor=lambda _: pytest.fail("singleton split must not unzip"))))
+    monkeypatch.setattr(runtime, "flat_view", lambda *_: pytest.fail("singleton borrow must not flatten the root"))
+    root = torch.arange(8, dtype=torch.float32).reshape(shape)
+    descriptor = env.buffer_bridge.BufferDescriptor(
+        tensor=root,
+        root=root,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+        shape=tuple(root.shape),
+        strides=tuple(root.stride()),
+        itemsize=4,
+        offset_bytes=0,
+        root_bytes=32,
+        storage_key=(0, ((root.data_ptr(), 32), )),
+        physical_ranges=((root.data_ptr(), root.data_ptr() + 32), ),
+        split_dim=split,
+        affinity=0,
+        pieces=(root, ),
+        detached_view=False,
+    )
+    for begin, end in [(0, 8), (4, 8), (7, 8)]:
+        pointer = runtime.borrow_local(descriptor, begin, end, 0)
+        assert isinstance(pointer, env.buffer_bridge.BoundPointer)
+        assert pointer.descriptor is descriptor
+        assert pointer.data_ptr() == root.data_ptr() + begin * root.element_size()
+    assert runtime.borrow_local(descriptor, 7, 9, 0) is None
+    assert runtime.borrow_local(descriptor, 0, 4, 1) is None
+    unverified = replace(descriptor, pieces=())
+    assert runtime.borrow_local(unverified, 0, 8, 0) is None
+    assert runtime.borrow_local(unverified, 0, 8, 1) is None
+
+
+def test_borrow_local_singleton_uses_root_element_size_and_requires_zero_offset(env, monkeypatch):
+    torch = pytest.importorskip("torch")
+    runtime = env.buffer_bridge.TorchBufferRuntime.__new__(env.buffer_bridge.TorchBufferRuntime)
+    runtime.torch = SimpleNamespace(ops=SimpleNamespace(lpu=SimpleNamespace(
+        unzip_double_die_tensor=lambda _: pytest.fail("singleton split must not unzip"))))
+    monkeypatch.setattr(runtime, "flat_view", lambda *_: pytest.fail("singleton borrow must not flatten the root"))
+
+    def make_descriptor(root, itemsize, pieces=None):
+        root_bytes = root.numel() * root.element_size()
+        return env.buffer_bridge.BufferDescriptor(
+            tensor=root,
+            root=root,
+            device=torch.device("cpu"),
+            dtype=torch.float32,
+            shape=tuple(root.shape),
+            strides=tuple(root.stride()),
+            itemsize=itemsize,
+            offset_bytes=0,
+            root_bytes=root_bytes,
+            storage_key=(0, ((root.data_ptr(), root_bytes), )),
+            physical_ranges=((root.data_ptr(), root.data_ptr() + root_bytes), ),
+            split_dim=0,
+            affinity=0,
+            pieces=(root, ) if pieces is None else pieces,
+            detached_view=False,
+        )
+
+    root = torch.arange(8, dtype=torch.int16).reshape(1, 8)
+    pointer = runtime.borrow_local(make_descriptor(root, itemsize=4), 3, 7, 0)
+    assert isinstance(pointer, env.buffer_bridge.BoundPointer)
+    assert pointer.data_ptr() == root.data_ptr() + 3 * root.element_size()
+    assert pointer.element_size() == 4
+
+    sliced = torch.arange(16, dtype=torch.float32)[4:12].reshape(1, 8)
+    assert sliced.storage_offset() == 4
+    assert runtime.borrow_local(make_descriptor(sliced, itemsize=4), 0, 8, 0) is None
+
+    contiguous = torch.arange(8, dtype=torch.float32).reshape(1, 8)
+    assert runtime.borrow_local(make_descriptor(contiguous, itemsize=4, pieces=()), 0, 8, 0) is None
+
+
+@pytest.mark.parametrize("shape,split", [((1, 16), 0), ((1, 4, 2, 2), 0), ((4, 1, 4), 1), ((4, 4, 1), 2)])
+@pytest.mark.parametrize("step", [1, 2, 3])
+def test_singleton_local_copy_preserves_split_axis_and_store_holes(env, monkeypatch, shape, split, step):
+    torch = pytest.importorskip("torch")
+    runtime = env.buffer_bridge.TorchBufferRuntime.__new__(env.buffer_bridge.TorchBufferRuntime)
+    runtime.torch = torch
+    root = torch.arange(16).to(torch.complex64).view(shape)
+    descriptor = SimpleNamespace(root=root, split_dim=split, pieces=(root, ))
+    temporary = torch.empty(8, dtype=root.dtype)
+
+    # Model placement by allocation so the real complex copy dispatch sees the
+    # root's split axis even after slicing. A flattened view would attempt unzip.
+    def placement(tensor):
+        if tensor.untyped_storage().data_ptr() == root.data_ptr():
+            return split, 0
+        return -1, 1
+
+    monkeypatch.setattr(env.buffer_bridge, "_placement", placement)
+    expected = root.flatten().clone()
+    source, target = runtime.local_copy_views(descriptor, 8, temporary)
+    assert source.shape == target.shape and source.shape[split] == 1
+    runtime.copy(target, source)
+    assert torch.equal(temporary, expected[8:])
+
+    # Write a subrange of the owned window, with a nonzero temporary offset.
+    temporary.neg_()
+    target, source = runtime.local_copy_views(descriptor, 9, temporary[1:], step)
+    assert target.shape == source.shape and target.shape[split] == 1
+    runtime.copy(target, source)
+    expected[9::step].neg_()
+    assert torch.equal(root.flatten(), expected)
 
 
 def test_borrow_local_cross_die_only_during_graph_capture(env, monkeypatch):

@@ -89,7 +89,8 @@ bool canRemap(Operation *op, size_t rank) {
           kernel::NotEqualOp, kernel::LessOp, kernel::LessEqualOp,
           kernel::BitcastOp, kernel::CastOp, kernel::MaccOp, kernel::Exp2Op,
           kernel::Log2Op, kernel::SinOp, kernel::CosOp, kernel::TanOp,
-          kernel::ArcSinOp, kernel::Log10Op, kernel::GeluOp>(op))
+          kernel::ArcSinOp, kernel::Log10Op, kernel::GeluOp, kernel::SigmoidOp>(
+          op))
     return hasUniformStaticShape(op, rank);
   return false;
 }
