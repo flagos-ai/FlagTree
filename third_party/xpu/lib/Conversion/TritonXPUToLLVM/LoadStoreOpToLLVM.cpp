@@ -23,6 +23,95 @@ struct LoadStoreConversionBase {
     isBf16Fast = mlir::triton::tools::getBoolEnvXPU("TRITONXPU_BF16_FAST");
   }
 
+  // A ceiling-based cluster layout can assign more cores than a logical
+  // tensor dimension contains. A source predicate (for example, row < rows)
+  // need not test the arange extent along the other dimension. Guard the DMA
+  // itself so that those cores cannot access an adjacent tile. The predicate
+  // is uniform across this core's registers; user lane masks remain in force.
+  struct LogicalTileBranches {
+    LLVM::CondBrOp ownerCheck;
+    LLVM::BrOp completed;
+
+    Value localView(Location loc, Value activeView, Value originalView,
+                    ConversionPatternRewriter &rewriter) {
+      if (!ownerCheck || activeView == originalView)
+        return activeView;
+
+      // The active path can reorder the LM view to represent repeated or
+      // strided input. Carry that view through the merge. Inactive cores
+      // still need a valid LM pointer even though their DMA was skipped.
+      Block *merge = completed.getDest();
+      auto view = merge->addArgument(activeView.getType(), loc);
+      rewriter.modifyOpInPlace(ownerCheck, [&] {
+        ownerCheck.getFalseDestOperandsMutable().append(originalView);
+      });
+      rewriter.modifyOpInPlace(completed, [&] {
+        completed.getDestOperandsMutable().append(activeView);
+      });
+      return view;
+    }
+  };
+
+  static LogicalTileBranches
+  guardLogicalTileDMA(ConversionPatternRewriter &rewriter, Operation *op,
+                      Value ptr, bool reading) {
+    auto type = dyn_cast<RankedTensorType>(ptr.getType());
+    if (!type || !type.hasStaticShape())
+      return {};
+    auto layout =
+        dyn_cast_or_null<triton::xpu::ClusterLayoutAttr>(type.getEncoding());
+    if (!layout)
+      return {};
+    auto loc = op->getLoc();
+    auto shape = type.getShape();
+    // Legalize can slice a tensor over several loop iterations and retain
+    // the original cluster encoding. Derive the footprint of *this* slice
+    // just as the range and pointer lowerings do. The unsliced sizePerCore
+    // would discard valid groups when each iteration has fewer registers.
+    if (llvm::is_contained(shape, int64_t(0)))
+      return {};
+    auto perCore = layout.getElemsPerThread(shape);
+    auto perGroup = layout.getCoresPerGroup();
+    auto groups = layout.getGroupsPerCluster();
+    unsigned coreStride = 1, groupStride = product<unsigned>(perGroup);
+    Value thread, valid;
+    for (unsigned axis : layout.getOrder()) {
+      unsigned owners =
+          llvm::divideCeil(uint64_t(shape[axis]), uint64_t(perCore[axis]));
+      // An input with a singleton broadcast dimension may deliberately supply
+      // the same local value to every replica. Stores need one owner only.
+      if (owners < perGroup[axis] * groups[axis] &&
+          !(reading && shape[axis] == 1)) {
+        if (!thread)
+          thread = mlir::LLVM::XPU::getThreadId(rewriter, loc);
+        Value core =
+            urem(udiv(thread, i32_val(coreStride)), i32_val(perGroup[axis]));
+        if (groups[axis] > 1) {
+          Value group =
+              urem(udiv(thread, i32_val(groupStride)), i32_val(groups[axis]));
+          core = add(core, mul(group, i32_val(perGroup[axis])));
+        }
+        Value owned = icmp_ult(core, i32_val(owners));
+        valid = valid ? and_(valid, owned) : owned;
+      }
+      coreStride *= perGroup[axis];
+      groupStride *= groups[axis];
+    }
+    if (!valid)
+      return {};
+
+    Block *entry = op->getBlock();
+    Block *transfer = rewriter.splitBlock(entry, op->getIterator());
+    Block *resume = rewriter.splitBlock(transfer, std::next(op->getIterator()));
+    rewriter.setInsertionPointToEnd(entry);
+    auto ownerCheck =
+        rewriter.create<LLVM::CondBrOp>(loc, valid, transfer, resume);
+    rewriter.setInsertionPointToEnd(transfer);
+    auto completed = rewriter.create<LLVM::BrOp>(loc, ValueRange{}, resume);
+    rewriter.setInsertionPoint(op);
+    return {ownerCheck, completed};
+  }
+
   unsigned getContiguity(Value ptr) const {
     auto tensorTy = dyn_cast<RankedTensorType>(ptr.getType());
     if (!tensorTy)
@@ -2901,6 +2990,7 @@ struct XPUGM2LMOpConversion
     assert(llLMPtr && "llBufPtr should not be null.");
     auto llGMPtrs = unpackLLElements(loc, llGMPtr, rewriter);
     auto llLMPtrs = unpackLLElements(loc, llLMPtr, rewriter);
+    auto owners = guardLogicalTileDMA(rewriter, op, ptr, true);
 
     Value elemBytes = i32_val(elemNbits / 8u);
     Value offsetBytes = i32_val(0);
@@ -2983,7 +3073,8 @@ struct XPUGM2LMOpConversion
           createMfenceLMOp(rewriter, loc);
         resultStruct = packLLElements(loc, typeConverter, llLMPtrs, rewriter,
                                       llvmResultStructTy);
-        rewriter.replaceOp(op, {resultStruct});
+        rewriter.replaceOp(
+            op, owners.localView(loc, resultStruct, llLMPtr, rewriter));
         return success();
       }
       if (coreDealMultiRows) {
@@ -3067,7 +3158,8 @@ struct XPUGM2LMOpConversion
 
         resultStruct = packLLElements(loc, typeConverter, llLMPtrs, rewriter,
                                       llvmResultStructTy);
-        rewriter.replaceOp(op, {resultStruct});
+        rewriter.replaceOp(
+            op, owners.localView(loc, resultStruct, llLMPtr, rewriter));
         return success();
       }
     } else if (offsetState == OffsetState::Discrete) {
@@ -3149,7 +3241,8 @@ struct XPUGM2LMOpConversion
         createMfenceLMOp(rewriter, loc);
       resultStruct = packLLElements(loc, typeConverter, newLmBufPtrs, rewriter,
                                     llvmResultStructTy);
-      rewriter.replaceOp(op, {resultStruct});
+      rewriter.replaceOp(
+          op, owners.localView(loc, resultStruct, llLMPtr, rewriter));
       return success();
     } else if (offsetState == OffsetState::LocallyContinuous) {
       int64_t _rowLen = op.getRowLen();
@@ -3210,7 +3303,8 @@ struct XPUGM2LMOpConversion
 
         resultStruct = packLLElements(loc, typeConverter, llLMPtrs, rewriter,
                                       llvmResultStructTy);
-        rewriter.replaceOp(op, {resultStruct});
+        rewriter.replaceOp(
+            op, owners.localView(loc, resultStruct, llLMPtr, rewriter));
         rewriter.create<LLVM::BrOp>(loc, ValueRange{}, newBlock);
         return success();
       }
@@ -3238,7 +3332,8 @@ struct XPUGM2LMOpConversion
       if (!async)
         createMfenceLMOp(rewriter, loc);
 
-      rewriter.replaceOp(op, {resultStruct});
+      rewriter.replaceOp(
+          op, owners.localView(loc, resultStruct, llLMPtr, rewriter));
       return success();
     }
 
@@ -3254,7 +3349,8 @@ struct XPUGM2LMOpConversion
     if (!async)
       createMfenceLMOp(rewriter, loc);
 
-    rewriter.replaceOp(op, {resultStruct});
+    rewriter.replaceOp(op,
+                       owners.localView(loc, resultStruct, llLMPtr, rewriter));
     return success();
   }
 };
@@ -3385,6 +3481,8 @@ struct XPULM2GMOpConversion
                              : elemTy.getIntOrFloatBitWidth();
     Value elemBytes = i32_val(elemNbits / 8u);
     unsigned numElems = getTotalElemsPerThread(ptrTy);
+
+    guardLogicalTileDMA(rewriter, op, ptr, false);
 
     // Get base, readBytes and offsetBytes
     auto llPtrs = unpackLLElements(loc, llPtr, rewriter);
@@ -3636,6 +3734,7 @@ struct XPUGM2LMMaskOpConversion
     assert(llLMPtr && "llBufPtr should not be null.");
     auto llGMPtrs = unpackLLElements(loc, llGMPtr, rewriter);
     auto llLMPtrs = unpackLLElements(loc, llLMPtr, rewriter);
+    auto owners = guardLogicalTileDMA(rewriter, op, ptr, true);
     llvm::SmallVector<Value> llLens;
 
     Value elemBytes = i32_val(elemNbits / 8u);
@@ -3849,7 +3948,8 @@ struct XPUGM2LMMaskOpConversion
     if (!async)
       createMfenceLMOp(rewriter, loc);
 
-    rewriter.replaceOp(op, {resultStruct});
+    rewriter.replaceOp(op,
+                       owners.localView(loc, resultStruct, llLMPtr, rewriter));
     return success();
   }
 };
@@ -3909,6 +4009,8 @@ struct XPULM2GMMaskOpConversion
                              : elemTy.getIntOrFloatBitWidth();
     Value elemBytes = i32_val(elemNbits / 8u);
     unsigned numElems = getTotalElemsPerThread(ptrTy);
+
+    guardLogicalTileDMA(rewriter, op, ptr, false);
 
     // Get base, readBytes and offsetBytes
     auto llPtrs = unpackLLElements(loc, llPtr, rewriter);
