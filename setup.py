@@ -94,6 +94,9 @@ from python.build_helpers import get_base_dir, get_cmake_dir
 # flagtree setup print config
 YELLOW, NC = helper.get_console_colors()
 
+# Trident: optional third-party frontend packaged as flagtree.trident.
+TRIDENT_SETUP = helper.TridentSetup(get_base_dir())
+
 
 def is_git_repo():
     """Return True if this file resides in a git repository"""
@@ -465,6 +468,7 @@ class CMakeBuildPy(build_py):
     def run(self) -> None:
         # FlagPrism: prepare the external component tree before compiling.
         FLAGPRISM_SETUP.prepare_build_tree(self.build_lib)
+        TRIDENT_SETUP.prepare_build_tree(self.build_lib)  # Trident
         self.run_command('build_ext')
         helper.generate_backend_intrinsic_tables()
         helper.write_flagtree_backend_file()  # flagtree
@@ -475,6 +479,8 @@ class CMakeBuildPy(build_py):
         helper.write_backend_site_pth(self.build_lib)  # flagtree
         # FlagPrism: finalize external component packaging after build_py.
         FLAGPRISM_SETUP.finalize_build_tree(self.build_lib)
+        # Trident: add the native build results next to the packaged sources.
+        TRIDENT_SETUP.finalize_build_tree(self.build_lib)
         helper.finalize_backend_build_tree(self.build_lib)
         return ret
 
@@ -615,7 +621,19 @@ class CMakeBuild(build_ext):
             "TRITON_BUILD_WITH_CCACHE",
             "TRITON_PARALLEL_LINK_JOBS",
         ]
+        # Trident: its build runs as a separate CMake project with its own
+        # LLVM tree and compilers; these select them (see cmake/FlagTreeOptions.cmake).
+        trident_passthrough_args = [
+            "TRIDENT_LLVM_SYSPATH",
+            "TRIDENT_MLIR_ROOT",
+            "TRIDENT_C_COMPILER",
+            "TRIDENT_CXX_COMPILER",
+        ]
         cmake_args += [f"-D{option}={os.getenv(option)}" for option in passthrough_args if option in os.environ]
+        if TRIDENT_SETUP.enabled:
+            cmake_args += [
+                f"-D{option}={os.getenv(option)}" for option in trident_passthrough_args if option in os.environ
+            ]
 
         if check_env_flag("TRITON_BUILD_PROTON", "ON"):  # Default ON
             cmake_args += self.get_proton_cmake_args()
@@ -626,6 +644,7 @@ class CMakeBuild(build_ext):
         # end FlagPrism
         cmake_args += FLAGPRISM_SETUP.cmake_args(self.build_lib)  # FlagPrism
         cmake_args += FLAGPRISM_SETUP.dependency_cmake_args(self)  # FlagPrism
+        cmake_args += TRIDENT_SETUP.cmake_args(self.build_lib)  # Trident
 
         cmake_args += helper.customize_gluon_cmake_args()
 
@@ -735,15 +754,27 @@ def download_and_copy_dependencies():
 # backends = [*BackendInstaller.copy(["nvidia", "amd"]), *BackendInstaller.copy_externals()]
 backends = helper.init_backends(BackendInstaller)  # flagtree
 
+# Packages of the flagtree namespace. Trident's packages are left to
+# TRIDENT_SETUP: they live behind a source link, and the native build results
+# linked there by editable builds must not be discovered as packages.
+_FLAGTREE_PACKAGES = ["flagtree", "flagtree.*"]
+TRIDENT_PACKAGES = ["flagtree.trident", "flagtree.trident.*"]
+
 
 def get_package_dirs():
     yield ("", "python")
     yield ("triton.experimental.tle.raw.include", "third_party/tle/raw_headers")
     # FlagPrism: keep top-level packages anchored to the main Python tree when
     # a backend overrides the default package root.
-    for package in find_packages(where="python", include=["flagtree", "flagtree.*"]):
+    for package in find_packages(where="python", include=_FLAGTREE_PACKAGES, exclude=TRIDENT_PACKAGES):
         yield (package, os.path.join("python", package.replace(".", os.sep)))
     yield from FLAGPRISM_SETUP.package_dirs()  # FlagPrism
+    # Trident: its packages are enumerated through the source link explicitly.
+    # The lookup above leaves them out: it follows links, and an editable build
+    # links the native build results (``core``, ``ffi``, ``lib``) into the
+    # source package, where it would pick up the generated modules below them
+    # as if they were sources.
+    yield from TRIDENT_SETUP.package_dirs()
 
     # flagtree backend specialization
     yield from helper.SpecPackageHelper.get_spec_packages()
@@ -776,8 +807,9 @@ def get_package_dirs():
 def get_packages():
     # flagtree backend specialization: add excluded packages
     # FlagPrism: package the canonical host gateway and registered components.
-    yield from find_packages(where="python", include=["flagtree", "flagtree.*"])
+    yield from find_packages(where="python", include=_FLAGTREE_PACKAGES, exclude=TRIDENT_PACKAGES)
     yield from FLAGPRISM_SETUP.packages()  # FlagPrism
+    yield from TRIDENT_SETUP.packages()  # Trident
     yield from helper.get_spec_packages()
     yield "triton.experimental.tle.raw.include"
     yield "triton.experimental.tle.raw.include.tle_raw"
@@ -909,6 +941,9 @@ def get_entry_points():
             "proton = triton.profiler.proton:main",
         ]
     entry_points["triton.backends"] = [f"{b.name} = triton.backends.{b.name}" for b in backends]
+    # Trident: appended last, after the entries above replaced the list wholesale.
+    if trident_scripts := TRIDENT_SETUP.console_scripts():
+        entry_points.setdefault("console_scripts", []).extend(trident_scripts)
     return entry_points
 
 
@@ -968,10 +1003,15 @@ setup(
     install_requires=[
         "importlib-metadata; python_version < '3.10'",
     ],
-    packages=list(get_packages()),
+    # Duplicates arise for optional components that the generic lookup above
+    # already found through a source link (Trident); keep the first occurrence.
+    packages=list(dict.fromkeys(get_packages())),
+    # A later entry wins; the component's own mapping is yielded last.
     package_dir=dict(get_package_dirs()),
     package_data=helper.get_package_data(backends),  # flagtree
-    exclude_package_data=helper.get_excluded_package_data(),  # flagtree
+    # Trident: its sources sit below "flagtree" as a tracked link; the package
+    # data mechanism would ship them even when Trident is not among the packages.
+    exclude_package_data=helper.get_excluded_package_data() | TRIDENT_SETUP.excluded_package_data(),  # flagtree
     entry_points=get_entry_points(),
     include_package_data=True,
     ext_modules=[CMakeExtension("triton", "triton/_C/")],

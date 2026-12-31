@@ -229,6 +229,192 @@ macro(flagtree_add_flagprism_components)
 endmacro()
 
 
+# Trident: configure the optional third-party frontend (packaged as
+# flagtree.trident). Call after TRITON_BUILD_PYTHON_MODULE is defined: the
+# Python bindings are the only deliverable of the integration.
+#
+# Like the FlagPrism macros above, the body is wrapped in if()/endif() rather
+# than guarded by return(): returning from a macro leaves the including file,
+# which here is the top-level CMakeLists.txt.
+macro(flagtree_configure_trident)
+  option(TRITON_BUILD_TRIDENT "Build the external Trident frontend" OFF)
+
+  if(TRITON_BUILD_TRIDENT)
+    # Trident ships its runtime for these backends only.
+    if(FLAGTREE_BACKEND AND NOT FLAGTREE_BACKEND MATCHES "^(nvidia|hcu)$")
+      message(FATAL_ERROR
+        "TRITON_BUILD_TRIDENT is only supported when FLAGTREE_BACKEND is nvidia or hcu.")
+    endif()
+    if(NOT TRITON_BUILD_PYTHON_MODULE)
+      message(FATAL_ERROR
+        "TRITON_BUILD_TRIDENT requires TRITON_BUILD_PYTHON_MODULE: Trident is delivered as a Python package.")
+    endif()
+    # Trident's own CMake files require this version.
+    if(CMAKE_VERSION VERSION_LESS 3.29)
+      message(FATAL_ERROR "TRITON_BUILD_TRIDENT requires CMake >= 3.29 (found ${CMAKE_VERSION}).")
+    endif()
+
+    if(NOT TRIDENT_SOURCE_DIR)
+      set(TRIDENT_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/Trident")
+    endif()
+    # Resolve a relative path against the FlagTree source root.
+    get_filename_component(TRIDENT_SOURCE_DIR "${TRIDENT_SOURCE_DIR}" ABSOLUTE
+                           BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+    if(NOT EXISTS "${TRIDENT_SOURCE_DIR}/CMakeLists.txt")
+      message(FATAL_ERROR
+        "Trident source is missing at ${TRIDENT_SOURCE_DIR}. Run the Python package build to download "
+        "third-party dependencies, or set TRIDENT_SOURCE_DIR to a Trident checkout.")
+    endif()
+    if(NOT TRIDENT_PYTHON_PACKAGE_PREFIX)
+      set(TRIDENT_PYTHON_PACKAGE_PREFIX "flagtree.trident")
+    endif()
+
+    # Where the separate Trident build and its results live. Trident's install
+    # rules put core, ffi and lib directly below the install prefix.
+    set(TRIDENT_BINARY_DIR "${CMAKE_BINARY_DIR}/third_party/Trident")
+    set(TRIDENT_INSTALL_DIR "${TRIDENT_BINARY_DIR}/install")
+    # The Python packaging step reads the install location from this file
+    # instead of deriving it itself, so the location is defined here only.
+    set(TRIDENT_INSTALL_DIR_FILE "${CMAKE_BINARY_DIR}/trident-install-dir.txt")
+
+    # LLVM/MLIR for Trident. Trident no longer builds LLVM itself, so it must
+    # be pointed at an installation. TRIDENT_MLIR_ROOT / TRIDENT_LLVM_SYSPATH
+    # select one explicitly; without them Trident uses the tree FlagTree uses.
+    # FlagTree's location is exported by setup.py in the environment
+    # (LLVM_SYSPATH), it is not a CMake variable here.
+    if(NOT TRIDENT_MLIR_ROOT)
+      if(TRIDENT_LLVM_SYSPATH)
+        set(TRIDENT_MLIR_ROOT "${TRIDENT_LLVM_SYSPATH}")
+      elseif(DEFINED ENV{LLVM_SYSPATH} AND NOT "$ENV{LLVM_SYSPATH}" STREQUAL "")
+        set(TRIDENT_MLIR_ROOT "$ENV{LLVM_SYSPATH}")
+        set(TRIDENT_MLIR_ROOT_FROM_FLAGTREE TRUE)
+      endif()
+    endif()
+
+    message(STATUS "Trident: source ${TRIDENT_SOURCE_DIR}")
+    message(STATUS "Trident: build ${TRIDENT_BINARY_DIR}")
+    if(TRIDENT_MLIR_ROOT)
+      if(TRIDENT_MLIR_ROOT_FROM_FLAGTREE)
+        message(STATUS "Trident: LLVM/MLIR ${TRIDENT_MLIR_ROOT} (FlagTree's; override with TRIDENT_MLIR_ROOT)")
+      else()
+        message(STATUS "Trident: LLVM/MLIR ${TRIDENT_MLIR_ROOT}")
+      endif()
+    else()
+      message(STATUS "Trident: LLVM/MLIR is selected by Trident's own CMake (TRIDENT_MLIR_ROOT unset)")
+    endif()
+  endif()
+endmacro()
+
+# Trident: build Trident as a separate CMake project.
+#
+# Trident is not added with add_subdirectory(): it has its own MLIR Python
+# bindings and may use a different LLVM/MLIR tree than FlagTree. Configuring it
+# in FlagTree's process would let one project resolve the other's packages,
+# include paths or compile definitions. A separate cmake process keeps the two
+# apart.
+#
+# The Python package build exports FlagTree's LLVM location in the environment
+# (LLVM_SYSPATH, LLVM_INCLUDE_DIRS, LLVM_LIBRARY_DIR). Trident's top-level
+# CMake reads LLVM_SYSPATH, and LLVM_INCLUDE_DIRS / LLVM_LIBRARY_DIR are what
+# find_package(MLIR) sets, so they are unset for Trident's configure and build
+# steps. The tree Trident is to use is passed explicitly as TRIDENT_MLIR_ROOT
+# instead (see flagtree_configure_trident).
+macro(flagtree_add_trident_components)
+  if(TRITON_BUILD_TRIDENT)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+
+    set(_trident_env
+      "${CMAKE_COMMAND}" -E env
+        --unset=LLVM_SYSPATH --unset=LLVM_INCLUDE_DIRS --unset=LLVM_LIBRARY_DIR)
+
+    # FlagTree's build types carry its own flag sets, which Trident's CMake
+    # files do not define; Trident gets the standard type of the same intent.
+    string(TOUPPER "${CMAKE_BUILD_TYPE}" _trident_flagtree_build_type)
+    if(_trident_flagtree_build_type MATCHES "DEBUG")
+      set(_trident_build_type "Debug")
+    elseif(_trident_flagtree_build_type MATCHES "RELWITHDEBINFO")
+      set(_trident_build_type "RelWithDebInfo")
+    else()
+      set(_trident_build_type "Release")
+    endif()
+
+    # Compilers. By default Trident is built with the compilers selected for
+    # the build as a whole, CC and CXX, which is what backends whose FlagTree
+    # and Trident builds share a compiler rely on. A backend whose FlagTree
+    # build needs a different compiler than its Trident build (NVIDIA: FlagTree
+    # is built with GCC, Trident with Clang) sets TRIDENT_C_COMPILER and
+    # TRIDENT_CXX_COMPILER for Trident alone. Without any of these, the
+    # compilers FlagTree ended up using are taken.
+    if(NOT TRIDENT_C_COMPILER)
+      if(DEFINED ENV{CC} AND NOT "$ENV{CC}" STREQUAL "")
+        set(TRIDENT_C_COMPILER "$ENV{CC}")
+      else()
+        set(TRIDENT_C_COMPILER "${CMAKE_C_COMPILER}")
+      endif()
+    endif()
+    if(NOT TRIDENT_CXX_COMPILER)
+      if(DEFINED ENV{CXX} AND NOT "$ENV{CXX}" STREQUAL "")
+        set(TRIDENT_CXX_COMPILER "$ENV{CXX}")
+      else()
+        set(TRIDENT_CXX_COMPILER "${CMAKE_CXX_COMPILER}")
+      endif()
+    endif()
+
+    set(_trident_cmake_args
+      "-G${CMAKE_GENERATOR}"
+      "-DCMAKE_BUILD_TYPE=${_trident_build_type}"
+      "-DCMAKE_C_COMPILER=${TRIDENT_C_COMPILER}"
+      "-DCMAKE_CXX_COMPILER=${TRIDENT_CXX_COMPILER}"
+      "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON"
+      "-DPython3_EXECUTABLE:FILEPATH=${Python3_EXECUTABLE}"
+      "-DPython_EXECUTABLE:FILEPATH=${Python3_EXECUTABLE}"
+      "-DTRIDENT_PYTHON_PACKAGE_PREFIX=${TRIDENT_PYTHON_PACKAGE_PREFIX}")
+    # The backend, as a CMake variable as well as through the environment:
+    # Trident's CMake decides the HCU runtime on it, and a manual cmake run
+    # that only passes -DFLAGTREE_BACKEND would otherwise leave Trident on CUDA.
+    if(FLAGTREE_BACKEND)
+      list(APPEND _trident_cmake_args "-DFLAGTREE_BACKEND=${FLAGTREE_BACKEND}")
+    endif()
+    if(CMAKE_GENERATOR STREQUAL "Ninja" AND CMAKE_MAKE_PROGRAM)
+      list(APPEND _trident_cmake_args "-DCMAKE_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}")
+    endif()
+    if(TRIDENT_MLIR_ROOT)
+      list(APPEND _trident_cmake_args "-DTRIDENT_MLIR_ROOT=${TRIDENT_MLIR_ROOT}")
+    endif()
+    if(CMAKE_C_COMPILER_LAUNCHER)
+      list(APPEND _trident_cmake_args "-DCMAKE_C_COMPILER_LAUNCHER=${CMAKE_C_COMPILER_LAUNCHER}")
+    endif()
+    if(CMAKE_CXX_COMPILER_LAUNCHER)
+      list(APPEND _trident_cmake_args "-DCMAKE_CXX_COMPILER_LAUNCHER=${CMAKE_CXX_COMPILER_LAUNCHER}")
+    endif()
+
+    # Configuring runs on every build, so that changes to Trident's CMake files
+    # are picked up like in any other CMake project. The target is not part of
+    # "all" on its own: the Python module is made to depend on it once that
+    # target exists (see flagtree_add_trident_dependency), because the module's
+    # package needs the results installed.
+    add_custom_target(trident
+      COMMAND ${_trident_env} "${CMAKE_COMMAND}" -S "${TRIDENT_SOURCE_DIR}" -B "${TRIDENT_BINARY_DIR}"
+              ${_trident_cmake_args}
+      COMMAND ${_trident_env} "${CMAKE_COMMAND}" --build "${TRIDENT_BINARY_DIR}"
+              --config ${_trident_build_type} --parallel
+      COMMAND ${_trident_env} "${CMAKE_COMMAND}" --install "${TRIDENT_BINARY_DIR}"
+              --prefix "${TRIDENT_INSTALL_DIR}" --config ${_trident_build_type}
+      COMMAND ${CMAKE_COMMAND} -E echo "${TRIDENT_INSTALL_DIR}" > "${TRIDENT_INSTALL_DIR_FILE}"
+      COMMENT "Building Trident (separate CMake project)"
+      VERBATIM USES_TERMINAL)
+  endif()
+endmacro()
+
+# Trident: build Trident before the Python module.
+# Call after the "triton" target has been created.
+macro(flagtree_add_trident_dependency)
+  if(TRITON_BUILD_TRIDENT)
+    add_dependencies(triton trident)
+  endif()
+endmacro()
+
+
 macro(flagtree_configure_codegen_backends)
   if(FLAGTREE_BACKEND MATCHES "^(metax|spacemit)$")
     list(APPEND TRITON_CODEGEN_BACKENDS "nvidia")

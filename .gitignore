@@ -172,6 +172,10 @@ third_party/tsingmicro/backend/bin/
 third_party/tsingmicro/backend/lib/
 third_party/flir
 /third_party/flagmega/
+# Trident is fetched as a third-party checkout; its Python sources reach the
+# package through the python/flagtree/trident link, which is tracked.
+# No trailing slash: the checkout may also be a link to a directory.
+third_party/Trident
 tsingmicro_launch.log
 python/tsingmicro_launch.log
 
