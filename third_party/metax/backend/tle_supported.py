@@ -2,9 +2,9 @@ from triton._common_ir import ENABLED as COMMON_IR_ENABLED
 
 TLE_SUPPORTED_PRIMITIVES = [
     ## TLE-Lite
-    "range",
     "extract_tile",
     "insert_tile",
+    "range",
 
     ## TLE-Struct GPU
     "gpu.alloc",

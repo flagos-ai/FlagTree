@@ -1036,7 +1036,7 @@ class MUSABackend(BaseBackend):
         refine_ints = self._uses_device_descriptor(jit_function)
         refined = list(specialization)
         for idx, (param, arg) in enumerate(zip(params, bound_args.values())):
-            if param.do_not_specialize:
+            if param.do_not_specialize or param.is_constexpr:
                 continue
             ty, key = refined[idx]
             refined[idx] = (
