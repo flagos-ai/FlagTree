@@ -572,6 +572,12 @@ def make_launcher(signature, metadata):
     ewtable = metadata.ewtable
     tensor_args = metadata.tensor_args
     kernel_name = metadata.name
+    # Cluster lowering partitions each tile across core_num cores. Launching
+    # additional cores can write beyond the last tile. SDNN has its own grid.
+    nclusters, max_cores = get_xpu_spec(xpu_arch, is_sdnn)
+    ncores = max_cores if is_sdnn else getattr(metadata, "core_num", max_cores)
+    if not isinstance(ncores, int) or not 1 <= ncores <= max_cores:
+        raise ValueError(f"Invalid core_num {ncores!r} for XPU{xpu_arch} (maximum {max_cores})")
 
     # The launcher receives only flattened runtime parameters. Grid dimensions
     # appended by LoopGrid are injected separately by xpuLaunchKernel.
@@ -774,8 +780,8 @@ int xpuLaunchKernel(const char *kernel_name, void *func, int gridX, int gridY, i
 static void _launch(int gridX, int gridY, int gridZ, int clusterDimX, int clusterDimY, int clusterDimZ, XPUStream stream, XPUFunc function{", " + arg_decls if len(arg_decls) > 0 else ""}) {{
   if (gridX*gridY*gridZ > 0) {{
     // printf("gridX: %d, gridY: %d, gridZ: %d\\n", gridX, gridY, gridZ);
-    int nclusters = {get_xpu_spec(xpu_arch, is_sdnn)[0]};
-    int ncores = {get_xpu_spec(xpu_arch, is_sdnn)[1]};
+    int nclusters = {nclusters};
+    int ncores = {ncores};
     int64_t kernel_params[][5] = {generate_kernel_params(signature, constants)};
     int64_t kernel_consts[][3] = {generate_const_params(constants)};
     void *extra_data[] = {{ {"&ewtable[0]" if ewtable else "nullptr"} }};
@@ -1083,6 +1089,8 @@ class FlatLauncherCache:
 
 
 class XPUDriver(GPUDriver):
+    # Cluster launches honor the same core count used by tile lowering.
+    supports_cluster_core_num = True
 
     make_flat_launcher = staticmethod(make_flat_launcher)
 
