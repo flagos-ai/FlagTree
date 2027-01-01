@@ -7,6 +7,7 @@
 #include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/Dominance.h"
 #include "mlir/IR/Verifier.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Support/LLVM.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonXPU/IR/Dialect.h"
@@ -5502,6 +5503,54 @@ struct TritonXPULegalizePass
     if (!sliceable) {
       signalPassFailure();
       return;
+    }
+
+    // An address calculation shared by two transfers can join them in one
+    // slicing tree. A distributed barrier has no SSA result, so the tree
+    // normally leaves it behind when moving both transfers to the last
+    // store. Keep an intervening barrier in program order for a single
+    // slice. Repeating it per slice would change the collective count.
+    llvm::SmallPtrSet<Block *, 4> barrierBlocks;
+    m.walk([&](DistributedBarrierOp op) {
+      barrierBlocks.insert(op->getBlock());
+    });
+    for (auto &tree : opTrees) {
+      auto &ops = tree.slicingOps_;
+      if (ops.empty() || !barrierBlocks.contains(ops[0]->getBlock()))
+        continue;
+      // Slicing operations are sorted in reverse order within one block.
+      Operation *first = nullptr;
+      for (Operation *op : ops) {
+        // A source loop is moved as a unit, including its DMA operations.
+        if (op->walk([](Operation *nested) {
+                if (isa<GM2LMOp, GM2LMMaskOp, LM2GMOp, LM2GMMaskOp>(nested))
+                  return WalkResult::interrupt();
+                return WalkResult::advance();
+              }).wasInterrupted())
+          first = op;
+      }
+      if (!first)
+        continue;
+      SmallVector<Operation *> barriers;
+      bool otherEffects = false;
+      for (Operation *op = first; op != ops[0]; op = op->getNextNode()) {
+        if (ops.contains(op))
+          continue;
+        if (isa<DistributedBarrierOp>(op))
+          barriers.push_back(op);
+        else if (!isMemoryEffectFree(op))
+          otherEffects = true;
+      }
+      if (barriers.empty())
+        continue;
+      if (tree.iterCount_[0] != 1 || otherEffects) {
+        barriers.front()->emitError(
+            "cannot preserve a distributed barrier across multiple slices "
+            "or interleaved effects in one transfer tree");
+        return signalPassFailure();
+      }
+      ops.insert(barriers.begin(), barriers.end());
+      ops = sortOpTreeBwd(ops);
     }
 
     // Per-tree lowering: wrap each tree in a scf.for slicing loop.
