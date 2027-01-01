@@ -13,6 +13,7 @@ from ..tools.disasm import get_sass
 from pathlib import Path
 import re
 import functools
+import tempfile
 import os
 import time
 import copy
@@ -90,6 +91,7 @@ class IRSource:
 
     def __init__(self, path, context, backend):
         self.path = path
+        self._consumed = False
         self.backend = backend
         path = Path(path)
         self.ext = path.suffix[1:]
@@ -118,8 +120,19 @@ class IRSource:
         return hashlib.sha256(self.src.encode("utf-8")).hexdigest()
 
     def make_ir(self, target: GPUTarget, options, codegen_fns, module_map, context):
-        self.module.context = context
-        return self.module
+        # The XPU stack-budget loop can lower this source more than once.
+        # Passes mutate the module in place. A retry must start from the same
+        # text that was hashed, even if the original file no longer exists.
+        if self._consumed:
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / Path(self.path).name
+                path.write_text(self.src)
+                module = ir.parse_mlir_module(str(path), context)
+        else:
+            self._consumed = True
+            module = self.module
+        module.context = context
+        return module
 
     def parse_options(self):
         # Backends that select a whole pipeline from is_sdnn have
@@ -457,9 +470,9 @@ def compile(src, target=None, options=None, _env_vars=None):
                                            "tle.gpu.alloc shape / block). Set "
                                            "TRITONXPU_TILE_REPORT=1 for the compiler-side "
                                            "breakdown.")
-                    if metadata["buffer_size_limit"] == 16:
+                    if metadata["buffer_size_limit"] <= 16:
                         raise RuntimeError("Failed to tune buffer size.")
-                    metadata["buffer_size_limit"] = metadata["buffer_size_limit"] // 2
+                    metadata["buffer_size_limit"] = max(16, metadata["buffer_size_limit"] // 2)
                     module = src.make_ir(target, options, codegen_fns, module_map, context)
                 else:
                     module = cur_module
