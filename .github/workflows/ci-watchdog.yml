@@ -590,7 +590,7 @@ jobs:
         id: contact
         if: ${{ steps.settled.outputs.proceed == 'true' && (steps.author.outputs.logins != '' || steps.author.outputs.admins == 'true') }}
         continue-on-error: true
-        uses: flagos-ai/FlagTree/.github/actions/lookup-feishu-contact@main
+        uses: flagos-ai/FlagTree/.github/actions/lookup-feishu-contact@0a693afae9600d30e6a6f3f2a3e9e27d4ab9e53d # main
         with:
           login: ${{ steps.author.outputs.logins }}
           admins: ${{ steps.author.outputs.admins }}
@@ -609,7 +609,7 @@ jobs:
       - name: Notify them
         if: ${{ steps.contact.outputs.open-ids != '' }}
         continue-on-error: true
-        uses: flagos-ai/FlagTree/.github/actions/notify-feishu@main
+        uses: flagos-ai/FlagTree/.github/actions/notify-feishu@0a693afae9600d30e6a6f3f2a3e9e27d4ab9e53d # main
         with:
           open-id: ${{ steps.contact.outputs.open-ids }}
           title: "CI failed: ${{ github.event.workflow_run.name }}"

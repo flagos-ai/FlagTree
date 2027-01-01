@@ -73,14 +73,14 @@ jobs:
           env | grep -E '^(http_proxy|https_proxy|all_proxy|no_proxy)=' >> "$GITHUB_ENV" || true
 
       - name: Smart Checkout
-        uses: flagos-ai/FlagTree/.github/actions/smart-checkout@main
+        uses: flagos-ai/FlagTree/.github/actions/smart-checkout@0a693afae9600d30e6a6f3f2a3e9e27d4ab9e53d # main
         with:
           checkout_version: 'v6'
 
       - name: Check if backend-relevant files changed
         id: check_backend
         if: ${{ github.event_name != 'schedule' && github.event_name != 'workflow_dispatch' }}
-        uses: flagos-ai/FlagTree/.github/actions/check-backend-changed@main
+        uses: flagos-ai/FlagTree/.github/actions/check-backend-changed@0a693afae9600d30e6a6f3f2a3e9e27d4ab9e53d # main
         with:
           backend: ${{ inputs.backend }}
 
@@ -112,7 +112,7 @@ jobs:
 
       - name: Cleanup FlagTree Environment
         if: ${{ steps.gate.outputs.run == 'true' }}
-        uses: flagos-ai/FlagTree/.github/actions/cleanup-flagtree-env@main
+        uses: flagos-ai/FlagTree/.github/actions/cleanup-flagtree-env@0a693afae9600d30e6a6f3f2a3e9e27d4ab9e53d # main
 
       - name: Build FlagTree and install FlagMega
         if: ${{ steps.gate.outputs.run == 'true' }}
@@ -141,7 +141,7 @@ jobs:
 
       - name: Clear cache if ClearCache label present
         if: ${{ steps.gate.outputs.run == 'true' }}
-        uses: flagos-ai/FlagTree/.github/actions/clear-cache-if-labeled@main
+        uses: flagos-ai/FlagTree/.github/actions/clear-cache-if-labeled@0a693afae9600d30e6a6f3f2a3e9e27d4ab9e53d # main
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           backend: ${{ inputs.backend }}
