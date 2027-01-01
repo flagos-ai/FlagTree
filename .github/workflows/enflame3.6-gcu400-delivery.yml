@@ -104,7 +104,7 @@ jobs:
           env | grep -E '^(http_proxy|https_proxy|all_proxy|no_proxy)=' >> $GITHUB_ENV || true
 
       - name: Smart Checkout
-        uses: flagos-ai/FlagTree/.github/actions/smart-checkout@main
+        uses: flagos-ai/FlagTree/.github/actions/smart-checkout@0a693afae9600d30e6a6f3f2a3e9e27d4ab9e53d # main
         with:
           checkout_version: 'v6'
 

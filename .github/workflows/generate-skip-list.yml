@@ -312,7 +312,7 @@ jobs:
       contents: write
       pull-requests: write
       actions: read
-    uses: flagos-ai/FlagTree/.github/workflows/template-generate-skip-list.yml@main
+    uses: flagos-ai/FlagTree/.github/workflows/template-generate-skip-list.yml@0a693afae9600d30e6a6f3f2a3e9e27d4ab9e53d # main
     with:
       backend-map: ${{ needs.backend-map.outputs.map }}
       BACKENDS: ${{ inputs.BACKENDS }}

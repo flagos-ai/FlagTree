@@ -138,20 +138,20 @@ jobs:
           fi
 
       - name: Smart Checkout
-        uses: flagos-ai/FlagTree/.github/actions/smart-checkout@main
+        uses: flagos-ai/FlagTree/.github/actions/smart-checkout@0a693afae9600d30e6a6f3f2a3e9e27d4ab9e53d # main
         with:
           checkout_version: 'v6'
 
       - name: Check if backend-relevant files changed
         id: check_backend
         if: success()
-        uses: flagos-ai/FlagTree/.github/actions/check-backend-changed@main
+        uses: flagos-ai/FlagTree/.github/actions/check-backend-changed@0a693afae9600d30e6a6f3f2a3e9e27d4ab9e53d # main
         with:
           backend: ${{ inputs.backend }}
 
       - name: Cleanup FlagTree Environment
         if: ${{ success() && steps.check_backend.outputs.should_skip != 'true' }}
-        uses: flagos-ai/FlagTree/.github/actions/cleanup-flagtree-env@main
+        uses: flagos-ai/FlagTree/.github/actions/cleanup-flagtree-env@0a693afae9600d30e6a6f3f2a3e9e27d4ab9e53d # main
 
       - name: Build FlagTree
         id: build
@@ -162,7 +162,7 @@ jobs:
 
       - name: Clone FlagGems Repo
         if: ${{ success() && steps.check_backend.outputs.should_skip != 'true' }}
-        uses: flagos-ai/FlagTree/.github/actions/git-clone-retry@main
+        uses: flagos-ai/FlagTree/.github/actions/git-clone-retry@0a693afae9600d30e6a6f3f2a3e9e27d4ab9e53d # main
         with:
           repo-url: 'https://github.com/flagos-ai/FlagGems.git'
           ref: ${{ inputs.flaggems-tag }}
@@ -171,7 +171,7 @@ jobs:
       - name: Clear cache if ClearCache label present
         id: clear_cache
         if: ${{ success() && steps.check_backend.outputs.should_skip != 'true' }}
-        uses: flagos-ai/FlagTree/.github/actions/clear-cache-if-labeled@main
+        uses: flagos-ai/FlagTree/.github/actions/clear-cache-if-labeled@0a693afae9600d30e6a6f3f2a3e9e27d4ab9e53d # main
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           backend: ${{ inputs.backend }}
@@ -179,7 +179,7 @@ jobs:
       - name: Run FlagGems Test
         id: run-flaggems-test
         if: ${{ success() && steps.check_backend.outputs.should_skip != 'true' }}
-        uses: flagos-ai/FlagTree/.github/actions/run-flaggems-test@main
+        uses: flagos-ai/FlagTree/.github/actions/run-flaggems-test@0a693afae9600d30e6a6f3f2a3e9e27d4ab9e53d # main
         with:
           flaggems-path: '${{ steps.setup.outputs.FLAGGEMS_REPO_DIR }}/FlagGems'
           gpus: '${{ steps.setup.outputs.gpus }}'
@@ -218,7 +218,7 @@ jobs:
       - name: Compare with Baseline
         id: compare-baseline
         if: ${{ success() && steps.check_backend.outputs.should_skip != 'true' }}
-        uses: flagos-ai/FlagTree/.github/actions/compare-flaggems-test@main
+        uses: flagos-ai/FlagTree/.github/actions/compare-flaggems-test@0a693afae9600d30e6a6f3f2a3e9e27d4ab9e53d # main
         with:
           baseline-dir: '${{ steps.setup.outputs.best_dir }}'
           candidate-dir: '${{ steps.run-flaggems-test.outputs.test-output-dir }}'
@@ -230,7 +230,7 @@ jobs:
         id: collect
         if: ${{ always() && steps.check_backend.outputs.should_skip != 'true' }}
         continue-on-error: true
-        uses: flagos-ai/FlagTree/.github/actions/collect-gems-record@main
+        uses: flagos-ai/FlagTree/.github/actions/collect-gems-record@0a693afae9600d30e6a6f3f2a3e9e27d4ab9e53d # main
         with:
           output-dir: ${{ steps.run-flaggems-test.outputs.test-output-dir }}
           baseline-dir: ${{ steps.setup.outputs.best_dir }}
@@ -257,7 +257,7 @@ jobs:
       - name: Report Record to Feishu
         if: ${{ always() && steps.collect.outputs.record-file != '' }}
         continue-on-error: true
-        uses: flagos-ai/FlagTree/.github/actions/report-feishu@main
+        uses: flagos-ai/FlagTree/.github/actions/report-feishu@0a693afae9600d30e6a6f3f2a3e9e27d4ab9e53d # main
         with:
           record: ${{ steps.collect.outputs.record-file }}
           table-name: ${{ steps.collect.outputs.table-name }}
@@ -272,7 +272,7 @@ jobs:
       - name: Notify Feishu Chat
         if: ${{ always() && steps.collect.outputs.notification-file != '' }}
         continue-on-error: true
-        uses: flagos-ai/FlagTree/.github/actions/notify-feishu@main
+        uses: flagos-ai/FlagTree/.github/actions/notify-feishu@0a693afae9600d30e6a6f3f2a3e9e27d4ab9e53d # main
         with:
           notification: ${{ steps.collect.outputs.notification-file }}
           chat-id: ${{ secrets.FLAGTREE_FLAGGEMS_CICD_FEISHU_CHAT_ID }}
@@ -286,7 +286,7 @@ jobs:
       # ------------------------------------------------------------------
       - name: Clone FlagGems-vllm Repo
         if: ${{ !cancelled() && inputs.flaggems-vllm-tag != '' && steps.check_backend.outputs.should_skip != 'true' && steps.build.outcome == 'success' }}
-        uses: flagos-ai/FlagTree/.github/actions/git-clone-retry@main
+        uses: flagos-ai/FlagTree/.github/actions/git-clone-retry@0a693afae9600d30e6a6f3f2a3e9e27d4ab9e53d # main
         with:
           repo-url: 'https://github.com/flagos-ai/FlagGems-vllm.git'
           ref: ${{ inputs.flaggems-vllm-tag }}
@@ -295,7 +295,7 @@ jobs:
       - name: Run FlagGems-vllm Test
         id: run-vllm-test
         if: ${{ !cancelled() && inputs.flaggems-vllm-tag != '' && steps.check_backend.outputs.should_skip != 'true' && steps.build.outcome == 'success' }}
-        uses: flagos-ai/FlagTree/.github/actions/run-flaggems-test@main
+        uses: flagos-ai/FlagTree/.github/actions/run-flaggems-test@0a693afae9600d30e6a6f3f2a3e9e27d4ab9e53d # main
         with:
           flaggems-path: '${{ steps.setup.outputs.VLLM_REPO_DIR }}/FlagGems-vllm'
           gpus: '${{ steps.setup.outputs.gpus }}'
@@ -337,7 +337,7 @@ jobs:
       - name: Compare FlagGems-vllm with Baseline
         id: compare-vllm-baseline
         if: ${{ !cancelled() && steps.run-vllm-test.outcome == 'success' }}
-        uses: flagos-ai/FlagTree/.github/actions/compare-flaggems-test@main
+        uses: flagos-ai/FlagTree/.github/actions/compare-flaggems-test@0a693afae9600d30e6a6f3f2a3e9e27d4ab9e53d # main
         with:
           baseline-dir: '${{ steps.setup.outputs.vllm_best_dir }}'
           candidate-dir: '${{ steps.run-vllm-test.outputs.test-output-dir }}'
@@ -347,7 +347,7 @@ jobs:
         id: collect-vllm
         if: ${{ always() && inputs.flaggems-vllm-tag != '' && steps.check_backend.outputs.should_skip != 'true' }}
         continue-on-error: true
-        uses: flagos-ai/FlagTree/.github/actions/collect-gems-record@main
+        uses: flagos-ai/FlagTree/.github/actions/collect-gems-record@0a693afae9600d30e6a6f3f2a3e9e27d4ab9e53d # main
         with:
           output-dir: ${{ steps.run-vllm-test.outputs.test-output-dir }}
           baseline-dir: ${{ steps.setup.outputs.vllm_best_dir }}
@@ -373,7 +373,7 @@ jobs:
       - name: Report FlagGems-vllm Record to Feishu
         if: ${{ always() && steps.collect-vllm.outputs.record-file != '' }}
         continue-on-error: true
-        uses: flagos-ai/FlagTree/.github/actions/report-feishu@main
+        uses: flagos-ai/FlagTree/.github/actions/report-feishu@0a693afae9600d30e6a6f3f2a3e9e27d4ab9e53d # main
         with:
           record: ${{ steps.collect-vllm.outputs.record-file }}
           table-name: ${{ steps.collect-vllm.outputs.table-name }}
@@ -386,7 +386,7 @@ jobs:
       - name: Notify Feishu Chat (FlagGems-vllm)
         if: ${{ always() && steps.collect-vllm.outputs.notification-file != '' }}
         continue-on-error: true
-        uses: flagos-ai/FlagTree/.github/actions/notify-feishu@main
+        uses: flagos-ai/FlagTree/.github/actions/notify-feishu@0a693afae9600d30e6a6f3f2a3e9e27d4ab9e53d # main
         with:
           notification: ${{ steps.collect-vllm.outputs.notification-file }}
           chat-id: ${{ secrets.FLAGTREE_FLAGGEMS_CICD_FEISHU_CHAT_ID }}

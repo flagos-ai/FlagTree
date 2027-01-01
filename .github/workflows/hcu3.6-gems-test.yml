@@ -44,7 +44,7 @@ jobs:
       matrix:
         runner: [hcu3.6, hcu3.6-bw1100]
     if: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft == false }}
-    uses: flagos-ai/FlagTree/.github/workflows/template-gems-test.yml@main
+    uses: flagos-ai/FlagTree/.github/workflows/template-gems-test.yml@0a693afae9600d30e6a6f3f2a3e9e27d4ab9e53d # main
     with:
       runner: ${{ matrix.runner }}
       variant: ${{ matrix.runner }}
