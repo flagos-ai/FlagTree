@@ -214,6 +214,32 @@ struct TritonXPUCoreTilingPass
     if (!getTensorColSize(mod) || colSize < rawColSize)
       rowsPerCore = 1;
 
+    // A multi-row DMA uses one logical width for all rows. A partial
+    // column mask can leave a larger physical pitch, and a row guard
+    // can turn false partway through the last tile. Keep the original
+    // per-row guards and addresses for these transfers.
+    if (rowsPerCore > 1) {
+      mod.walk([&](Operation *op) {
+        Value mask;
+        if (auto load = dyn_cast<triton::xpu::GM2LMOp>(op))
+          mask = load.getLen();
+        else if (auto store = dyn_cast<triton::xpu::LM2GMOp>(op))
+          mask = store.getLen();
+        else if (auto load = dyn_cast<triton::xpu::GM2LMMaskOp>(op))
+          mask = load.getMask();
+        else if (auto store = dyn_cast<triton::xpu::LM2GMMaskOp>(op))
+          mask = store.getMask();
+        if (!mask)
+          return WalkResult::advance();
+        auto type = dyn_cast<RankedTensorType>(mask.getType());
+        if (type && type.getRank() == 2 && type.getDimSize(0) > core_num &&
+            type.getElementType().isInteger(1)) {
+          rowsPerCore = 1;
+          return WalkResult::interrupt();
+        }
+        return WalkResult::advance();
+      });
+    }
     return canBeOpt && allReducesOptimizable;
   }
 
