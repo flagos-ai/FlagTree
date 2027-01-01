@@ -18,6 +18,7 @@ add_triton_library(TritonXPUTransforms
   Mask.cpp
   OffsetAnalysis.cpp
   ScalarAnalysis.cpp
+  SDNNActivation.cpp
   TileAnalysisPass.cpp
   TileDecidePass.cpp
   VectorizabilityAnalysisPass.cpp
