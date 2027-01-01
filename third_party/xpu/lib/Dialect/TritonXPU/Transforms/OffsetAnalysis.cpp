@@ -1213,6 +1213,107 @@ public:
     return -1;
   }
 
+  // Recognize a canonical nonnegative tile before allocating any mock vectors.
+  // Work in the original index type. In particular, a sign extension after a
+  // wrapping i32 multiply is not equivalent to widening the program id first.
+  bool isLinearTile(Value index, int64_t span) {
+    Value lane = index;
+    if (auto add = index.getDefiningOp<arith::AddIOp>()) {
+      Value base = add.getLhs();
+      lane = add.getRhs();
+      if (!base.getDefiningOp<triton::SplatOp>())
+        std::swap(base, lane);
+      auto splat = base.getDefiningOp<triton::SplatOp>();
+      if (!splat || !splat.getSrc().getType().isInteger(64))
+        return false;
+      auto mul = splat.getSrc().getDefiningOp<arith::MulIOp>();
+      if (!mul || getConstIntVal(mul.getRhs()) != span)
+        return false;
+      auto ext = mul.getLhs().getDefiningOp<arith::ExtSIOp>();
+      if (!ext || !ext.getIn().getDefiningOp<triton::GetProgramIdOp>())
+        return false;
+    }
+    if (auto ext = lane.getDefiningOp<arith::ExtSIOp>())
+      lane = ext.getIn();
+    auto range = lane.getDefiningOp<triton::MakeRangeOp>();
+    return range && range.getStart() == 0 && range.getEnd() == span;
+  }
+
+  // For i = pid * span + lane the quotient and remainder have the same
+  // origin. A matching pitch reconstructs i exactly. A zero pitch repeats
+  // the row. Otherwise each boundary advances by pitch - period + 1.
+  // Preserve the existing signed-remainder guard even for dense reads.
+  std::optional<OffsetState> classifyTile(Value offset, bool read) {
+    auto ty = dyn_cast<RankedTensorType>(offset.getType());
+    if (!ty || ty.getRank() != 1 || !ty.hasStaticShape() ||
+        !(ty.getElementType().isInteger(32) ||
+          ty.getElementType().isInteger(64)))
+      return std::nullopt;
+    auto layout = dyn_cast_or_null<ClusterLayoutAttr>(ty.getEncoding());
+    if (!layout || layout.getSizePerCore().size() != 1)
+      return std::nullopt;
+    int64_t width = layout.getSizePerCore()[0];
+    int64_t span = ty.getDimSize(0);
+    if (width < 4 || span <= 0 || span > INT32_MAX || span % width)
+      return std::nullopt;
+
+    int64_t period = 0, pitch = 0;
+    if (!isLinearTile(offset, span)) {
+      Value col = offset, row;
+      if (auto add = offset.getDefiningOp<arith::AddIOp>()) {
+        col = add.getLhs();
+        row = add.getRhs();
+        if (!col.getDefiningOp<arith::RemSIOp>())
+          std::swap(col, row);
+      }
+      auto rem = col.getDefiningOp<arith::RemSIOp>();
+      if (!rem || !isLinearTile(rem.getLhs(), span))
+        return std::nullopt;
+      period = getConstIntVal(rem.getRhs());
+      if (period < 2 || period > INT32_MAX)
+        return std::nullopt;
+      if (row) {
+        auto mul = row.getDefiningOp<arith::MulIOp>();
+        if (!mul)
+          return std::nullopt;
+        auto div = mul.getLhs().getDefiningOp<arith::DivSIOp>();
+        if (!div || div.getLhs() != rem.getLhs() ||
+            div.getRhs() != rem.getRhs())
+          return std::nullopt;
+        pitch = getConstIntVal(mul.getRhs());
+        if (pitch < period || pitch > INT32_MAX)
+          return std::nullopt;
+      }
+    }
+
+    if (pitch != period) {
+      // Require at least two complete rows in the first tile and at most one
+      // boundary per packet. Keep small repeats, sparse wraps and non-dense
+      // writes on the existing path. Check the largest possible row start
+      // without multiplying a possibly overflowing quotient by its pitch.
+      if (!read || period < width || period > span / 2)
+        return std::nullopt;
+      int64_t maxIndex = span - 1;
+      if (ty.getElementType().isInteger(64))
+        maxIndex += int64_t(INT32_MAX) * span;
+      int64_t maxOffset =
+          ty.getElementType().isInteger(64) ? INT64_MAX : INT32_MAX;
+      if (pitch && maxIndex / period > (maxOffset - period + 1) / pitch)
+        return std::nullopt;
+      if (period % width) {
+        rowLen = period;
+        rowStride = pitch;
+        fixedStride = INT32_MIN;
+        return OffsetState::LocallyContinuous;
+      }
+    }
+    fixedStride = 1;
+    rowStride = -1;
+    rowLen = read && period > width ? period : -1;
+    return rowLen > 0 ? OffsetState::LocallyContinuous
+                      : OffsetState::Continuous;
+  }
+
   // -1         for Unknown
   // 0          for DiscreteSame
   // 1          for Continuous
@@ -1256,6 +1357,21 @@ public:
     // Case Normal. inptr -> cal -> addptr -> gm2lm
     Value offset = ptrOp->getOperand(1);
     Operation *offsetDefineOp = offset.getDefiningOp();
+
+    if (!memoryOp.getAtomicSim() && memoryOp.getTensorColSize() == -1 &&
+        !memoryOp.getHandwrittenOffsetState() &&
+        isa<triton::xpu::GM2LMOp, triton::xpu::LM2GMOp>(memoryOp) &&
+        ptr.getDefiningOp<triton::AddPtrOp>() &&
+        ptrOp->getOperand(0).getDefiningOp<triton::SplatOp>()) {
+      if (auto state =
+              classifyTile(offset, isa<triton::xpu::GM2LMOp>(memoryOp))) {
+        if (dumpFlag)
+          llvm::errs() << "[OffsetAnalysis] symbolic tile, stride "
+                       << fixedStride << ", row length " << rowLen << ", pitch "
+                       << rowStride << "\n";
+        return *state;
+      }
+    }
 
     // Step 1. Get Offset opChain
     SetVector<Operation *> opChain;

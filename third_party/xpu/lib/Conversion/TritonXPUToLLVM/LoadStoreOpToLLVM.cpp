@@ -3051,8 +3051,71 @@ struct XPUGM2LMOpConversion
             static_cast<int64_t>(numElems - 1) * fixedStride * elemSizeBytes;
         offsetBytes = add(offsetBytes, i32_val(byteOffset));
       } else {
-        // Unknown
-        for (size_t i = 0; i < llGMPtrs.size(); ++i) {
+        // The source index is (bound - suffix), not the physical address
+        // modulo the row length. A pitched row and a repeated row can both
+        // be copied with two guarded transfers when a packet spans at most
+        // one boundary. Count only live lanes in the second row.
+        if (auto limit = op->getAttrOfType<IntegerAttr>("xpu.prefix_limit");
+            limit && mask && !predMask && lenElemBit == 64 &&
+            !coreDealMultiRows && fixedStride == INT32_MIN &&
+            op.getRowLen() >= numElems && op.getRowLen() <= INT32_MAX &&
+            op.getRowStride() >= 0 && op.getRowStride() <= INT32_MAX &&
+            llLens.size() == numElems && llGMPtrs.size() == numElems &&
+            llLMPtrs.size() == numElems) {
+          int64_t period = op.getRowLen();
+          Value lane = sub(i64_val(limit.getInt()), llLens.front());
+          Value end = sub(i64_val(period), srem(lane, i64_val(period)));
+          Value head = smin(readLen, trunc(i32_ty, end));
+          Value tail = sub(readLen, head);
+          Value headBytes = mul(head, elemBytes);
+          createGuardedGM2LMOp(rewriter, ctx, loc, llGMPtrs.front(),
+                               llLMPtrs.front(), offsetBytes, headBytes);
+          Value row = add(end, i64_val(op.getRowStride() - period));
+          Value step = mul(row, i64_val(elemNbits / 8u));
+          Value src = gep(ptr_ty(ctx, 1), i8_ty, llGMPtrs.front(), step);
+          Value dst = gep(ptr_ty(ctx, 0), i8_ty, llLMPtrs.front(), headBytes);
+          createGuardedGM2LMOp(rewriter, ctx, loc, src, dst, offsetBytes,
+                               mul(tail, elemBytes));
+          if (!async)
+            createMfenceLMOp(rewriter, loc);
+          resultStruct = packLLElements(loc, typeConverter, llLMPtrs, rewriter,
+                                        llvmResultStructTy);
+          rewriter.replaceOp(op, {resultStruct});
+          return success();
+        }
+        // Mask proved that each aligned run has consecutive GM addresses
+        // and an independent prefix length. Never infer a row origin from a
+        // physical address. Recheck the packet shape after layout changes.
+        unsigned run = 1;
+        if (auto attr = op->getAttrOfType<IntegerAttr>("xpu.prefix_run")) {
+          int64_t n = attr.getInt();
+          if (mask && !predMask && !coreDealMultiRows &&
+              fixedStride == INT32_MIN &&
+              (lenElemBit == 32 || lenElemBit == 64) && n >= 4 &&
+              n <= numElems && numElems % n == 0 && op.getRowLen() > 0 &&
+              op.getRowLen() % n == 0 && llGMPtrs.size() == numElems &&
+              llLMPtrs.size() == numElems && llLens.size() == numElems)
+            run = n;
+        }
+        for (size_t i = 0; i < llGMPtrs.size(); i += run) {
+          if (run > 1) {
+            Value count = smin(smax(llLens[i], int_val(lenElemBit, 0)),
+                               int_val(lenElemBit, run));
+            if (lenElemBit == 64)
+              count = trunc(i32_ty, count);
+            // Negative signed dividends restart just *after* a multiple.
+            // The first edge is the only possible discontinuity in a run.
+            Value next =
+                add(ptrtoint(i64_ty, llGMPtrs[i]), i64_val(elemNbits / 8u));
+            Value linear = icmp_eq(next, ptrtoint(i64_ty, llGMPtrs[i + 1]));
+            Value head = select(linear, count, smin(count, i32_val(1)));
+            createGuardedGM2LMOp(rewriter, ctx, loc, llGMPtrs[i], llLMPtrs[i],
+                                 offsetBytes, mul(head, elemBytes));
+            createGuardedGM2LMOp(rewriter, ctx, loc, llGMPtrs[i + 1],
+                                 llLMPtrs[i + 1], offsetBytes,
+                                 mul(sub(count, head), elemBytes));
+            continue;
+          }
           Value active;
           if (predMask) {
             active = llMasks[llMasks.size() == 1 ? 0 : i];
