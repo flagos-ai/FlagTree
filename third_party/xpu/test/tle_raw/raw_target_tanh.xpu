@@ -1,0 +1,45 @@
+#include "xpu/kernel/xtdk.h"
+#include "xpu/kernel/xtdk_simd.h"
+
+namespace xpu {
+__device__ float32x16_t vtanhf(float32x16_t);
+__device__ float16x32_t hvtanh(float16x32_t);
+}
+
+using F = float32x16_t;
+using U = uint32x16_t;
+
+static __device__ inline U bf16_rne(F x) {
+  U bits = (U)x;
+  U high = (bits + 0x7fffu + ((bits >> 16) & 1u)) & 0xffff0000u;
+  int nan = svlt_uint32x16(0x7f800000u, bits & 0x7fffffffu);
+  return svor_uint32x16_mh(0x7fc00000u, (U)0u, high, nan);
+}
+
+// Leave the libdevice symbols undefined here. The late linker must select
+// the cluster library even if there are no direct Triton math calls.
+extern "C" __device__ void raw_vector_tanh(const _global_ptr_ uint16_t *x,
+                                            _global_ptr_ uint16_t *y, int pid,
+                                            int kind, int tiles) {
+  __simd__ uint16_t buf[256];
+  for (int tile = pid * core_num() + core_id(); tile < tiles; tile += 8 * core_num()) {
+    GM2LM(x + tile * 256, buf, sizeof(buf));
+    for (int j = 0; j < 256; j += 32) {
+      auto packed = vload_lm_float16x32(buf + j);
+      if (kind == 0) {
+        packed = (float16x32_t)xpu::vtanhf((F)packed);
+      } else if (kind == 1) {
+        packed = xpu::hvtanh(packed);
+      } else {
+        U pairs = (U)packed;
+        F lo = xpu::vtanhf((F)(pairs << 16));
+        F hi = xpu::vtanhf((F)(pairs & 0xffff0000u));
+        packed = (float16x32_t)((bf16_rne(lo) >> 16) | bf16_rne(hi));
+      }
+      vstore_lm_float16x32(buf + j, packed);
+    }
+    mfence_lm();
+    LM2GM(buf, y + tile * 256, sizeof(buf));
+  }
+  mfence();
+}
