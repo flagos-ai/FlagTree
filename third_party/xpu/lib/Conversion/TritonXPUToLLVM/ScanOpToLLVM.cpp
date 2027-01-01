@@ -388,7 +388,11 @@ static void applyLastElemScanOnSM(
   Value threadId = mlir::LLVM::XPU::getThreadId(rewriter, loc);
   Value zero = i32_val(0);
   Value coreIdInGroupZero = icmp_eq(threadId, zero);
-  unsigned groupSizeInt = 64;
+  // Shared memory has one slot per physical core. The scan, like the
+  // following reduction, must restart at each logical group. A short row
+  // can have several replicas in the same 64-core cluster.
+  constexpr unsigned groupSizeInt = 64;
+  unsigned groupWidth = helper.getIntraGroupSizeWithUniqueData();
 
   auto thenBlock = rewriter.splitBlock(rewriter.getInsertionBlock(),
                                        rewriter.getInsertionPoint());
@@ -437,7 +441,8 @@ static void applyLastElemScanOnSM(
   std::string calFunc = "_ZN3xpu10printFloatEfi";
 
   for (unsigned srcIdx = 0; srcIdx < groupSizeInt; ++srcIdx) {
-    if (srcIdx == 0) { // core0 dont't need to acc
+    unsigned lane = srcIdx % groupWidth;
+    if (lane == 0) {
       // Base (no carry) exclusive prefix for this iteration.
       accs[srcIdx] =
           accumulate(helper, rewriter, accs[srcIdx], readValues[srcIdx]);
@@ -458,7 +463,7 @@ static void applyLastElemScanOnSM(
       //   mlir::LLVM::XPU::createDeviceCall(calFunc, rewriter, op,
       //                                     operandValueRange, loc);
 
-    } else if (srcIdx == 1) { // core1 assign accSmem[0] value directly
+    } else if (lane == 1) {
       accs[srcIdx] = accs[srcIdx - 1];
       //   accs[srcIdx] = readValues[srcIdx - 1];
 
@@ -986,7 +991,9 @@ struct XPUScanOpConversion
     // of its group, so the SM prefix below hands each core the total of the
     // cores AFTER it instead of before it.
     Value scanSlotId = threadId;
-    Value ownsFirstPosition = icmp_eq(threadId, i32_val(0));
+    // Preserve the single-group path without an extra lane mask.
+    Value ownsFirstPosition =
+        icmp_eq(groupSizeInt == 64 ? threadId : laneId, i32_val(0));
     if (isReverse) {
       Value lastLane = sub(groupSize, i32_val(1));
       scanSlotId = add(mul(groupId, groupSize), sub(lastLane, laneId));
