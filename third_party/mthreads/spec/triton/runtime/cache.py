@@ -334,6 +334,20 @@ def triton_key():
     return f'{__version__}' + '-'.join(contents)
 
 
+def with_common_ir_cache_env(env_vars):
+    # Use the mode frozen at import, independent of the spelling in os.environ.
+    try:
+        from triton import _common_ir
+    except ImportError:
+        return env_vars
+    if not _common_ir.ENABLED:
+        return env_vars
+    merged = dict(env_vars)
+    merged["FLAGTREE_COMMON_IR"] = "1"
+    return merged
+
+
 def get_cache_key(src, backend, backend_options, env_vars):
+    env_vars = with_common_ir_cache_env(env_vars)
     key = f"{triton_key()}-{src.hash()}-{backend.hash()}-{backend_options.hash()}-{str(sorted(env_vars.items()))}"
     return key

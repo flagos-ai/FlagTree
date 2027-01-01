@@ -6,6 +6,8 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
+from triton import knobs
+
 
 def _load_capability(monkeypatch, binding):
     extension = ModuleType("triton._C")
@@ -14,7 +16,9 @@ def _load_capability(monkeypatch, binding):
     path = Path(__file__).resolve().parents[2] / "triton" / "_common_ir.py"
     spec = importlib.util.spec_from_file_location("_test_common_ir_capability", path)
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    with knobs.compilation.scope():
+        knobs.compilation.common_ir = knobs.env
+        spec.loader.exec_module(module)
     return module
 
 
@@ -30,6 +34,7 @@ def test_missing_common_ir_capability_is_disabled(monkeypatch, binding):
 @pytest.mark.parametrize("plugin", ["tle", "iluvatar"])
 @pytest.mark.parametrize("enabled", [False, True])
 def test_common_ir_capability_is_queried_once(monkeypatch, plugin, enabled):
+    monkeypatch.setenv("FLAGTREE_COMMON_IR", "1")
     calls = []
 
     def query():
@@ -43,6 +48,7 @@ def test_common_ir_capability_is_queried_once(monkeypatch, plugin, enabled):
 
 
 def test_tle_capability_is_preferred_over_vendor(monkeypatch):
+    monkeypatch.setenv("FLAGTREE_COMMON_IR", "1")
 
     def tle_query():
         return True
@@ -65,3 +71,19 @@ def test_common_ir_query_errors_are_not_hidden(monkeypatch, plugin):
 
     with pytest.raises(RuntimeError, match="broken CommonIR capability query"):
         _load_capability(monkeypatch, SimpleNamespace(**{plugin: SimpleNamespace(is_common_ir_enabled=query)}))
+
+
+@pytest.mark.parametrize("available", [False, True])
+@pytest.mark.parametrize("value", [None, "0", "", "off", "false", "1", "on", "yes", "true"])
+def test_common_ir_effective_mode(monkeypatch, available, value):
+    if value is None:
+        monkeypatch.delenv("FLAGTREE_COMMON_IR", raising=False)
+    else:
+        monkeypatch.setenv("FLAGTREE_COMMON_IR", value)
+    binding = SimpleNamespace(tle=SimpleNamespace(is_common_ir_enabled=lambda: available))
+    module = _load_capability(monkeypatch, binding)
+    expected = available and value in (None, "1", "on", "yes", "true")
+    assert module.AVAILABLE is available
+    assert module.ENABLED is expected
+    monkeypatch.setenv("FLAGTREE_COMMON_IR", "0" if expected else "1")
+    assert module.ENABLED is expected

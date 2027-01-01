@@ -12,7 +12,7 @@ from .. import knobs
 from .jit import KernelInterface, JITFunction
 from .errors import OutOfResources, PTXASError, AutotunerError
 from .driver import driver
-from .cache import get_cache_manager, triton_key
+from .cache import get_cache_manager, triton_key, with_common_ir_cache_env
 from .adjust_kernel_param import auto_adjust_block_sizes
 from triton._C.libtriton import get_cache_invalidating_env_vars
 
@@ -208,7 +208,7 @@ class Autotuner(KernelInterface):
         while not isinstance(fn, JITFunction):
             fn = fn.fn
 
-        env_vars = get_cache_invalidating_env_vars()
+        env_vars = with_common_ir_cache_env(get_cache_invalidating_env_vars())
         cache_key = [
             triton_key(),
             make_backend(driver.active.get_current_target()).hash(),

@@ -1,17 +1,23 @@
 import expecttest
+import hashlib
 import importlib.util
 import itertools
 import os
 import shutil
 import pathlib
 from concurrent.futures import Executor, Future, ThreadPoolExecutor
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
 
 import triton
 import triton.language as tl
+from triton import _common_ir
 from triton._internal_testing import is_hip
+from triton.compiler import compiler
+from triton.runtime import autotuner, cache
 
 
 @triton.jit
@@ -188,6 +194,89 @@ def test_changed_line_numbers_invalidate_cache(tmp_path: pathlib.Path):
     updated_mod = write_and_load_module(temp_file1, code, 1)
     updated_cache_key = updated_mod.test_kernel.cache_key
     assert orig_cache_key != updated_cache_key
+
+
+@pytest.mark.parametrize("runtime", ["python", "third_party/mthreads/spec"])
+def test_common_ir_cache_key(monkeypatch, runtime):
+    path = pathlib.Path(__file__).resolve().parents[4] / runtime / "triton/runtime/cache.py"
+    spec = importlib.util.spec_from_file_location("_test_cache", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.setattr(module, "triton_key", lambda: "triton")
+    src = SimpleNamespace(hash=lambda: "src")
+    backend = SimpleNamespace(hash=lambda: "backend")
+    options = SimpleNamespace(hash=lambda: "options")
+    env = {"OTHER": "value"}
+
+    monkeypatch.setattr(_common_ir, "ENABLED", False)
+    assert module.with_common_ir_cache_env(env) is env
+    assert module.get_cache_key(src, backend, options, env) == "triton-src-backend-options-[('OTHER', 'value')]"
+    monkeypatch.setattr(_common_ir, "ENABLED", True)
+    key = module.get_cache_key(src, backend, options, env)
+    assert key == "triton-src-backend-options-[('FLAGTREE_COMMON_IR', '1'), ('OTHER', 'value')]"
+    assert env == {"OTHER": "value"}
+
+
+def test_cache_without_common_ir_module(monkeypatch):
+    import sys
+
+    monkeypatch.delattr(triton, "_common_ir")
+    monkeypatch.setitem(sys.modules, "triton._common_ir", None)
+    env = {"OTHER": "value"}
+    assert cache.with_common_ir_cache_env(env) is env
+
+
+def test_common_ir_explicit_compile_env(monkeypatch):
+
+    # Stop at the cache lookup so both modes can be tested without a GPU or CommonIR plugin.
+    class CacheLookup(Exception):
+        pass
+
+    src = compiler.ASTSource(SimpleNamespace(__name__="kernel", cache_key="kernel"), signature={})
+    target = compiler.GPUTarget("cuda", 90, 32)
+    options = SimpleNamespace(hash=lambda: "options")
+    backend = SimpleNamespace(hash=lambda: "backend", parse_options=lambda opts: options)
+    monkeypatch.setattr(cache, "triton_key", lambda: "triton")
+    monkeypatch.setattr(compiler, "make_backend", lambda target: backend)
+    monkeypatch.setattr(compiler, "get_cache_invalidating_env_vars", pytest.fail)
+    lookup = Mock(side_effect=CacheLookup)
+    monkeypatch.setattr(compiler, "get_cache_manager", lookup)
+    env = {"EXPLICIT": "value"}
+    keys = []
+    for enabled in (False, True):
+        monkeypatch.setattr(_common_ir, "ENABLED", enabled)
+        with pytest.raises(CacheLookup):
+            compiler.compile(src, target=target, _env_vars=env)
+        key = cache.get_cache_key(src, backend, options, env)
+        lookup.assert_called_with(hashlib.sha256(key.encode()).hexdigest())
+        keys.append(key)
+    assert keys[0] != keys[1]
+    assert env == {"EXPLICIT": "value"}
+
+
+def test_common_ir_autotune_disk_cache(monkeypatch, fresh_triton_cache):
+
+    @triton.jit
+    def kernel():
+        pass
+
+    monkeypatch.setattr(autotuner, "driver", Mock())
+    monkeypatch.setattr(autotuner, "triton_key", lambda: "triton")
+    monkeypatch.setattr(autotuner, "get_cache_invalidating_env_vars", lambda: {})
+    monkeypatch.setattr(compiler, "make_backend", lambda target: SimpleNamespace(hash=lambda: "backend"))
+    configs = [triton.Config({"BLOCK": size}) for size in (32, 64)]
+    tuning_key = (128, )
+
+    def bench():
+        tuner.configs_timings = {configs[0]: 2 if enabled else 0, configs[1]: 1}
+
+    for enabled, hit in [(False, False), (True, False), (False, True), (True, True)]:
+        monkeypatch.setattr(_common_ir, "ENABLED", enabled)
+        tuner = autotuner.Autotuner(kernel, [], configs, [], None, None)
+        assert tuner.check_disk_cache(tuning_key, configs, bench) is hit
+        if hit:
+            assert tuner.cache[tuning_key] == configs[int(enabled)]
+    assert len(list(pathlib.Path(fresh_triton_cache).glob("*/*.autotune.json"))) == 2
 
 
 def test_reuse(device, fresh_triton_cache):
