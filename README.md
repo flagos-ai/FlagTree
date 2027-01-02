@@ -1,29 +1,29 @@
-[<img width="2182" height="602" alt="github+banner-20260130" src=".github/assets/banner-20260130.png" />](https://flagos.io/)
+[<img width="2182" height="602" alt="github+banner-20260130" src="https://raw.githubusercontent.com/flagos-ai/FlagTree/main/.github/assets/banner-20260130.png" />](https://flagos.io/)
 [[中文版](./README_cn.md)|English]
 
 <div align="right">
   <a href="https://www.linkedin.com/company/flagos-community" target="_blank">
-    <img src=".github/assets/Linkedin.png" alt="LinkIn" width="32" height="32" />
+    <img src="https://raw.githubusercontent.com/flagos-ai/FlagTree/main/.github/assets/Linkedin.png" alt="LinkIn" width="32" height="32" />
   </a>
 
   <a href="https://www.youtube.com/@FlagOS_Official" target="_blank">
-    <img src=".github/assets/youtube.png" alt="YouTube" width="32" height="32" />
+    <img src="https://raw.githubusercontent.com/flagos-ai/FlagTree/main/.github/assets/youtube.png" alt="YouTube" width="32" height="32" />
   </a>
 
   <a href="https://x.com/FlagOS_Official" target="_blank">
-    <img src=".github/assets/x.png" alt="X" width="32" height="32" />
+    <img src="https://raw.githubusercontent.com/flagos-ai/FlagTree/main/.github/assets/x.png" alt="X" width="32" height="32" />
   </a>
 
   <a href="https://www.facebook.com/flagosglobalcommunity" target="_blank">
-    <img src=".github/assets/Facebook.png" alt="Facebook" width="32" height="32" />
+    <img src="https://raw.githubusercontent.com/flagos-ai/FlagTree/main/.github/assets/Facebook.png" alt="Facebook" width="32" height="32" />
   </a>
 
   <a href="https://discord.com/invite/ubqGuFMTNE" target="_blank">
-    <img src=".github/assets/discord.png" alt="Discord" width="32" height="32" />
+    <img src="https://raw.githubusercontent.com/flagos-ai/FlagTree/main/.github/assets/discord.png" alt="Discord" width="32" height="32" />
   </a>
 </div>
 
-<img width="90" height="514" alt="FlagTree" src=".github/assets/FlagTree.png" />
+<img width="90" height="514" alt="FlagTree" src="https://raw.githubusercontent.com/flagos-ai/FlagTree/main/.github/assets/FlagTree.png" />
 
 FlagTree is part of [FlagOS](https://flagos.io/), a fully open-source system software stack designed to unify the model–system–chip layers and foster an open and collaborative ecosystem.
 It enables a "develop once, run anywhere" workflow across diverse AI accelerators,
@@ -75,7 +75,7 @@ FlagTree extension components are currently available on some backends:
 Triton provides strong productivity for kernel development, but heterogeneous AI chips and deeper performance tuning scenarios need more explicit control over distributed execution, memory access patterns, and hardware-specific primitives.
 TLE extends Triton in a layered way to bridge this gap while keeping compatibility with existing Triton workflows.
 
-<img alt="tle-speedup-20260626" src=".github/assets/tle-speedup-20260626.jpg" />
+<img alt="tle-speedup-20260626" src="https://raw.githubusercontent.com/flagos-ai/FlagTree/main/.github/assets/tle-speedup-20260626.jpg" />
 
 Key advantages of TLE:
 
@@ -90,12 +90,12 @@ For detailed design, APIs, and examples, please refer to the [TLE Wiki](https://
 Without modifying any Triton operator code, FlagTree can achieve performance gains for certain shapes in real-world models.
 The following uses the mm operator under some shapes called in the Qwen model as an example to demonstrate FlagTree's performance speedup ratio on various chips.
 
-<img width="200" height="184" alt="nv_h100_bf16_mm_1a" src=".github/assets/nv_h100_bf16_mm_1a.png" />  <img width="200" height="184" alt="nv_h100_fp32_mm_1a" src=".github/assets/nv_h100_fp32_mm_1a.png" />
-<img width="200" height="184" alt="hcu_bf16_mm_1a" src=".github/assets/hcu_bf16_mm_1a.png" />  <img width="200" height="184" alt="hcu_fp32_mm_1a" src=".github/assets/hcu_fp32_mm_1a.png" />
-<img width="200" height="184" alt="hcu_bf16_mm_3d" src=".github/assets/hcu_bf16_mm_3d.png" />  <img width="200" height="184" alt="hcu_fp32_mm_3d" src=".github/assets/hcu_fp32_mm_3d.png" />
-<img width="200" height="184" alt="mthreads_bf16_mm_1a_3c" src=".github/assets/mthreads_bf16_mm_1a_3c.png" />  <img width="200" height="184" alt="mthreads_fp32_mm_1a" src=".github/assets/mthreads_fp32_mm_1a.png" />
-<img width="200" height="184" alt="mthreads_bf16_mm_1c" src=".github/assets/mthreads_bf16_mm_1c.png" />  <img width="200" height="184" alt="mthreads_fp32_mm_1c" src=".github/assets/mthreads_fp32_mm_1c.png" />
-<img width="200" height="184" alt="enflame_bf16_mm_3d" src=".github/assets/enflame_bf16_mm_3d.png" />  <img width="200" height="184" alt="enflame_fp32_mm_3d" src=".github/assets/enflame_fp32_mm_3d.png" />
+<img width="200" height="184" alt="nv_h100_bf16_mm_1a" src="https://raw.githubusercontent.com/flagos-ai/FlagTree/main/.github/assets/nv_h100_bf16_mm_1a.png" />  <img width="200" height="184" alt="nv_h100_fp32_mm_1a" src="https://raw.githubusercontent.com/flagos-ai/FlagTree/main/.github/assets/nv_h100_fp32_mm_1a.png" />
+<img width="200" height="184" alt="hcu_bf16_mm_1a" src="https://raw.githubusercontent.com/flagos-ai/FlagTree/main/.github/assets/hcu_bf16_mm_1a.png" />  <img width="200" height="184" alt="hcu_fp32_mm_1a" src="https://raw.githubusercontent.com/flagos-ai/FlagTree/main/.github/assets/hcu_fp32_mm_1a.png" />
+<img width="200" height="184" alt="hcu_bf16_mm_3d" src="https://raw.githubusercontent.com/flagos-ai/FlagTree/main/.github/assets/hcu_bf16_mm_3d.png" />  <img width="200" height="184" alt="hcu_fp32_mm_3d" src="https://raw.githubusercontent.com/flagos-ai/FlagTree/main/.github/assets/hcu_fp32_mm_3d.png" />
+<img width="200" height="184" alt="mthreads_bf16_mm_1a_3c" src="https://raw.githubusercontent.com/flagos-ai/FlagTree/main/.github/assets/mthreads_bf16_mm_1a_3c.png" />  <img width="200" height="184" alt="mthreads_fp32_mm_1a" src="https://raw.githubusercontent.com/flagos-ai/FlagTree/main/.github/assets/mthreads_fp32_mm_1a.png" />
+<img width="200" height="184" alt="mthreads_bf16_mm_1c" src="https://raw.githubusercontent.com/flagos-ai/FlagTree/main/.github/assets/mthreads_bf16_mm_1c.png" />  <img width="200" height="184" alt="mthreads_fp32_mm_1c" src="https://raw.githubusercontent.com/flagos-ai/FlagTree/main/.github/assets/mthreads_fp32_mm_1c.png" />
+<img width="200" height="184" alt="enflame_bf16_mm_3d" src="https://raw.githubusercontent.com/flagos-ai/FlagTree/main/.github/assets/enflame_bf16_mm_3d.png" />  <img width="200" height="184" alt="enflame_fp32_mm_3d" src="https://raw.githubusercontent.com/flagos-ai/FlagTree/main/.github/assets/enflame_fp32_mm_3d.png" />
 
 ## Latest News
 
