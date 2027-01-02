@@ -30,6 +30,16 @@ def _count(keys, counts, markers, output, n, SMALL: tl.constexpr):
 
 
 @triton.jit
+def _masked_rmw(ptr, old, n, SPARSE: tl.constexpr):
+    lane = tl.program_id(0) * 128 + tl.arange(0, 128)
+    active = lane < n
+    if SPARSE:
+        active = active & ((lane % 3) != 1)
+    value = tl.atomic_add(ptr + (lane % 7), 1, mask=active)
+    tl.store(old + lane, value, active)
+
+
+@triton.jit
 def _select(scores, out, rows):
     row = tl.program_id(0) * 4 + tl.arange(0, 4)
     col = tl.arange(0, 256)
@@ -53,6 +63,7 @@ def _compile(fn, signature, constants, tmp_path, monkeypatch):
 def test_atomic_slice_width(tmp_path, monkeypatch, small):
     signature = {"keys": "*i32", "counts": "*i32", "markers": "*i32", "output": "*i32", "n": "i32"}
     ir = _compile(_count, signature, {"SMALL": small}, tmp_path, monkeypatch)
+    assert "triton_xpu.get_core_id" in ir
     # Each update needs to see the previous increment, even for duplicate keys.
     # A one-element slice must also stop at its own trip count.
     bounds = dict(re.findall(r"(%\w+) = arith.constant (\d+) : index", ir))
@@ -141,3 +152,30 @@ def test_rank_and_rescale():
     assert torch.equal(out[:5].cpu(), indices.int())
     assert torch.all(out[5:].cpu() == -1)
     assert torch.all(weights[5:].cpu() == -1)
+
+
+@pytest.mark.parametrize("sparse", [False, True])
+def test_atomic_owner(tmp_path, monkeypatch, sparse):
+    signature = {"ptr": "*i32", "old": "*i32", "n": "i32"}
+    ir = _compile(_masked_rmw, signature, {"SPARSE": sparse}, tmp_path, monkeypatch)
+    assert "atomicSim = true" in ir
+    assert "triton_xpu.get_core_id" in ir
+
+
+@device
+@pytest.mark.parametrize("sparse", [False, True])
+def test_atomic_returned_counts(sparse):
+    n = 117
+    lane = torch.arange(128)
+    active = lane < n
+    if sparse:
+        active &= lane % 3 != 1
+    counts = torch.zeros(7, dtype=torch.int32, device="cuda")
+    old = torch.full((128, ), -1, dtype=torch.int32, device="cuda")
+    _masked_rmw[(1, )](counts, old, n, sparse, is_sdnn=False)
+    old = old.cpu()
+    assert (old[~active] == -1).all()
+    for key, count in enumerate(counts.cpu().tolist()):
+        selected = old[active & (lane % 7 == key)]
+        assert count == selected.numel()
+        assert torch.equal(selected.sort().values, torch.arange(count, dtype=torch.int32))

@@ -648,10 +648,12 @@ static LaneStep getLaneStep(Value v, llvm::DenseMap<Value, LaneStep> &seen) {
     return inserted.first->second;
   auto *op = v.getDefiningOp();
   int64_t constant;
+  // A one-element physical slice may still advance through a larger logical
+  // range. Follow the defining expression, including through arithmetic.
   LaneStep result = LaneStep::Unknown;
   if (isa_and_nonnull<triton::MakeRangeOp, triton::xpu::MakeRangeOp>(op)) {
     result = LaneStep::Forward;
-  } else if (ty.getShape().back() == 1 || constantIntSplat(v, constant) ||
+  } else if (constantIntSplat(v, constant) ||
              isa_and_nonnull<triton::SplatOp>(op)) {
     result = LaneStep::Uniform;
   } else if (op && op->getNumOperands() == 1 &&
@@ -1355,7 +1357,9 @@ public:
   // We must use the specifiy core to avoid access race
   void addAtomicSimulationCond(mlir::ModuleOp m) {
     bool atomicSim = false;
+    bool simulatesRMW = false;
     m->walk([&](triton::xpu::GM2LMOp gm2lmOp) {
+      simulatesRMW |= gm2lmOp.getAtomicSim();
       auto tensorTy = gm2lmOp.getResult().getType();
       if (auto rankTensorTy = mlir::dyn_cast<RankedTensorType>(tensorTy)) {
         auto gEncoding = mlir::cast<triton::xpu::ClusterLayoutAttr>(
@@ -1378,6 +1382,7 @@ public:
     });
 
     m->walk([&](triton::xpu::GM2LMMaskOp gm2lmOp) {
+      simulatesRMW |= gm2lmOp.getAtomicSim();
       auto tensorTy = gm2lmOp.getResult().getType();
       if (auto rankTensorTy = mlir::dyn_cast<RankedTensorType>(tensorTy)) {
         auto gEncoding = mlir::cast<triton::xpu::ClusterLayoutAttr>(
@@ -1409,7 +1414,16 @@ public:
 
     switch (atoMaskTy) {
     case AtomicMaskType::NaiveMask: {
-      atoNaiveMask(m);
+      // Simulated RMWs use a single-core layout for the whole kernel.
+      // A tail guard is optional (e.g. a sparse mask stays per-lane), so
+      // attaching ownership to existing ifs can duplicate updates. It also
+      // changes the semantics of user-written if/else regions.
+      if (simulatesRMW) {
+        if (!oneCoreActOnly)
+          addOneCoreCalculationCond(m);
+      } else {
+        atoNaiveMask(m);
+      }
       break;
     }
     case AtomicMaskType::OptimizationMask: {

@@ -1168,7 +1168,7 @@ struct VCmpFOpConversion : public ConvertOpToLLVMPattern<triton::xpu::VCmpFOp>,
     if (resElemTy.isInteger(32)) {
       if (lhsElemTy.isF16()) {
         for (size_t i = 0; i < numVecs; ++i) {
-          ValueRange args({lhsVecs[i], rhsVecs[i]});
+          SmallVector<Value, 2> args{lhsVecs[i], rhsVecs[i]};
           Type resTy = rewriter.getI32Type();
           StringRef asmString = ArithCmpFPredicateToASMFP16(op.getPredicate());
           auto res = LLVM::XPU::createDeviceCall(asmString, rewriter, op, resTy,
@@ -1177,7 +1177,7 @@ struct VCmpFOpConversion : public ConvertOpToLLVMPattern<triton::xpu::VCmpFOp>,
         }
       } else if (lhsElemTy.isF32()) {
         for (size_t i = 0; i < numVecs; ++i) {
-          ValueRange args({lhsVecs[i], rhsVecs[i]});
+          SmallVector<Value, 2> args{lhsVecs[i], rhsVecs[i]};
           Type resTy = rewriter.getI32Type();
           StringRef asmString = ArithCmpFPredicateToASMFP32(op.getPredicate());
           auto res = LLVM::XPU::createDeviceCall(asmString, rewriter, op, resTy,
