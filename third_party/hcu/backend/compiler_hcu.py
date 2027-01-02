@@ -107,6 +107,53 @@ def _retarget_clang_args(clang_args, asm_text):
     return [f"-mcpu={m.group(1)}" if str(a).startswith("-mcpu=") else a for a in args]
 
 
+def _check_scalar_asm_workgroup(mod):
+    # Even a scalar tt.store can lower through getThreadId(), whose masking
+    # assumes a power-of-two workgroup. Leave memory accesses to the assembly.
+    allowed = {
+        "builtin.module",
+        "tt.func",
+        "tt.return",
+        "tt.get_program_id",
+        "tt.get_num_programs",
+        "tt.addptr",
+        "tt.ptr_to_int",
+        "tt.int_to_ptr",
+        "tt.bitcast",
+        "tt.extern_elementwise",
+        "ttg.local_alloc",
+        "ttg.local_dealloc",
+        "tle.local_pointers",
+    }
+    has_asm = False
+    seen_blocks = set()
+
+    def check_value(value):
+        # Include block pointers whose pointee is a tensor.
+        if "tensor<" in str(value.get_type()):
+            raise ValueError("scalar assembly workgroups cannot use distributed tensors")
+
+    def check_op(op):
+        nonlocal has_asm
+        # Every SSA value is an operation result or a block argument.
+        for i in range(op.get_num_results()):
+            check_value(op.get_result(i))
+        block = op.get_block()
+        if block is not None and block.id() not in seen_blocks:
+            seen_blocks.add(block.id())
+            for i in range(block.get_num_arguments()):
+                check_value(block.get_argument(i))
+        name = op.get_name()
+        if name == "tt.elementwise_inline_asm":
+            has_asm = True
+        elif name not in allowed and not name.startswith(("arith.", "math.", "scf.", "cf.")):
+            raise ValueError(f"unsupported operation in scalar assembly workgroup: {name}")
+
+    mod.walk(check_op)
+    if not has_asm:
+        raise ValueError("scalar assembly workgroups require inline assembly")
+
+
 @dataclass(frozen=True)
 class HIPOptions:
     num_warps: int = 4
@@ -196,6 +243,9 @@ class HIPOptions:
     #    - see get_options_args() to get more options.
     sched_latency: str = 'none'
 
+    # The assembly manages the wave roles and synchronization within one CTA.
+    enable_scalar_asm_workgroup: bool = False
+
     # wasp options
     wasp_enabled: bool = False
     wdra_enabled: bool = False
@@ -209,7 +259,14 @@ class HIPOptions:
         gfx_major = int(self.arch[3:-2])  # Drop "gfx" prefix and minor/patch number
         warp_size = 32 if gfx_major >= 10 else 64
         object.__setattr__(self, 'warp_size', warp_size)
-        assert self.num_warps > 0 and (self.num_warps & (self.num_warps - 1)) == 0, \
+        if not isinstance(self.enable_scalar_asm_workgroup, bool):
+            raise ValueError("enable_scalar_asm_workgroup must be a bool")
+        if self.enable_scalar_asm_workgroup:
+            valid_waves = isinstance(self.num_warps, int) and self.num_warps in (10, 12)
+            if self.arch != "gfx938" or not valid_waves or self.num_ctas != 1:
+                raise ValueError("scalar assembly workgroups require gfx938, 10 or 12 waves and 1 CTA")
+        power_of_two = self.num_warps > 0 and (self.num_warps & (self.num_warps - 1)) == 0
+        assert self.enable_scalar_asm_workgroup or power_of_two, \
             "num_warps must be a power of 2"
 
         if (self.arch == 'gfx950') and (self.kpack != 1):
@@ -259,6 +316,12 @@ class HIPBackend(BaseBackend):
     def parse_options(self, opts) -> Any:
         legacy_sched_variant = opts.pop("instruction_sched_variant", None)
         args = {'arch': knobs.runtime.override_arch or self.target.arch}
+
+        if opts.get("enable_scalar_asm_workgroup"):
+            if self.target.arch != "gfx938":
+                raise ValueError("scalar assembly workgroups require a gfx938 target")
+            if opts.get("wasp_enabled") or opts.get("wdra_enabled"):
+                raise ValueError("scalar assembly workgroups cannot use WASP or WDRA")
 
         if opts.get("num_ctas", 1) > 1 and not hcu.supports_multi_cta_launch(self.target.arch):
             raise ValueError(f"num_ctas > 1 not supported on {self.target.arch}")
@@ -540,6 +603,8 @@ class HIPBackend(BaseBackend):
 
     @staticmethod
     def make_ttgir(mod, metadata, options):
+        if options.enable_scalar_asm_workgroup:
+            _check_scalar_asm_workgroup(mod)
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
         # Fuse remote transfers before inserting the implicit runtime arguments,
@@ -692,6 +757,9 @@ class HIPBackend(BaseBackend):
     @staticmethod
     def make_llir(src, metadata, options):
         mod = src
+        # A TTGIR input or an IR override can bypass the TTIR check.
+        if options.enable_scalar_asm_workgroup:
+            _check_scalar_asm_workgroup(mod)
         # TritonGPU -> LLVM-IR (MLIR)
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
@@ -1059,6 +1127,8 @@ class HIPBackend(BaseBackend):
         return ret
 
     def add_stages(self, stages, options, language):
+        if options.enable_scalar_asm_workgroup and language != Language.TRITON:
+            raise ValueError("scalar assembly workgroups require Triton IR")
         if language == Language.TRITON:
             stages["ttir"] = lambda src, metadata: self.make_ttir(src, metadata, options)
             stages["ttgir"] = lambda src, metadata: self.make_ttgir(src, metadata, options)
