@@ -20,7 +20,7 @@ def test_cluster_core_num(cores):
     count = 32 * block
     x = (torch.arange(count + block) % 1023).half().cuda()
     y = torch.full_like(x, -1)
-    kernel = _copy_blocks[(6,)](x, y, count, block, num_warps=4, buffer_size_limit=2048, core_num=cores)
+    kernel = _copy_blocks[(6, )](x, y, count, block, num_warps=4, buffer_size_limit=2048, core_num=cores)
     assert kernel.metadata.core_num == cores
     assert torch.equal(y[:count], x[:count])
     assert y[count:].eq(-1).all().item()

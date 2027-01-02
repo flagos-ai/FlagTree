@@ -5511,9 +5511,8 @@ struct TritonXPULegalizePass
     // store. Keep an intervening barrier in program order for a single
     // slice. Repeating it per slice would change the collective count.
     llvm::SmallPtrSet<Block *, 4> barrierBlocks;
-    m.walk([&](DistributedBarrierOp op) {
-      barrierBlocks.insert(op->getBlock());
-    });
+    m.walk(
+        [&](DistributedBarrierOp op) { barrierBlocks.insert(op->getBlock()); });
     for (auto &tree : opTrees) {
       auto &ops = tree.slicingOps_;
       if (ops.empty() || !barrierBlocks.contains(ops[0]->getBlock()))
