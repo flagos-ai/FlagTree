@@ -2,6 +2,7 @@
 // TODO[dyq]: Pass Description
 //===----------------------------------------------------------------------===//
 
+#include "PredicateDMALayout.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Diagnostics.h"
@@ -15,6 +16,7 @@
 #include "mlir/Analysis/TopologicalSortUtils.h"
 #include "mlir/IR/BuiltinTypeInterfaces.h"
 #include "mlir/IR/IRMapping.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/raw_ostream.h"
@@ -6013,13 +6015,38 @@ struct TritonXPULegalizePass
     // used by atomicSim trip-count logic below.
     collectGm2lmInfo(m);
 
+    // A shared program ID is invariant under slicing. Following its users
+    // can join an independent short initialization to a wider simulated
+    // atomic update. The resulting single trip count either batches updates
+    // to the same address or runs the initialization beyond its own range.
+    llvm::SmallPtrSet<Value, 8> atomicLeaves;
+    m.walk([&](triton::FuncOp fn) {
+      llvm::SmallDenseSet<int64_t, 4> widths;
+      fn.walk([&](Operation *op) {
+        auto record = [&](auto store) {
+          auto ty = dyn_cast<RankedTensorType>(store.getValue().getType());
+          if (store.getAtomicSim() && ty && ty.getRank() == 1)
+            widths.insert(ty.getDimSize(0));
+        };
+        if (auto store = dyn_cast<triton::xpu::LM2GMOp>(op))
+          record(store);
+        else if (auto store = dyn_cast<triton::xpu::LM2GMMaskOp>(op))
+          record(store);
+      });
+      if (widths.size() > 1)
+        fn.walk([&](triton::GetProgramIdOp id) {
+          atomicLeaves.insert(id.getResult());
+        });
+    });
+
     // Build all OpTrees from dataflow sinks.
     llvm::SmallVector<OpTree, 0> opTrees;
     llvm::SetVector<Operation *> visitedSlicingOps;
     llvm::SetVector<Operation *> visitedAnalysisOps;
     for (auto endOp : endOps_) {
-      if (auto tree = OpTree::build(endOp, visitedSlicingOps,
-                                    visitedAnalysisOps, storeOps_))
+      if (auto tree =
+              OpTree::build(endOp, visitedSlicingOps, visitedAnalysisOps,
+                            storeOps_, &atomicLeaves))
         opTrees.push_back(std::move(*tree));
     }
 
@@ -6191,6 +6218,8 @@ struct TritonXPULegalizePass
 
     // Hoist loop-invariant GM2LM[Mask] chains to FuncOp entry block.
     hoistGm2lmCacheChains(m);
+    // The offset analysis may be disabled for this pipeline.
+    m.walk([](GM2LMOp transfer) { applyDensePredicateLayout(transfer); });
   }
 };
 

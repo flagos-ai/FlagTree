@@ -237,6 +237,27 @@ class CompileTimer:
         )
 
 
+def _xpu_stack_limit(module, metadata):
+    """A pre-LLVM pressure hint. The emitted ELF must still pass the device check."""
+    if metadata.get("is_tle") or metadata.get("is_sdnn"):
+        return None
+    limit = metadata.get("buffer_size_limit")
+    if not isinstance(limit, int) or limit < 16 or limit & (limit - 1):
+        return None
+    # The mask pass reports only the address pressure from expanded DMAs.
+    # Other sources of stack use are left to the existing ELF retune loop.
+    estimate = module.get_int_attr("xpu.dma_stack_bytes") or 0
+    budget = min(8000, int(os.environ.get("TRITON_TUNE_BUFFER_LM_SIZE") or 8000))
+    proposed = limit
+    remaining = estimate
+    while remaining > budget and proposed > 16:
+        proposed //= 2
+        remaining = (remaining + 1) // 2
+    metadata.setdefault("xpu_stack_estimates",
+                        []).append({"limit": limit, "estimate_bytes": estimate, "next_limit": proposed})
+    return proposed if proposed < limit else None
+
+
 def compile(src, target=None, options=None, _env_vars=None):
     compilation_listener = knobs.compilation.listener
     if compilation_listener:
@@ -422,10 +443,15 @@ def compile(src, target=None, options=None, _env_vars=None):
             # ELF codegen for identical input while preserving the last cache entry.
             prev_llir_key, prev_elf = None, None
             while True:
+                proposed_limit = None
                 cur_module = module
                 for ext, compile_ir in stage_items[first_stage:make_elf_stage_index + 1]:
                     if ext != "elf":
                         cur_module = run_stage(ext, compile_ir, cur_module)
+                        if ext == "ttxir" and not ir_source:
+                            proposed_limit = _xpu_stack_limit(cur_module, metadata)
+                            if proposed_limit is not None:
+                                break
                         continue
                     llir_text = str(cur_module)
                     llir_key = hashlib.sha256(llir_text.encode()).hexdigest() if llir_text else None
@@ -434,6 +460,10 @@ def compile(src, target=None, options=None, _env_vars=None):
                     else:
                         cur_module = run_stage(ext, compile_ir, cur_module)
                         prev_llir_key, prev_elf = llir_key, cur_module
+                if proposed_limit is not None:
+                    metadata["buffer_size_limit"] = proposed_limit
+                    module = src.make_ir(target, options, codegen_fns, module_map, context)
+                    continue
                 # make_ttxir determines is_tle; TRITON_TLE_STACK_MARGIN is
                 # opt-in headroom and only applies to that path.
                 tle_margin = (int(os.environ.get("TRITON_TLE_STACK_MARGIN", 0)) if metadata.get("is_tle") else 0)

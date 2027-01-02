@@ -4,6 +4,7 @@
 
 #include "triton/Dialect/TritonXPU/IR/Dialect.h"
 #include "triton/Dialect/TritonXPU/Transforms/Passes.h"
+#include "llvm/ADT/SmallPtrSet.h"
 
 #define DEBUG_TYPE "tritonxpu-store-control"
 
@@ -155,6 +156,44 @@ struct TritonXPUStoreControl
     return reachedReduce;
   }
 
+  // A loop result depends on its own yield, not on every init argument.
+  // Follow only row-preserving operations. In particular, a broadcast of
+  // the reduction back to a tile must not restrict the tile's writers.
+  static triton::xpu::ReduceOp findLoopRowReduction(Value value) {
+    auto row = dyn_cast<RankedTensorType>(value.getType());
+    if (!row || row.getRank() != 1)
+      return {};
+    SmallVector<std::pair<Value, bool>> pending{{value, false}};
+    llvm::SmallPtrSet<Value, 16> seen[2];
+    while (!pending.empty()) {
+      auto [v, throughYield] = pending.pop_back_val();
+      Operation *op = v.getDefiningOp();
+      if (!op || !seen[throughYield].insert(v).second)
+        continue;
+      if (auto reduce = dyn_cast<triton::xpu::ReduceOp>(op)) {
+        auto src = dyn_cast<RankedTensorType>(reduce.getOperand(0).getType());
+        if (throughYield && src && src.getRank() == 2 && reduce.getAxis() == 1)
+          return reduce;
+        continue;
+      }
+      if (auto loop = dyn_cast<scf::ForOp>(op)) {
+        unsigned idx = cast<OpResult>(v).getResultNumber();
+        pending.emplace_back(loop.getBody()->getTerminator()->getOperand(idx),
+                             true);
+        continue;
+      }
+      if (!op->hasTrait<OpTrait::Elementwise>() &&
+          !isa<triton::xpu::ConvertLayoutOp>(op))
+        continue;
+      for (Value input : op->getOperands()) {
+        auto ty = dyn_cast<RankedTensorType>(input.getType());
+        if (ty && ty.getShape() == row.getShape())
+          pending.emplace_back(input, throughYield);
+      }
+    }
+    return {};
+  }
+
   void runOnOperation() override {
     MLIRContext *context = &getContext();
     ModuleOp m = getOperation();
@@ -163,7 +202,10 @@ struct TritonXPUStoreControl
       OpBuilder builder(storeOp);
       auto loc = storeOp->getLoc();
       SetVector<Operation *> ifBodyOps;
-      if (auto op = findDefOpBwd<triton::xpu::ReduceOp>(storeOp.getValue())) {
+      auto rowReduce = findLoopRowReduction(storeOp.getValue());
+      if (auto op = rowReduce ? rowReduce
+                              : findDefOpBwd<triton::xpu::ReduceOp>(
+                                    storeOp.getValue())) {
         auto reduceOp = cast<triton::xpu::ReduceOp>(op);
         ReduceOpHelper helper(reduceOp);
         auto srcShape = helper.getSrcShape();
@@ -175,7 +217,8 @@ struct TritonXPUStoreControl
             reduceOp.getAxis() != 0) {
           return;
         }
-        if (hasBroadcast(storeOp, op) || !isSameSize(reduceOp, storeOp)) {
+        if ((!rowReduce && hasBroadcast(storeOp, op)) ||
+            !isSameSize(reduceOp, storeOp)) {
           return;
         }
         auto allocaOp = storeOp.getPtr().getDefiningOp();

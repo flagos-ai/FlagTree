@@ -2955,6 +2955,15 @@ struct XPUGM2LMOpConversion
     // A per-element predicate is incompatible with every block DMA below.
     if (predMask)
       offsetState = OffsetState::Unknown;
+    // With an unknown row pitch, a logical boundary need not be a
+    // multiple of rowLen in GM. Rounding a padded row start down (e.g.
+    // 256 to 235 for 47 columns) reads the wrong row. Keep the original
+    // addresses for packets that can straddle such a boundary.
+    if (offsetState == OffsetState::LocallyContinuous &&
+        op.getRowStride() == -1 && op.getRowLen() % numElems != 0) {
+      offsetState = OffsetState::Unknown;
+      fixedStride = INT32_MIN;
+    }
     if (offsetState == OffsetState::Unknown) {
       /*  Small Col Size Opt Mask(14 < 16)
 
@@ -2967,25 +2976,49 @@ struct XPUGM2LMOpConversion
               T T T T T T T F
       */
       SmallVector<bool> maskLists;
-      if (predMask) {
-        // Skip inactive lanes to preserve the `other` prefill even when this
-        // load supplies indices to a gather. A zero-byte DMA can fault.
-        for (size_t i = 0; i < llGMPtrs.size(); ++i) {
-          Value laneMask = i < llMasks.size() ? llMasks[i] : llMasks[0];
-          Value dstPtr = bitcast(llLMPtrs[i], ptr_ty(ctx, 0));
-          Value srcPtr = bitcast(llGMPtrs[i], ptr_ty(ctx, 1));
-          emitGuardedDma(rewriter, loc, laneMask, [&] {
-            createGM2LMOp(rewriter, ctx, loc, srcPtr, dstPtr, offsetBytes,
-                          elemBytes);
-          });
+      // Replacing a masked address with lane zero still overwrites the
+      // prefilled LM slot. Guard the transfer itself using the original
+      // predicate, even if this core owns just one element.
+      // A column suffix (or predicate) can be shared by several rows.
+      // Reuse it only when both layouts cover the entire last dimension
+      // on this core. A divisor of the pointer count alone proves nothing.
+      auto expandColumns = [&](SmallVectorImpl<Value> &values) {
+        if (values.size() == 1 || values.size() == llGMPtrs.size())
+          return true;
+        auto address = dyn_cast<RankedTensorType>(ptrTy);
+        auto control = dyn_cast<RankedTensorType>(op.getLen().getType());
+        if (!address || !control || !address.hasStaticShape() ||
+            !control.hasStaticShape() || address.getRank() != 2 ||
+            control.getRank() != 2 || control.getDimSize(0) != 1 ||
+            address.getDimSize(1) != control.getDimSize(1) || values.empty() ||
+            values.size() != size_t(control.getDimSize(1)))
+          return false;
+        for (auto ty : {address, control}) {
+          auto layout = dyn_cast_or_null<triton::xpu::ClusterLayoutAttr>(
+              ty.getEncoding());
+          if (!layout || layout.getSizePerCore().back() != values.size() ||
+              layout.getCoresPerGroup().back() != 1 ||
+              layout.getGroupsPerCluster().back() != 1)
+            return false;
         }
-        if (!async)
-          createMfenceLMOp(rewriter, loc);
-        resultStruct = packLLElements(loc, typeConverter, llLMPtrs, rewriter,
-                                      llvmResultStructTy);
-        rewriter.replaceOp(op, {resultStruct});
-        return success();
-      }
+        size_t cols = values.size();
+        if (llGMPtrs.size() % cols || llLMPtrs.size() < llGMPtrs.size())
+          return false;
+        // A block transfer would consume only the first row's suffix.
+        fixedStride = INT32_MIN;
+        values.reserve(llGMPtrs.size());
+        for (size_t i = cols; i < llGMPtrs.size(); ++i)
+          values.push_back(values[i % cols]);
+        return true;
+      };
+      if (predMask && !expandColumns(llMasks))
+        return rewriter.notifyMatchFailure(
+            op, "DMA predicate/pointer arity mismatch");
+      if (mask && !expandColumns(llLens))
+        return rewriter.notifyMatchFailure(op,
+                                           "DMA length/pointer arity mismatch");
+      if (predMask)
+        fixedStride = INT32_MIN;
       if (coreDealMultiRows) {
         auto shape = cast<RankedTensorType>(ptrTy).getShape();
         auto tensorRowSize =
@@ -3018,45 +3051,90 @@ struct XPUGM2LMOpConversion
             static_cast<int64_t>(numElems - 1) * fixedStride * elemSizeBytes;
         offsetBytes = add(offsetBytes, i32_val(byteOffset));
       } else {
-        // Unknown
-        readBytes = elemBytes;
-        for (size_t i = 0; i < llGMPtrs.size(); ++i) {
-          //  Protect Ptr Boundary Condition
-          Value base;
-          // A masked-off lane must keep its `other` prefill, not copy lane 0's
-          // value. Redirecting `base` to llGMPtrs[0] alone still DMAs readBytes
-          // from lane 0 into this lane's LM slot, so the masked lane ends up
-          // holding lane 0's data instead of `other`. Clamp the per-lane byte
-          // count to 0 for masked lanes so the guarded DMA is skipped and the
-          // prefill survives -- matching the per-element predMask path. This is
-          // what a 2-D mask folded to a suffix length under
-          // OffsetState::Unknown needs: e.g. trapz's `n < N-1` was dropped and
-          // the extra column read lane 0's value into the reduction.
-          Value laneBytes = readBytes;
-          if (coreDealMultiRows) {
-            base = mask ? select(int_val(1, maskLists[i]), llGMPtrs[i],
-                                 llGMPtrs[0])
-                        : llGMPtrs[i];
-          } else {
-            if (mask) { // Has Mask
-              Value kept;
-              if (llLens[0].getType().isInteger(32)) {
-                kept = icmp_slt(i32_val(i), llLens[0]);
-              } else if (llLens[0].getType().isInteger(64)) {
-                kept = icmp_slt(i64_val(i), llLens[0]);
-              } else {
-                llvm_unreachable("Unsupported Mask Int Type");
-              }
-              base = select(kept, llGMPtrs[i], llGMPtrs[0]);
-              laneBytes = select(kept, readBytes, i32_val(0));
-            } else {
-              base = llGMPtrs[i];
-            }
+        // The source index is (bound - suffix), not the physical address
+        // modulo the row length. A pitched row and a repeated row can both
+        // be copied with two guarded transfers when a packet spans at most
+        // one boundary. Count only live lanes in the second row.
+        if (auto limit = op->getAttrOfType<IntegerAttr>("xpu.prefix_limit");
+            limit && mask && !predMask && lenElemBit == 64 &&
+            !coreDealMultiRows && fixedStride == INT32_MIN &&
+            op.getRowLen() >= numElems && op.getRowLen() <= INT32_MAX &&
+            op.getRowStride() >= 0 && op.getRowStride() <= INT32_MAX &&
+            llLens.size() == numElems && llGMPtrs.size() == numElems &&
+            llLMPtrs.size() == numElems) {
+          int64_t period = op.getRowLen();
+          Value lane = sub(i64_val(limit.getInt()), llLens.front());
+          Value end = sub(i64_val(period), srem(lane, i64_val(period)));
+          Value head = smin(readLen, trunc(i32_ty, end));
+          Value tail = sub(readLen, head);
+          Value headBytes = mul(head, elemBytes);
+          createGuardedGM2LMOp(rewriter, ctx, loc, llGMPtrs.front(),
+                               llLMPtrs.front(), offsetBytes, headBytes);
+          Value row = add(end, i64_val(op.getRowStride() - period));
+          Value step = mul(row, i64_val(elemNbits / 8u));
+          Value src = gep(ptr_ty(ctx, 1), i8_ty, llGMPtrs.front(), step);
+          Value dst = gep(ptr_ty(ctx, 0), i8_ty, llLMPtrs.front(), headBytes);
+          createGuardedGM2LMOp(rewriter, ctx, loc, src, dst, offsetBytes,
+                               mul(tail, elemBytes));
+          if (!async)
+            createMfenceLMOp(rewriter, loc);
+          resultStruct = packLLElements(loc, typeConverter, llLMPtrs, rewriter,
+                                        llvmResultStructTy);
+          rewriter.replaceOp(op, {resultStruct});
+          return success();
+        }
+        // Mask proved that each aligned run has consecutive GM addresses
+        // and an independent prefix length. Never infer a row origin from a
+        // physical address. Recheck the packet shape after layout changes.
+        unsigned run = 1;
+        if (auto attr = op->getAttrOfType<IntegerAttr>("xpu.prefix_run")) {
+          int64_t n = attr.getInt();
+          if (mask && !predMask && !coreDealMultiRows &&
+              fixedStride == INT32_MIN &&
+              (lenElemBit == 32 || lenElemBit == 64) && n >= 4 &&
+              n <= numElems && numElems % n == 0 && op.getRowLen() > 0 &&
+              op.getRowLen() % n == 0 && llGMPtrs.size() == numElems &&
+              llLMPtrs.size() == numElems && llLens.size() == numElems)
+            run = n;
+        }
+        for (size_t i = 0; i < llGMPtrs.size(); i += run) {
+          if (run > 1) {
+            Value count = smin(smax(llLens[i], int_val(lenElemBit, 0)),
+                               int_val(lenElemBit, run));
+            if (lenElemBit == 64)
+              count = trunc(i32_ty, count);
+            // Negative signed dividends restart just *after* a multiple.
+            // The first edge is the only possible discontinuity in a run.
+            Value next =
+                add(ptrtoint(i64_ty, llGMPtrs[i]), i64_val(elemNbits / 8u));
+            Value linear = icmp_eq(next, ptrtoint(i64_ty, llGMPtrs[i + 1]));
+            Value head = select(linear, count, smin(count, i32_val(1)));
+            createGuardedGM2LMOp(rewriter, ctx, loc, llGMPtrs[i], llLMPtrs[i],
+                                 offsetBytes, mul(head, elemBytes));
+            createGuardedGM2LMOp(rewriter, ctx, loc, llGMPtrs[i + 1],
+                                 llLMPtrs[i + 1], offsetBytes,
+                                 mul(sub(count, head), elemBytes));
+            continue;
+          }
+          Value active;
+          if (predMask) {
+            active = llMasks[llMasks.size() == 1 ? 0 : i];
+          } else if (mask) {
+            // A scalar counts remaining elements from the packet head.
+            // Tensor suffixes already subtract each lane's logical index.
+            if (llLens.size() == 1)
+              active = icmp_slt(int_val(lenElemBit, i), llLens.front());
+            else
+              active = icmp_sgt(llLens[i], int_val(lenElemBit, 0));
+            if (coreDealMultiRows && i < maskLists.size() && !maskLists[i])
+              continue;
           }
           Value dstPtr = bitcast(llLMPtrs[i], ptr_ty(ctx, 0));
-          Value srcPtr = bitcast(base, ptr_ty(ctx, 1));
-          createGuardedGM2LMOp(rewriter, ctx, loc, srcPtr, dstPtr, offsetBytes,
-                               laneBytes);
+          Value srcPtr = bitcast(llGMPtrs[i], ptr_ty(ctx, 1));
+          emitGuardedDma(rewriter, loc, active, [&] {
+            createGM2LMOp(rewriter, ctx, loc, srcPtr, dstPtr, offsetBytes,
+                          elemBytes);
+          });
         }
         // Fence once after issuing all per-element DMAs. A per-iteration fence
         // would serialize every element's DMA; a single trailing fence still

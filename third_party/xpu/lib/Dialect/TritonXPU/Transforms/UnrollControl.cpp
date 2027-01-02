@@ -3628,6 +3628,15 @@ public:
                 .iterNum;
         if (iterNum <= 1)
           return;
+        // Every input needs a cloned value for the second half of the
+        // combine. A loop-carried block argument has no producer to clone.
+        // Keep the original reduction intact if any input is outside the DAG.
+        for (Value input :
+             reduceOp->getOperands().take_front(reduceOperandNum)) {
+          Operation *def = input.getDefiningOp();
+          if (!def || !probeOpTree.contains(def))
+            return;
+        }
         // 1. Copy Defined Op Chain of Reduce Operand for InitArgs
         IRMapping mapping;
         for (auto &copyOpTree : copyOpTrees) {
