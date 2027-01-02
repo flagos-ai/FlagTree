@@ -3,11 +3,12 @@
 #include "mlir/IR/Builders.h"
 #include "triton/Dialect/Triton/IR/Types.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallSet.h"
-
-#include "triton/Dialect/TritonGPU/IR/Dialect.h"
-#include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
+#include "llvm/Support/CheckedArithmetic.h"
+#include <limits>
+#include <optional>
 
 namespace mlir::triton::mctle {
 
@@ -278,6 +279,47 @@ LogicalResult InsertTileOp::verify() {
              << ") > source(" << srcShape[i] << ")";
   }
 
+  return success();
+}
+
+// Bound aliases by the current view, even when its backing allocation is
+// larger.
+static std::optional<int64_t> getViewBytes(gpu::MemDescType type) {
+  int64_t bits = type.getElementTypeBitWidth();
+  if (bits <= 0 || bits % 8)
+    return std::nullopt;
+  int64_t bytes = bits / 8;
+  for (int64_t dim : type.getShape()) {
+    auto size = llvm::checkedMul(bytes, dim);
+    if (dim < 0 || !size)
+      return std::nullopt;
+    bytes = *size;
+  }
+  return bytes;
+}
+
+LogicalResult MemDescAliasOp::verify() {
+  auto src = getSrc().getType();
+  auto dst = getType();
+  if (src.getMemorySpace() != dst.getMemorySpace() ||
+      !isa<gpu::SharedMemorySpaceAttr>(src.getMemorySpace()))
+    return emitOpError("expects shared memory descriptors");
+  if (dst.getMutableMemory() && !src.getMutableMemory())
+    return emitOpError(
+        "cannot create a mutable alias from an immutable source");
+
+  int64_t offset = getOffsetBytesAttr().getInt();
+  if (offset < 0 || offset > std::numeric_limits<int32_t>::max())
+    return emitOpError("expects offset_bytes to fit a non-negative i32");
+  auto srcBytes = getViewBytes(src);
+  auto dstBytes = getViewBytes(dst);
+  if (!srcBytes || !dstBytes)
+    return emitOpError("expects static views with byte-addressable elements");
+  if (offset % (dst.getElementTypeBitWidth() / 8))
+    return emitOpError("expects offset_bytes to be aligned to the result "
+                       "element byte width");
+  if (offset > *srcBytes - *dstBytes)
+    return emitOpError("result byte range must fit within the source view");
   return success();
 }
 

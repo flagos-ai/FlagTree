@@ -149,6 +149,9 @@ jobs:
           source ~/env.sh
           cd python/test/tle/unit
           python3 -m pytest -s \
+            test_tle_alloc_alias.py \
+            ../integration/test_tle_alias_e2e.py \
+            ../integration/test_tle_shared_arena_alignment.py \
             test_extract_tile_dynamic_index.py \
             test_extract_tile_static_index.py \
             test_insert_tile_dynamic_index.py \
@@ -196,4 +199,6 @@ jobs:
           export TRITON_CACHE_DIR="$RUNNER_TEMP/metax-commonir-off-cache"
           MAX_JOBS=32 python3 -m pip install . --no-build-isolation --force-reinstall --no-deps -v
           python3 -c 'from triton._common_ir import AVAILABLE; assert not AVAILABLE, "CommonIR was compiled in"'
-          python3 -m pytest -q python/test/tle/unit/test_tle_gpu_buffer_access.py::test_buffer_access_roundtrip
+          python3 -m pytest -q \
+            python/test/tle/unit/test_tle_gpu_buffer_access.py::test_buffer_access_roundtrip \
+            python/test/tle/integration/test_tle_alias_e2e.py

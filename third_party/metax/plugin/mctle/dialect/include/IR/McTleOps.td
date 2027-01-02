@@ -59,6 +59,18 @@ def McTle_InsertTileOp
 
 // Begin TLE-Raw
 
+def McTle_MemDescAliasOp : McTle_Op<"memdesc_alias", [Pure, MemDescViewTrait]> {
+  let summary = "Create a typed view into an existing shared memory descriptor";
+  let description = [{
+    The byte offset is relative to the current source view. The result defines
+    the new shape, element type and layout without allocating or copying data.
+  }];
+  let arguments = (ins TTG_MemDescType:$src, I64Attr:$offset_bytes);
+  let results = (outs TTG_MemDescType:$result);
+  let assemblyFormat = "$src attr-dict `:` qualified(type($src)) `->` qualified(type($result))";
+  let hasVerifier = 1;
+}
+
 def McTle_TensorType : AnyTypeOf<[TT_Type, TTG_MemDescType]>;
 def McTle_ArgType : AnyTypeOf<[McTle_TensorType, LLVMPointerType, LLVMStructType]>;
 def McTle_LocalPointerResultType : AnyTypeOf<[TT_Tensor, TT_Ptr]>;
