@@ -146,6 +146,41 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           backend: ${{ inputs.backend }}
 
+      - name: Prepare AMD host C++ compiler
+        if: ${{ steps.gate.outputs.run == 'true' && inputs.backend == 'amd' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # FlagTree builds with GCC 11 on this runner. FlagMega's host FTT tests
+          # exercise _Float16 and need a compiler that implements it on x86.
+          workdir=$(mktemp -d "$RUNNER_TEMP/flagmega-cxx.XXXXXX")
+          mkdir "$workdir/bin"
+          cat > "$workdir/probe.cpp" <<'EOF'
+          int main() {
+            volatile _Float16 value = 2;
+            return value * value == 4 ? 0 : 1;
+          }
+          EOF
+          compiler=
+          for candidate in c++ g++-14 g++-13 g++-12 clang++ "${ROCM_PATH:-/opt/rocm}/llvm/bin/clang++"; do
+            if command -v "$candidate" >/dev/null && \
+               "$candidate" -std=c++20 "$workdir/probe.cpp" -o "$workdir/probe" && \
+               "$workdir/probe"; then
+              compiler=$(command -v "$candidate")
+              break
+            fi
+          done
+          if [[ -z "$compiler" ]]; then
+            echo "::error::FlagMega FTT tests require a C++20 compiler with x86 _Float16 support."
+            exit 1
+          fi
+          "$compiler" --version | head -1
+          for name in c++ g++; do
+            printf '#!/usr/bin/env bash\nexec %q "$@"\n' "$compiler" > "$workdir/bin/$name"
+            chmod +x "$workdir/bin/$name"
+          done
+          printf 'FLAGMEGA_HOST_CXX_BIN=%s\n' "$workdir/bin" >> "$GITHUB_ENV"
+
       - name: Run FlagMega tests
         if: ${{ steps.gate.outputs.run == 'true' }}
         env:
@@ -164,6 +199,10 @@ jobs:
           fi
           source ~/env.sh
           source "$FLAGMEGA_VENV/bin/activate"
+          # Serving tests start HTTP servers on loopback.
+          loopback_hosts=localhost,127.0.0.1,::1
+          export no_proxy="${no_proxy:+$no_proxy,}${NO_PROXY:+$NO_PROXY,}$loopback_hosts"
+          export NO_PROXY="$no_proxy"
           if [[ "$BACKEND" == "nvidia" ]]; then
             # FlagMega's SASS tests find cuobjdump on PATH, and cuobjdump
             # needs the matching nvdisasm bundled with the FlagTree wheel.
@@ -225,7 +264,8 @@ jobs:
             return "$status"
           }
 
-          tests=(--durations=20 tests)
+          # Use FlagMega's testpaths to include tests colocated with source.
+          tests=(--durations=20)
           if [[ "$BACKEND" == "ascend" ]]; then
             python3 - <<'PY'
           import torch
@@ -241,7 +281,11 @@ jobs:
             tests+=(-k ascend)
           fi
           cd third_party/flagmega
-          env "$GPU_ENV_VAR=" python3 -m pytest "${tests[@]}" \
+          cpu_environment=("$GPU_ENV_VAR=")
+          if [[ -n "${FLAGMEGA_HOST_CXX_BIN:-}" ]]; then
+            cpu_environment+=("PATH=$FLAGMEGA_HOST_CXX_BIN:$PATH")
+          fi
+          env "${cpu_environment[@]}" python3 -m pytest "${tests[@]}" \
             -n 32 --dist worksteal -m 'not gpu and not multi_gpu' &
           cpu_pid=$!
 
