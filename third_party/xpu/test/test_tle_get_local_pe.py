@@ -55,6 +55,7 @@ class TestLocalPeCount:
                 assert "call i32 @flagcxDevCommGetIntraRank(" in llir
             print(f"[Rank {local_rank}] PASSED: local PE {actual.tolist()}", flush=True)
         finally:
+            del device_dptr, y
             tle.cleanup_communicator()
 
 

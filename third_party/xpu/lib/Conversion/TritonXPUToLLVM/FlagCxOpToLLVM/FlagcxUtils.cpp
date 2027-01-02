@@ -1,6 +1,7 @@
 #include "triton/Conversion/TritonXPUToLLVM/FlagCxOpToLLVM/FlagcxUtils.h"
 
 #include "mlir/IR/BuiltinOps.h"
+#include "tle/dialect/include/Tools/FlagcxMemoryOrder.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/Twine.h"
 
@@ -20,6 +21,11 @@ const llvm::StringMap<StringRef> runtimeNames = {
     {"barrier.arrive", "flagcxIntraBarrierArriveS"},
     {"barrier.wait", "flagcxIntraBarrierWaitS"},
     {"barrier.sync", "flagcxIntraBarrierSyncS"},
+    {"barrier.peer_ready", "flagcxIntraPeerExchangeS"},
+    {"barrier.peer_done", "flagcxIntraPeerExchangeS"},
+    {"barrier.sync_remote", "flagcxIntraBarrierRemoteSyncS"},
+    {"barrier.rendezvous", "flagcxIntraRendezvousS"},
+    {"barrier.rendezvous_arrive", "flagcxIntraRendezvousArriveS"},
     {"signal.inc", "flagcxDevSignalInc"},
     {"signal.add", "flagcxDevSignalAdd"},
     {"wait.signal", "flagcxDevWaitSignal"},
@@ -102,7 +108,8 @@ getIntraPointerFuncCall(Operation *op, ConversionPatternRewriter &rewriter,
 FailureOr<LLVM::CallOp>
 getIntraBarrierFuncCall(Operation *op, ConversionPatternRewriter &rewriter,
                         Value comm, int32_t coopKind, int32_t barrierIndex,
-                        int32_t order, StringRef barrierKind) {
+                        int32_t order, StringRef barrierKind,
+                        int32_t peerDistance) {
   StringRef symbol = runtimeNames.lookup(("barrier." + barrierKind).str());
   if (symbol.empty()) {
     op->emitOpError("unsupported device barrier kind");
@@ -112,9 +119,16 @@ getIntraBarrierFuncCall(Operation *op, ConversionPatternRewriter &rewriter,
   auto i1 = rewriter.getI1Type();
   Value coop = getI32Constant(op, rewriter, coopKind);
   Value index = getI32Constant(op, rewriter, barrierIndex);
+  if (barrierKind == "peer_ready" || barrierKind == "peer_done") {
+    Value distance = getI32Constant(op, rewriter, peerDistance);
+    Value done = getI32Constant(op, rewriter, barrierKind == "peer_done");
+    return createFlagcxDeviceCall(
+        op, rewriter, symbol, LLVM::LLVMVoidType::get(rewriter.getContext()),
+        {i32, i32, i32, i32}, comm, {coop, index, distance, done});
+  }
   Value multimem = rewriter.create<LLVM::ConstantOp>(
       op->getLoc(), i1, rewriter.getIntegerAttr(i1, 0));
-  Value memoryOrder = getI32Constant(op, rewriter, order);
+  Value memoryOrder = getI32Constant(op, rewriter, toFlagcxMemoryOrder(order));
   return createFlagcxDeviceCall(
       op, rewriter, symbol, LLVM::LLVMVoidType::get(rewriter.getContext()),
       {i32, i32, i1, i32}, comm, {coop, index, multimem, memoryOrder});
@@ -159,7 +173,7 @@ getDevNetWaitFuncCallByKind(Operation *op, ConversionPatternRewriter &rewriter,
   Value bits = getI32Constant(op, rewriter, 64);
   Value context = getI32Constant(op, rewriter, contextId);
   Value coop = getI32Constant(op, rewriter, coopKind);
-  Value memoryOrder = getI32Constant(op, rewriter, order);
+  Value memoryOrder = getI32Constant(op, rewriter, toFlagcxMemoryOrder(order));
   if (waitKind == "shadow")
     return createFlagcxDeviceCall(op, rewriter, symbol, voidTy,
                                   {i32, i32, i32, i32, i32}, comm,

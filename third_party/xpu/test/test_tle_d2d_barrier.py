@@ -82,6 +82,7 @@ class TestD2DBarrier:
         try:
             _runtime_verify(output, device_dptr, grid, rank, world_size)
         finally:
+            del device_dptr, output, mem_pool
             tle.cleanup_communicator()
 
 

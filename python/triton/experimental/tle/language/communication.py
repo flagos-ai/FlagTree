@@ -209,7 +209,11 @@ def compile_flagcx_allocator():
 
 
 def get_mem_pool(*, backend=None):
-    """Return a cached PyTorch MemPool backed by flagcxMemAlloc."""
+    """Return a cached PyTorch MemPool backed by flagcxMemAlloc.
+
+    On XPU, drop caller references to the pool, its tensors and their
+    distributed contexts before cleanup_communicator() tears down XSHMEM.
+    """
     global _mem_pool, _flagcx_allocator_failed_to_compile
     init_communicator(backend=backend)
     if enabled and _mem_pool is None and not _flagcx_allocator_failed_to_compile:
@@ -243,6 +247,15 @@ def allocate_dist_tensor(shape, *, dtype, device):
     return tensor
 
 
+def _destroy_device_views():
+    for win, dev_mem, buf_tensor in _dist_resources:
+        flagcx.flagcxDevMemFreeDevicePtr(dev_mem)
+    if dev_comm_dptr is not None:
+        flagcx.flagcxDevCommFreeDevicePtr(dev_comm)
+    for win, dev_mem, buf_tensor in _dist_resources:
+        flagcx.flagcxDevMemDestroy(comm, dev_mem)
+
+
 def cleanup_communicator():
     global comm, dev_comm, dev_comm_dptr, _init_communicator_
     if not enabled or not _init_communicator_:
@@ -251,12 +264,16 @@ def cleanup_communicator():
     device_module = _runtime.device_module() if _runtime is not None else backend_adapter.device_module
     device_module.synchronize()
     dist.barrier()
-    for win, dev_mem, buf_tensor in _dist_resources:
-        flagcx.flagcxDevMemFreeDevicePtr(dev_mem)
-    if dev_comm_dptr is not None:
-        flagcx.flagcxDevCommFreeDevicePtr(dev_comm)
-    for win, dev_mem, buf_tensor in _dist_resources:
-        flagcx.flagcxDevMemDestroy(comm, dev_mem)
+    # Keep loop variables in a separate frame: the last tensor would
+    # otherwise keep a pool segment alive until after communicator teardown.
+    _destroy_device_views()
+    if _is_xpu:
+        # Pool destruction calls flagcxMemFree(..., flagcxMemSHMEM).
+        # Drop the implicit context and all registrations before the pool,
+        # while the device communicator and its XSHMEM world are still live.
+        _backend.clear_implicit_context()
+        _dist_resources.clear()
+        _cleanup_flagcx_mem_pool()
     if dev_comm is not None:
         flagcx.flagcxDevCommDestroy(comm, dev_comm)
     if not _is_xpu:
@@ -331,6 +348,7 @@ def create_dist_tensor(buf_tensor):
     buf_ptr = buf_tensor.data_ptr()
     buf_size = buf_tensor.numel() * buf_tensor.element_size()
 
+    win = None
     if not _is_xpu:
         backend = _runtime if _runtime is not None else backend_adapter
         win_flags = getattr(backend, "window_registration_flags", FLAGCX_WIN_COLL_SYMMETRIC)

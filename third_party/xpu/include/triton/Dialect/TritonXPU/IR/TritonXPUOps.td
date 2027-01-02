@@ -840,7 +840,8 @@ def TTX_GetNumPesOp : TTX_Op<"get_num_pes", [Pure]> {
 
 def TTX_DistributedBarrierOp : TTX_Op<"distributed_barrier"> {
   let arguments = (ins I64:$comm, StrAttr:$kind, I32Attr:$coopKind,
-                   I32Attr:$barrierIndex, I32Attr:$order);
+                   I32Attr:$barrierIndex, I32Attr:$order,
+                   DefaultValuedAttr<I32Attr, "0">:$peerDistance);
   let hasVerifier = 1;
 }
 
