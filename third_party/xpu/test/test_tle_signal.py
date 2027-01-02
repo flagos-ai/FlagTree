@@ -155,6 +155,7 @@ class TestSignal:
             _ir_verify(result, device_dptr, peer, world_peer)
             _runtime_verify(result, device_dptr, peer, world_peer, nnodes, rank, local_rank)
         finally:
+            del device_dptr, backing, mem_pool
             tle.cleanup_communicator()
 
 

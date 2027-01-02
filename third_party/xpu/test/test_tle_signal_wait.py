@@ -277,6 +277,7 @@ class TestSignalWait:
                 )
             _verifier_verify(device_dptr, world_peer)
         finally:
+            del device_dptr, backing, mem_pool
             tle.cleanup_communicator()
 
 
